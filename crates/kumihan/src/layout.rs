@@ -1282,7 +1282,7 @@ fn stack_boxes(page: &mut Page, boxes: &[PlacedBox]) {
     }
     for placed in boxes.iter().filter(|b| b.stack.len() > 1) {
         let layer = placed.stack[0].0;
-        for item in &mut page.items[placed.items.clone()] {
+        for item in &mut page.items.open()[placed.items.clone()] {
             *item.z_index_mut() = mark_positioned(0, layer);
         }
         for link in &mut page.links[placed.links.clone()] {
@@ -1314,7 +1314,7 @@ fn stack_boxes(page: &mut Page, boxes: &[PlacedBox]) {
     let mut order: Vec<&PlacedBox> = boxes.iter().collect();
     order.sort_by(|a, b| a.stack.cmp(&b.stack));
     debug_assert!(!page.has_layers(), "moving items would tear layers apart");
-    let mut old: Vec<Option<DisplayItem>> = std::mem::take(&mut page.items)
+    let mut old: Vec<Option<DisplayItem>> = std::mem::take(page.items.open())
         .into_iter()
         .map(Some)
         .collect();
@@ -1329,16 +1329,16 @@ fn stack_boxes(page: &mut Page, boxes: &[PlacedBox]) {
     let mut at = 0;
     for (slot, placed) in boxes.iter().zip(order) {
         for i in at..slot.items.start {
-            take(&mut old, i, &mut page.items);
+            take(&mut old, i, page.items.open());
         }
         for i in placed.items.clone() {
-            take(&mut old, i, &mut page.items);
+            take(&mut old, i, page.items.open());
         }
         // 次の箱までの項目は、元の位置の後ろから続ける。
         at = slot.items.end;
     }
     for i in at..old.len() {
-        take(&mut old, i, &mut page.items);
+        take(&mut old, i, page.items.open());
     }
     for link in &mut page.links {
         if !link.glyphs.is_empty() {
@@ -2442,7 +2442,7 @@ fn cover_transformed_glyphs(page: &mut Page) {
     let Page { items, links, .. } = page;
     for link in links {
         let range = link.glyphs.start as usize..link.glyphs.end as usize;
-        let glyphs = items.get(range).unwrap_or_default().iter();
+        let glyphs = items.opened().get(range).unwrap_or_default().iter();
         let glyphs = glyphs.filter_map(|item| match item {
             DisplayItem::Glyph(g) if !g.annotation() => Some(g),
             _ => None,
@@ -2475,7 +2475,10 @@ fn crop_start(free: f32, fraction: f32, px: f32) -> f32 {
 
 /// 中心の位置に長さのあるグラデーションと切り抜きを、項目の箱の大きさの割合に直す。
 fn settle_centers(pages: &mut [Page]) {
-    for item in pages.iter_mut().flat_map(|page| page.items.iter_mut()) {
+    for item in pages
+        .iter_mut()
+        .flat_map(|page| page.items.open().iter_mut())
+    {
         let (rect, effects) = match item {
             DisplayItem::Rect(r) => (r.rect, &mut r.effects),
             DisplayItem::Image(i) => (i.rect, &mut i.effects),
@@ -5227,6 +5230,7 @@ fn transform_sheet(
     for page in pages {
         let bottom = page
             .items
+            .opened()
             .iter()
             .map(|item| {
                 let bounds = item.bounds();
@@ -5252,7 +5256,7 @@ fn transform_sheet(
             (Some(matrix), None) | (None, Some(matrix)) => matrix,
             (None, None) => continue,
         };
-        for item in &mut page.items {
+        for item in page.items.open() {
             // 描く側は項目の行列を、その項目の左上（字は字の欄の左上）を原点にして使う。
             let origin = match item {
                 DisplayItem::Glyph(g) => (g.x, g.y),
@@ -6480,7 +6484,7 @@ fn apply_first_line(items: &mut [DisplayItem], style: &ComputedStyle) {
 /// `::first-line` のための控え（[`PaintMarks`] と濃さ）を、組み終えたページから消す。
 fn drop_paint_marks(pages: &mut [Page]) {
     let mut shared: Option<(Arc<DisplayEffects>, Option<Arc<DisplayEffects>>)> = None;
-    for item in pages.iter_mut().flat_map(|page| &mut page.items) {
+    for item in pages.iter_mut().flat_map(|page| page.items.open()) {
         let DisplayItem::Glyph(g) = item else {
             continue;
         };
@@ -6519,10 +6523,10 @@ fn open_svg_pictures(pages: &mut [Page], opened: &[(crate::ImageId, Vec<SvgPictu
     let mut decoded: HashMap<*const Vec<u8>, Option<ImageHandle>> = HashMap::new();
     for page in pages.iter_mut().filter(|_| !opened.is_empty()) {
         debug_assert!(!page.has_layers(), "new items would be outside layers");
-        let items = std::mem::take(&mut page.items);
+        let items = std::mem::take(page.items.open());
         for item in items {
             let DisplayItem::Image(placed) = &item else {
-                page.items.push(item);
+                page.items.open().push(item);
                 continue;
             };
             let pictures = opened
@@ -6558,8 +6562,8 @@ fn open_svg_pictures(pages: &mut [Page], opened: &[(crate::ImageId, Vec<SvgPictu
                     .collect()
             });
             match parts {
-                Some(parts) => page.items.extend(parts),
-                None => page.items.push(item),
+                Some(parts) => page.items.open().extend(parts),
+                None => page.items.open().push(item),
             }
         }
     }
@@ -6673,17 +6677,17 @@ fn lay_out_of_flow(
         } else {
             containing.y
         };
-        for item in &mut page.items[from.items..] {
+        for item in &mut page.items.open()[from.items..] {
             item.translate(dx, dy);
         }
         for link in &mut page.links[from.links..] {
             link.rect.x += dx;
             link.rect.y += dy;
         }
-        fade(&mut page.items[from.items..], base.opacity);
+        fade(&mut page.items.open()[from.items..], base.opacity);
         for (style, rect) in base.transforms.iter().rev() {
-            paint_glyphs(&mut page.items[from.items..], style, *rect, false);
-            transform_boxes(&mut page.items[from.items..], style, *rect);
+            paint_glyphs(&mut page.items.open()[from.items..], style, *rect, false);
+            transform_boxes(&mut page.items.open()[from.items..], style, *rect);
         }
         return Some(placed);
     }
@@ -6979,7 +6983,7 @@ fn lay_out_of_flow(
             bg_cache,
         );
         decor = rects.len();
-        page.items.extend(rects);
+        page.items.open().extend(rects);
     }
     let mut at = cs;
     // 区間ごとの項目の範囲と、中の要素の箱があるか。画像は `None`。
@@ -7021,7 +7025,7 @@ fn lay_out_of_flow(
                         at += fit.extra;
                     }
                     if let (0, Some(style)) = (number, first_line) {
-                        apply_first_line(&mut page.items[from..], style);
+                        apply_first_line(&mut page.items.open()[from..], style);
                     }
                     at += advance;
                 }
@@ -7042,7 +7046,7 @@ fn lay_out_of_flow(
                     let count = rects.len();
                     insert_behind(page, placed_from, rects);
                     apply_block_paint(
-                        &mut page.items[placed_from.items + count..],
+                        &mut page.items.open()[placed_from.items + count..],
                         inner,
                         a0,
                         b0,
@@ -7074,7 +7078,7 @@ fn lay_out_of_flow(
                 } else {
                     (x0 + is, y0 + at)
                 };
-                page.items.extend(image_item(
+                page.items.open().extend(image_item(
                     image,
                     Rect {
                         x: x + fit.dx,
@@ -7095,7 +7099,7 @@ fn lay_out_of_flow(
     }
     if !oof.image {
         for (range, inner) in ranges {
-            let items = &mut page.items[range];
+            let items = &mut page.items.open()[range];
             // 中の箱を当てた字は、同じ `transform` を持っていても、外の箱の分を重ねる。
             let nested = inner == Some(true);
             paint_glyphs(items, st, (x0, y0, box_w, box_h), !nested);
@@ -7406,7 +7410,7 @@ fn shift_placed(page: &mut Page, from: PlacedFrom, dx: f32, dy: f32, z_index: i3
 
 /// `from` より後に置いた表示項目とリンクを、位置指定の箱のものとして描く順に回す。
 fn paint_as_positioned(page: &mut Page, from: PlacedFrom, z_index: i32) {
-    for item in &mut page.items[from.items..] {
+    for item in &mut page.items.open()[from.items..] {
         let z = item.z_index_mut();
         *z = mark_positioned(*z, z_index);
     }
@@ -7420,7 +7424,7 @@ fn paint_as_positioned(page: &mut Page, from: PlacedFrom, z_index: i32) {
 fn insert_behind(page: &mut Page, from: PlacedFrom, rects: Vec<DisplayItem>) {
     let added = item_number(rects.len());
     debug_assert!(!page.has_layers(), "the ranges of layers are not moved");
-    page.items.splice(from.items..from.items, rects);
+    page.items.open().splice(from.items..from.items, rects);
     for link in &mut page.links[from.links..] {
         link.glyphs.start += added;
         link.glyphs.end += added;
@@ -15424,7 +15428,7 @@ fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32, cle
             x_center + g.font_size / 2.0 + 2.0 + clear
         };
         let my = y + (g.advance - mark.advance) / 2.0;
-        page.items.push(mark_placement(
+        page.items.open().push(mark_placement(
             g,
             mark,
             mx,
@@ -15446,7 +15450,7 @@ fn emit_emphasis_horizontal(page: &mut Page, g: &Glyph, x: f32, gy: f32, clear: 
         } else {
             gy - mark.font_size - 1.0 - clear
         };
-        page.items.push(mark_placement(
+        page.items.open().push(mark_placement(
             g,
             mark,
             mx,
@@ -15604,7 +15608,7 @@ impl LinkTracker {
             let (from, to) = if vertical { (y0, y1) } else { (x0, x1) };
             let mut line = underline(from, to - from);
             line.mark = RectMark::Glyph([0.0; 3]);
-            page.items.push(DisplayItem::Rect(line));
+            page.items.open().push(DisplayItem::Rect(line));
         } else {
             for (cell, size, transform) in pieces {
                 let (from, len) = if vertical {
@@ -15614,7 +15618,7 @@ impl LinkTracker {
                 };
                 let mut line = underline(from, len);
                 follow_glyph(&mut line, (cell.x, cell.y), size, transform);
-                page.items.push(DisplayItem::Rect(line));
+                page.items.open().push(DisplayItem::Rect(line));
             }
         }
         page.links.push(LinkArea {
@@ -15648,7 +15652,7 @@ fn decorate_marked(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, v
     let from = page.items.len();
     push_decorations(page, g, x, y, w, h, vertical);
     let transform = g.effects.as_ref().and_then(|e| e.transform);
-    for item in &mut page.items[from..] {
+    for item in &mut page.items.open()[from..] {
         if let DisplayItem::Rect(r) = item {
             follow_glyph(r, (x, y), g.font_size, transform);
         }
@@ -15680,7 +15684,7 @@ fn follow_glyph(
 
 fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical: bool) {
     if let Some(color) = g.background() {
-        page.items.push(DisplayItem::Rect(RectPlacement::new(
+        page.items.open().push(DisplayItem::Rect(RectPlacement::new(
             Rect::new(x, y, w, h),
             color.into(),
         )));
@@ -15702,7 +15706,7 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
             } else {
                 RectPlacement::new(Rect::new(flow, y + cross_off, len, thick), color.into())
             };
-            page.items.push(DisplayItem::Rect(rect));
+            page.items.open().push(DisplayItem::Rect(rect));
         };
         match style {
             DecorationStyle::Double => {
@@ -16012,7 +16016,7 @@ fn place_column(
                     // to page (x_center + height/2 - v, y + u).
                     for r in &extra.rects {
                         let v = ascent + r.y;
-                        page.items.push(DisplayItem::Rect(RectPlacement {
+                        page.items.open().push(DisplayItem::Rect(RectPlacement {
                             rect: Rect {
                                 x: x_center + height / 2.0 - (v + r.h),
                                 y: y + r.x,
@@ -16045,7 +16049,7 @@ fn place_column(
                 // Upright box centred in the column.
                 let left = x_center - width / 2.0;
                 for r in &extra.rects {
-                    page.items.push(DisplayItem::Rect(RectPlacement {
+                    page.items.open().push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
                             x: left + r.x,
                             y: y + ascent + r.y,
@@ -16127,7 +16131,7 @@ fn place_column(
                             x_center - width / 2.0 + rise + spare / 2.0
                         }
                     };
-                    page.items.push(DisplayItem::Image(ImagePlacement {
+                    page.items.open().push(DisplayItem::Image(ImagePlacement {
                         rect: Rect {
                             x: left,
                             y,
@@ -16151,7 +16155,7 @@ fn place_column(
                 length,
             } => {
                 let len = length.map_or(max_len, |l| l.min(max_len));
-                page.items.push(DisplayItem::Rect(RectPlacement::new(
+                page.items.open().push(DisplayItem::Rect(RectPlacement::new(
                     Rect::new(
                         x_center - thickness / 2.0,
                         top + (max_len - len) / 2.0,
@@ -16529,7 +16533,7 @@ fn place_row(
                 // Baseline aligned with the surrounding text.
                 let baseline = y_top + math_baseline(pitch - under, *baseline_size) - extra.lift;
                 for r in &extra.rects {
-                    page.items.push(DisplayItem::Rect(RectPlacement {
+                    page.items.open().push(DisplayItem::Rect(RectPlacement {
                         rect: Rect {
                             x: x + r.x,
                             y: baseline + r.y,
@@ -16576,7 +16580,7 @@ fn place_row(
                     None => (y_top + (pitch - height) / 2.0).max(line_top),
                 };
                 if !*hidden {
-                    page.items.push(DisplayItem::Image(ImagePlacement {
+                    page.items.open().push(DisplayItem::Image(ImagePlacement {
                         rect: Rect {
                             x,
                             y: top,
@@ -16600,7 +16604,7 @@ fn place_row(
                 length,
             } => {
                 let len = length.map_or(max_len, |l| l.min(max_len));
-                page.items.push(DisplayItem::Rect(RectPlacement::new(
+                page.items.open().push(DisplayItem::Rect(RectPlacement::new(
                     Rect::new(
                         left + (max_len - len) / 2.0,
                         y_top + (pitch - thickness) / 2.0,
@@ -16650,7 +16654,7 @@ fn keep_within_ceilings(
             let first = &mut pages[0];
             let (items, lines) = first.fitting(item_ceiling);
             debug_assert!(!first.has_layers(), "the ranges of layers are not cut");
-            first.items.truncate(items);
+            first.items.open().truncate(items);
             first.lines.truncate(lines);
             // 落とした字のリンクは、矩形を残さない。
             let end = item_number(items);
@@ -16674,7 +16678,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 width: settings.page_width,
                 height: settings.page_height,
                 content: page.content,
-                items: Vec::with_capacity(room),
+                items: Vec::with_capacity(room).into(),
                 links: Vec::new(),
                 lines: Vec::new(),
                 ligatures: None,
@@ -19513,7 +19517,7 @@ fn flow_image(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: FlowCx)
         }
         let x_right = paged.geo.width - paged.geo.right - start;
         paged.image_marks.push((paged.pages.len(), *char_offset));
-        paged.page.items.extend(image_item(
+        paged.page.items.open().extend(image_item(
             img,
             Rect {
                 x: x_right - w + fit_dx,
@@ -19563,7 +19567,7 @@ fn flow_image(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: FlowCx)
             paged.geo.left + shift
         };
         paged.image_marks.push((paged.pages.len(), *char_offset));
-        paged.page.items.extend(image_item(
+        paged.page.items.open().extend(image_item(
             img,
             Rect {
                 x: x + fit_dx,
@@ -20236,7 +20240,7 @@ fn flow_text(
                         if let DisplayItem::Rect(rect) = &mut rule {
                             rect.mark = RectMark::Glyph([0.0; 3]);
                         }
-                        paged.page.items.push(rule);
+                        paged.page.items.open().push(rule);
                     }
                 }
             }
@@ -20288,7 +20292,7 @@ fn flow_text(
                 insert_behind(&mut paged.page, placed_from, rects);
                 if let Some(st) = style_ref {
                     apply_block_paint(
-                        &mut paged.page.items[placed_from.items + count..],
+                        &mut paged.page.items.open()[placed_from.items + count..],
                         st,
                         x0,
                         y0,
@@ -20411,7 +20415,7 @@ fn flow_text(
                     insert_behind(&mut paged.page, placed_from, rects);
                     if let Some(st) = style {
                         apply_block_paint(
-                            &mut paged.page.items[placed_from.items + count..],
+                            &mut paged.page.items.open()[placed_from.items + count..],
                             st,
                             x0,
                             y0,
@@ -20616,7 +20620,7 @@ fn flow_text(
             if first_line_pending && !std::mem::take(&mut breaker.skipped) {
                 first_line_pending = false;
                 if let Some(fl) = first_line.as_deref() {
-                    apply_first_line(&mut paged.page.items[emit_start..], fl);
+                    apply_first_line(&mut paged.page.items.open()[emit_start..], fl);
                 }
             }
             flow.cursor += advance + fit.extra;
@@ -20698,7 +20702,7 @@ fn flow_text(
             insert_behind(target, from, rects);
             if let Some(st) = style_ref {
                 apply_block_paint(
-                    &mut target.items[at + rect_count..],
+                    &mut target.items.open()[at + rect_count..],
                     st,
                     x0,
                     y0,
@@ -20782,7 +20786,7 @@ fn flow_page_break(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: Fl
                 width: paged.page.width,
                 height: paged.page.height,
                 content: paged.page.content,
-                items: Vec::new(),
+                items: Vec::new().into(),
                 links: Vec::new(),
                 lines: Vec::new(),
                 ligatures: None,
@@ -21040,7 +21044,7 @@ fn flow_writing_box(
             let item_start = placed_from.items;
             if let Some(st) = style {
                 let images = box_images(st, book, bg_cache);
-                paged.page.items.extend(paint_box(
+                paged.page.items.open().extend(paint_box(
                     st,
                     paged.geo.left,
                     paged.geo.top + flow.cursor,
@@ -21071,7 +21075,7 @@ fn flow_writing_box(
             }
             if let Some(st) = style {
                 apply_block_paint(
-                    &mut paged.page.items[item_start..],
+                    &mut paged.page.items.open()[item_start..],
                     st,
                     paged.geo.left,
                     paged.geo.top + flow.cursor,
@@ -21150,7 +21154,7 @@ fn flow_writing_box(
             let item_start = placed_from.items;
             if let Some(st) = style {
                 let images = box_images(st, book, bg_cache);
-                paged.page.items.extend(paint_box(
+                paged.page.items.open().extend(paint_box(
                     st,
                     x0,
                     paged.geo.top,
@@ -21176,7 +21180,7 @@ fn flow_writing_box(
             }
             if let Some(st) = style {
                 apply_block_paint(
-                    &mut paged.page.items[item_start..],
+                    &mut paged.page.items.open()[item_start..],
                     st,
                     x0,
                     paged.geo.top,
@@ -21417,7 +21421,7 @@ fn flow_container(
                 let item_start = placed_from.items;
                 if style_has_box(&content.style) || content.background.is_some() {
                     let images = box_images(&content.style, book, bg_cache);
-                    paged.page.items.extend(paint_box(
+                    paged.page.items.open().extend(paint_box(
                         &content.style,
                         bx,
                         by,
@@ -21452,7 +21456,7 @@ fn flow_container(
                             placement.cross_size,
                         )
                     };
-                    paged.page.items.push(DisplayItem::Image(
+                    paged.page.items.open().push(DisplayItem::Image(
                         ImagePlacement {
                             rect: Rect {
                                 x: ix + if vertical { ce } else { is },
@@ -21534,7 +21538,7 @@ fn flow_container(
                 // Block paint (transform/clip/filter/z)
                 // and relative/sticky offset.
                 apply_block_paint(
-                    &mut paged.page.items[item_start..],
+                    &mut paged.page.items.open()[item_start..],
                     &content.style,
                     bx,
                     by,
@@ -21935,7 +21939,7 @@ fn layout_chapters_inner(
             width: settings.page_width,
             height: settings.page_height,
             content: geo.content_rect(),
-            items: Vec::new(),
+            items: Vec::new().into(),
             links: Vec::new(),
             lines: Vec::new(),
             ligatures: None,
@@ -21976,14 +21980,14 @@ fn layout_chapters_inner(
     };
     if let Some(style) = &paper_picture {
         let rect = (0.0, 0.0, settings.page_width, settings.page_height);
-        paged.page.items.extend(block_box_items(
+        paged.page.items.open().extend(block_box_items(
             Some(style),
             None,
             rect,
             book,
             &mut bg_cache,
         ));
-        for item in &mut paged.page.items {
+        for item in paged.page.items.open() {
             *item.z_index_mut() = i32::MIN / 2 + 1;
         }
     }
@@ -22292,7 +22296,7 @@ fn set_char_range(
 ) {
     let mut range: Option<(usize, usize)> = None;
     let mut moved: Vec<(usize, usize, usize)> = Vec::new();
-    for item in &page.items {
+    for item in page.items.opened() {
         if let DisplayItem::Glyph(g) = item {
             if g.annotation() {
                 continue;
@@ -22453,7 +22457,7 @@ fn add_margin_boxes(
                 gp.char_offset = u32::try_from(page.char_start.get()).unwrap_or(u32::MAX);
                 gp.char_len = 0;
             }
-            page.items.push(item);
+            page.items.open().push(item);
             gx += g.advance;
         }
     }
@@ -22506,7 +22510,7 @@ fn cover_links(page: &mut Page, linked: &PictureLinks) {
     cover_transformed_glyphs(page);
     // リンクの中の画像には、描く矩形の `LinkArea` を作る。文字のリンクより後に
     // 足して、重なる所は画像のリンクを先に当てる。
-    for item in &page.items {
+    for item in page.items.opened() {
         let DisplayItem::Image(image) = item else {
             continue;
         };
@@ -22577,7 +22581,7 @@ fn area_on_image(image: &ImagePlacement, area: [f32; 4]) -> Option<Rect> {
 /// `push_page` の中で詰めると、後から前のページへ背景の四角を差し込む
 /// ときに、詰めた直後の配列が倍の容量に伸びて、かえって余りが増える。
 fn shrink_page(page: &mut Page) {
-    page.items.shrink_to_fit();
+    page.items.open().shrink_to_fit();
     page.links.shrink_to_fit();
     page.lines.shrink_to_fit();
 }
@@ -23600,6 +23604,7 @@ mod hyphen_tests {
         let page = english_page(body, 110.0, "p { text-align: justify }");
         let glyphs: Vec<_> = page
             .items
+            .opened()
             .iter()
             .filter_map(|i| match i {
                 DisplayItem::Glyph(g) => Some(g),

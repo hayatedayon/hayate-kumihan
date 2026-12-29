@@ -28,12 +28,18 @@ mod group;
 // 詰めた形は、ページに持たせるまで試験だけが使う。
 #[cfg_attr(not(test), allow(dead_code))]
 mod packed;
+mod page_items;
 mod text_layer;
 mod turn;
 mod view;
 
 pub use group::{GroupEffects, Layer};
+pub(crate) use page_items::PageItems;
 pub use turn::PageTurn;
+use view::Entry;
+
+/// ページから読む字 1 つ。飾りはページから借りる。
+type PageGlyph<'a> = GlyphPlacement<Option<&'a Arc<DisplayEffects>>>;
 pub use view::{Glyph, GlyphRun, Item, Items, RectView};
 
 /// One laid-out page.
@@ -70,7 +76,7 @@ pub struct Page {
     // 本文を組む区画。`Debug` には出さない。
     pub(crate) content: Rect,
     // 描く順（後ろが上）。
-    pub(crate) items: Vec<DisplayItem>,
+    pub(crate) items: PageItems,
     // 項目の範囲に 1 度に掛ける効果。
     pub(crate) groups: group::Groups,
     pub(crate) links: Vec<LinkArea>,
@@ -144,7 +150,7 @@ impl fmt::Debug for Page {
 }
 
 /// 合字 `g` を `split` で分けた部分の、描く順で `drawn` 番目の矩形。字間の空きは、終わりの部分に入る。
-fn part_rect(g: &GlyphPlacement, split: &ligature::Split, vertical: bool, drawn: usize) -> Rect {
+fn part_rect(g: &PageGlyph<'_>, split: &ligature::Split, vertical: bool, drawn: usize) -> Rect {
     let cell = g.cell();
     // 丸ごと回した字のうち、字の始めの側が行の終わりの側に来る物は、反対の端から数える。
     let from_end = match g.orientation() {
@@ -210,7 +216,7 @@ impl<'a> LineLookup<'a> {
 
     /// [`Page::line_holding`] と同じ行。章の違うページを合わせたものは、`chapter` に字の章を
     /// 渡し、その章の行から引く（相手のページの行の箱が字を囲むことがある）。
-    fn holding(&self, glyph: &GlyphPlacement, chapter: Option<usize>) -> Option<&'a LineBox> {
+    fn holding(&self, glyph: &PageGlyph<'_>, chapter: Option<usize>) -> Option<&'a LineBox> {
         let offset = glyph.char_offset;
         let started = self
             .by_start
@@ -377,7 +383,7 @@ impl LineBox {
     }
 
     /// この行に置いた本文の字形か。字の範囲と、字のマスの中心が行の箱にあることで見分ける。
-    fn has_glyph(&self, glyph: &GlyphPlacement) -> bool {
+    fn has_glyph(&self, glyph: &PageGlyph<'_>) -> bool {
         let cell = glyph.cell();
         // `alttext` の式は、行の下へ出たり列より広かったりして行の箱から出るので、行の向きに
         // よらず、行に置いた字形の囲みで見分ける。行どうしの字は重ならないので、次の行の囲みには
@@ -459,7 +465,7 @@ impl LineInk {
     /// `item` を控えて、ページに置く。
     pub(crate) fn push(&mut self, page: &mut Page, item: DisplayItem) {
         self.note(&item);
-        page.items.push(item);
+        page.items.open().push(item);
     }
 
     /// ほかの控え（割注の 1 行）の囲みと範囲を足す。
@@ -721,7 +727,7 @@ impl Page {
             width,
             height,
             content: Rect::new(0.0, 0.0, width, height),
-            items: Vec::new(),
+            items: Vec::new().into(),
             links: Vec::new(),
             lines: Vec::new(),
             ligatures: None,
@@ -780,16 +786,16 @@ impl Page {
     /// A page with layers also gives [`Item::PushLayer`] and
     /// [`Item::PopLayer`] around the items of each.
     pub fn items(&self) -> Items<'_> {
-        Items::new(&self.items, &self.groups, None)
+        Items::new(self.items.source(), &self.groups, None)
     }
 
     /// Whether any rectangle of the page has a `backdrop-filter`. A renderer
     /// that draws part of a page can ask before it looks for what such a
     /// filter reads.
     pub fn has_backdrop_filters(&self) -> bool {
-        self.items.iter().any(|item| {
-            matches!(item, DisplayItem::Rect(rect) if !rect.effects().backdrop_filter.is_empty())
-        })
+        self.items.source().entries().any(
+            |item| matches!(item, Entry::Rect(rect) if !rect.effects().backdrop_filter.is_empty()),
+        )
     }
 
     /// Whether [`Page::items`] gives any [`Item::PushLayer`]. A renderer can
@@ -843,7 +849,7 @@ impl Page {
     /// `drop-shadow()`, items outside `rect` whose spread reaches into it are
     /// given too.
     pub fn items_in(&self, rect: Rect) -> Items<'_> {
-        Items::new(&self.items, &self.groups, Some(rect))
+        Items::new(self.items.source(), &self.groups, Some(rect))
     }
 
     /// Page background colour from the theme or CSS, when set. Renderers fill
@@ -970,7 +976,7 @@ impl Page {
             let mark = self.glyph_at_point(x, y).filter(|g| g.of_base())?;
             let range = mark.text_range();
             self.shown_glyphs()
-                .filter(|g| self.same_spread_page(g, mark))
+                .filter(|g| self.same_spread_page(g, &mark))
                 .filter(|g| {
                     let base = g.text_range();
                     base.start() < range.end() && range.start() < base.end()
@@ -1030,12 +1036,12 @@ impl Page {
     /// Add a rectangle on top of everything already on the page. To put one
     /// under the text, use [`Page::insert_behind_text`].
     pub fn push_rect(&mut self, rect: RectPlacement) {
-        self.items.push(DisplayItem::Rect(rect));
+        self.items.push_rect(rect);
     }
 
     /// Add an image on top of everything already on the page.
     pub fn push_image(&mut self, image: ImagePlacement) {
-        self.items.push(DisplayItem::Image(image));
+        self.items.push_image(image);
     }
 
     /// Change the background colour in place; see [`Page::with_background`].
@@ -1065,14 +1071,19 @@ impl Page {
     ///
     /// A glyph belongs to the fonts of the page it was laid out on, so only
     /// its decorations can be changed, through [`GlyphMut`].
+    ///
+    /// For the length of the call the page holds every glyph on its own, which
+    /// takes several times the memory of the page.
     pub fn for_each_item_mut(&mut self, mut change: impl FnMut(ItemMut<'_>)) {
-        for item in &mut self.items {
-            change(match item {
-                DisplayItem::Glyph(glyph) => ItemMut::Glyph(GlyphMut { glyph }),
-                DisplayItem::Rect(rect) => ItemMut::Rect(rect),
-                DisplayItem::Image(image) => ItemMut::Image(image),
-            });
-        }
+        self.edit(|page| {
+            for item in page.items.open() {
+                change(match item {
+                    DisplayItem::Glyph(glyph) => ItemMut::Glyph(GlyphMut { glyph }),
+                    DisplayItem::Rect(rect) => ItemMut::Rect(rect),
+                    DisplayItem::Image(image) => ItemMut::Image(image),
+                });
+            }
+        });
     }
 
     /// Keep only the items for which `keep` returns true, in their order:
@@ -1081,16 +1092,30 @@ impl Page {
     /// text range stay as they are. Layers are not asked about; one left with
     /// no items is gone.
     pub fn retain_items(&mut self, mut keep: impl FnMut(Item<'_>) -> bool) {
-        self.retain_stored(|item| {
-            let only = std::slice::from_ref(item);
-            Items::flat(only, None).next().is_some_and(&mut keep)
+        self.edit(|page| {
+            page.retain_stored(|item| {
+                let only = std::slice::from_ref(item);
+                view::Source::Open(only)
+                    .flat(0..1, None)
+                    .next()
+                    .is_some_and(&mut keep)
+            });
         });
+    }
+
+    // 項目を開いて書き換え、詰めてあったページは詰め直す。
+    fn edit(&mut self, change: impl FnOnce(&mut Self)) {
+        let packed = self.items.is_packed();
+        change(self);
+        if packed {
+            self.items.pack(self.vertical);
+        }
     }
 
     // 項目を消し、まとまりの番号を詰める。
     fn retain_stored(&mut self, mut keep: impl FnMut(&DisplayItem) -> bool) {
         if self.groups.is_none() {
-            self.items.retain(keep);
+            self.items.open().retain(keep);
             return;
         }
         self.retain_items_mut(|item| keep(item));
@@ -1099,13 +1124,13 @@ impl Page {
     /// 項目を順に直し、`keep` が偽を返した物を消して、まとまりの番号を詰める。
     pub(crate) fn retain_items_mut(&mut self, mut keep: impl FnMut(&mut DisplayItem) -> bool) {
         if self.groups.is_none() {
-            self.items.retain_mut(keep);
+            self.items.open().retain_mut(keep);
             return;
         }
         let mut kept = Vec::with_capacity(self.items.len() + 1);
         kept.push(0u32);
         let mut count = 0u32;
-        self.items.retain_mut(|item| {
+        self.items.open().retain_mut(|item| {
             let keeps = keep(item);
             count += u32::from(keeps);
             kept.push(count);
@@ -1117,14 +1142,14 @@ impl Page {
     /// `other` の項目とまとまりとリンクだけを、後ろに足す（行と合字の表は足さない）。
     pub(crate) fn append_items(&mut self, other: Page) {
         group::append(&mut self.groups, other.groups, self.items.len());
-        self.items.extend(other.items);
+        self.items.open().extend(other.items.into_vec());
         self.links.extend(other.links);
     }
 
     /// `item` をすべての項目の下に敷く。どのまとまりにも入らない。
     pub(crate) fn lay_under(&mut self, item: DisplayItem) {
         group::shift_all(&mut self.groups);
-        self.items.insert(0, item);
+        self.items.open().insert(0, item);
     }
 
     /// Put the items `range` (counted one by one, each glyph as one) in a
@@ -1161,10 +1186,23 @@ impl Page {
     /// `html` has a background gives a rectangle as large as that background.
     pub fn ink_bounds(&self) -> Option<Rect> {
         self.items
-            .iter()
-            .filter(|item| !matches!(item, DisplayItem::Glyph(g) if g.hidden()))
-            .map(DisplayItem::bounds)
+            .source()
+            .entries()
+            .filter_map(|item| match item {
+                Entry::Glyph(g) => (!g.hidden()).then(|| g.cell()),
+                Entry::Rect(rect) => Some(rect.rect()),
+                Entry::Image(image) => Some(image.rect()),
+            })
             .reduce(union_rect)
+    }
+
+    /// 項目ごとの枠（[`DisplayItem::bounds`]）を描く順に。
+    pub(crate) fn item_bounds(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.items.source().entries().map(|item| match item {
+            Entry::Glyph(g) => g.cell(),
+            Entry::Rect(rect) => rect.rect(),
+            Entry::Image(image) => image.rect(),
+        })
     }
 
     /// 本を持たずに組んだページにする。章の番号を、どの本にも無い値にする。
@@ -1217,7 +1255,7 @@ impl Page {
                 candidates
                     .iter()
                     .rev()
-                    .find(|l| self.on_line(l, g))
+                    .find(|l| self.on_line(l, &g))
                     .copied()
             });
             return drawn.or_else(|| candidates.last().copied());
@@ -1271,7 +1309,7 @@ impl Page {
                     return self.lines.iter().rposition(|l| l.rect.contains(centre));
                 }
                 let ((glyph, _), _) = self.caret_glyphs(at, None)?;
-                self.lines.iter().rposition(|l| self.on_line(l, glyph))
+                self.lines.iter().rposition(|l| self.on_line(l, &glyph))
             })
     }
 
@@ -1335,7 +1373,7 @@ impl Page {
             return Some(Self::caret_at_start(line));
         }
         let (glyph, after) = self.caret_glyphs(at, None)?.0;
-        Some(self.caret_beside(glyph, after, at.char_offset.get()))
+        Some(self.caret_beside(&glyph, after, at.char_offset.get()))
     }
 
     /// The caret for `at` as it is drawn on `line`, a line of this page. At
@@ -1371,7 +1409,7 @@ impl Page {
             && range.range().end().get() == offset;
         let ((glyph, after), last) = self.caret_glyphs(at, at_end.then_some(line))?;
         let (glyph, after) = last.map_or((glyph, after), |g| (g, true));
-        Some(self.caret_beside(glyph, after, offset))
+        Some(self.caret_beside(&glyph, after, offset))
     }
 
     /// キャレットを `at` に立てる字形（と、その後ろに立てるか）を、本文の字形を 1 回なめて選ぶ。
@@ -1381,7 +1419,7 @@ impl Page {
         &self,
         at: BookPosition,
         line: Option<&LineBox>,
-    ) -> Option<((&GlyphPlacement, bool), Option<&GlyphPlacement>)> {
+    ) -> Option<((PageGlyph<'_>, bool), Option<PageGlyph<'_>>)> {
         let offset = at.char_offset.get();
         // 章の違うページを合わせたものは範囲が空なので、字の章で選ぶ。
         let mixed = !self.spread_pages.is_empty();
@@ -1400,12 +1438,12 @@ impl Page {
         // 同じ範囲の字形（`alttext` の式）は 1 つの大きな字で、前の位置は先頭の行の行に沿った
         // 先頭の字形、後ろの位置は最後の行の末尾の字形で決める。
         // 選んだ字形は、行の番号と組で持つ。行は式の字形だけで引き、前の字形の行から探す。
-        type Placed<'a> = (&'a GlyphPlacement, Option<usize>);
+        type Placed<'a> = (PageGlyph<'a>, Option<usize>);
         // 行を読み進むほど大きくなる値の、字の手前の端と後ろの端。回したページの逆に読む行では、
         // 左か上が後ろになる。行は式の字形の行で、行を渡されなくても回した向きが分かる。
         let ends = |(g, row): Placed| {
             let line = row.map(|i| &self.lines[i]).or(line);
-            let (start, length) = if self.reading_direction(g, line).is_vertical() {
+            let (start, length) = if self.reading_direction(&g, line).is_vertical() {
                 (g.y, g.cell_h)
             } else {
                 (g.x, g.cell_w)
@@ -1417,10 +1455,10 @@ impl Page {
             }
         };
         let before = |g: Placed, chosen: Placed| {
-            same_chars(g.0, chosen.0) && (g.1, ends(g).0) < (chosen.1, ends(chosen).0)
+            same_chars(&g.0, &chosen.0) && (g.1, ends(g).0) < (chosen.1, ends(chosen).0)
         };
         let past = |g: Placed, chosen: Placed| {
-            same_chars(g.0, chosen.0) && (g.1, ends(g).1) > (chosen.1, ends(chosen).1)
+            same_chars(&g.0, &chosen.0) && (g.1, ends(g).1) > (chosen.1, ends(chosen).1)
         };
         let mut row = 0;
         for g in self.base_glyphs() {
@@ -1430,7 +1468,7 @@ impl Page {
                 continue;
             }
             let elsewhere = if mixed {
-                self.placement_chapter(g) != at.chapter_index
+                self.placement_chapter(&g) != at.chapter_index
             } else {
                 end > self.char_end.get() && !self.holds_moved(CharOffset::new(start))
             };
@@ -1439,7 +1477,7 @@ impl Page {
             }
             let index = g
                 .described()
-                .then(|| self.line_index_from(g, row))
+                .then(|| self.line_index_from(&g, row))
                 .flatten();
             row = index.unwrap_or(row);
             let p = (g, index);
@@ -1450,7 +1488,7 @@ impl Page {
                 if ending.is_none_or(|e| past(p, e)) {
                     ending = Some(p);
                 }
-                if on_line.is_none_or(|o| past(p, o)) && line.is_some_and(|l| self.on_line(l, g)) {
+                if on_line.is_none_or(|o| past(p, o)) && line.is_some_and(|l| self.on_line(l, &g)) {
                     on_line = Some(p);
                 }
             }
@@ -1458,7 +1496,7 @@ impl Page {
                 following = Some((start, p));
             }
             if last.is_none_or(|(e, l): (usize, Placed)| {
-                end > e || (end == e && (!same_chars(g, l.0) || past(p, l)))
+                end > e || (end == e && (!same_chars(&g, &l.0) || past(p, l)))
             }) {
                 last = Some((end, p));
             }
@@ -1475,7 +1513,7 @@ impl Page {
     /// 空白や約物は、実際に描いた並びで決める。右から左の字は、本文の順で隣の右から左の字との位置
     /// （隣が無ければ右から左）。空白や約物は、同じ行で本文の順に 1 つ前の字形（行の頭では 1 つ後ろ）
     /// との位置。`line` は字形の行で、比べる相手はその行の字形に限る。
-    fn right_to_left(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> bool {
+    fn right_to_left(&self, glyph: &PageGlyph<'_>, line: Option<&LineBox>) -> bool {
         use unicode_bidi::BidiClass::{AL, AN, EN, L, R};
         if self.cell_of_same_chars(glyph, line).is_some() {
             return false;
@@ -1492,19 +1530,19 @@ impl Page {
         let vertical = direction.is_vertical();
         for g in self.base_glyphs() {
             // 行の分からない字は、字のマスが同じ高さ（縦なら同じ位置）の字と比べる。
-            if !self.same_spread_page(g, glyph) {
+            if !self.same_spread_page(&g, glyph) {
                 continue;
             }
             let same_row = match line {
                 // 割注の 2 行は同じ行に入るので、行の直角の向きに重ならない字（もう一方の行）は
                 // 比べない。
                 Some(line) if vertical => {
-                    self.on_line(line, g)
+                    self.on_line(line, &g)
                         && g.x < glyph.x + glyph.cell_w - 0.5
                         && glyph.x < g.x + g.cell_w - 0.5
                 }
                 Some(line) => {
-                    self.on_line(line, g)
+                    self.on_line(line, &g)
                         && g.y < glyph.y + glyph.cell_h - 0.5
                         && glyph.y < g.y + g.cell_h - 0.5
                 }
@@ -1531,7 +1569,7 @@ impl Page {
             }
         }
         // 行を読み進むほど大きくなる値。
-        let along = |g: &GlyphPlacement| match direction {
+        let along = |g: &PageGlyph<'_>| match direction {
             FlowDirection::LeftToRight => g.x,
             FlowDirection::RightToLeft => -g.x,
             FlowDirection::TopToBottom => g.y,
@@ -1544,14 +1582,14 @@ impl Page {
             after = after.filter(|&(o, _)| o == end);
         }
         match (before, after) {
-            (Some((_, b)), _) => along(glyph) < along(b),
-            (None, Some((_, a))) => along(a) < along(glyph),
+            (Some((_, b)), _) => along(glyph) < along(&b),
+            (None, Some((_, a))) => along(&a) < along(glyph),
             (None, None) => strong_rtl,
         }
     }
 
     /// `glyph` の前（`after` なら後ろ）に立てるキャレット。`offset` はその位置。
-    fn caret_beside(&self, glyph: &GlyphPlacement, after: bool, offset: usize) -> Rect {
+    fn caret_beside(&self, glyph: &PageGlyph<'_>, after: bool, offset: usize) -> Rect {
         let cell = glyph.cell();
         let line = self.line_holding(glyph);
         let direction = self.reading_direction(glyph, line);
@@ -1579,7 +1617,7 @@ impl Page {
                 .shown_glyphs()
                 .filter(|g| self.same_spread_page(g, glyph))
                 .filter(|g| line.is_none_or(|line| self.on_line(line, g)));
-            nearest_glyph(near, x, y).is_some_and(|g| self.offset_beside(g, line, x, y) == offset)
+            nearest_glyph(near, x, y).is_some_and(|g| self.offset_beside(&g, line, x, y) == offset)
         };
         // 行の直角の向きは行の箱いっぱい。変形した字は、描いた所に合わせる。
         // 縦中横のように字が横に並ぶ所は、行いっぱいの線の中心が隣の字に当たるので、字の幅にする。
@@ -1602,7 +1640,7 @@ impl Page {
 
     /// `glyph` の字を読み進む向き。行があれば行の向き、無ければ回した字は字の向き、
     /// ほかはその字のページの向き。
-    fn reading_direction(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> FlowDirection {
+    fn reading_direction(&self, glyph: &PageGlyph<'_>, line: Option<&LineBox>) -> FlowDirection {
         match (line, glyph.orientation()) {
             (Some(line), _) => line.inline_direction(),
             (None, GlyphOrientation::TurnedRight) => FlowDirection::TopToBottom,
@@ -1625,7 +1663,7 @@ impl Page {
     ) {
         debug_assert_eq!(
             ink,
-            LineInk::of(self.items.get(from..).unwrap_or_default()),
+            LineInk::of(self.items.opened().get(from..).unwrap_or_default()),
             "字形は LineInk::push で置く"
         );
         let LineInk { text, range } = ink;
@@ -1679,9 +1717,7 @@ impl Page {
     /// ここと [`Page::append`] と `scale_translate` に足す。
     pub(crate) fn shift_from(&mut self, from: PlacedFrom, dx: f32, dy: f32) {
         group::place(&mut self.groups, from.items, 1.0, dx, dy);
-        for item in self.items.get_mut(from.items..).unwrap_or_default() {
-            item.translate(dx, dy);
-        }
+        self.items.translate(from.items, dx, dy);
         for link in self.links.get_mut(from.links..).unwrap_or_default() {
             link.rect.x += dx;
             link.rect.y += dy;
@@ -1707,7 +1743,7 @@ impl Page {
             .collect();
         by_start.sort_unstable();
         // 字形を置いた最初の行の番号。字の範囲がその字を含む行だけを、始まりの近いほうから見る。
-        let line_of = |g: &GlyphPlacement| {
+        let line_of = |g: &PageGlyph<'_>| {
             let after = by_start.partition_point(|&(start, _)| start <= g.char_offset);
             by_start[..after]
                 .iter()
@@ -1718,14 +1754,14 @@ impl Page {
                 .last()
         };
         let (mut items, mut lines) = (0, 0);
-        for item in &self.items {
+        for item in self.items.opened() {
             let mut next = lines;
             if let DisplayItem::Glyph(g) = item {
                 if !g.annotation()
                     && g.char_len > 0
-                    && !(lines > 0 && self.on_line(&self.lines[lines - 1], g))
+                    && !(lines > 0 && self.on_line(&self.lines[lines - 1], &g.borrowed()))
                 {
-                    if let Some(at) = line_of(g) {
+                    if let Some(at) = line_of(&g.borrowed()) {
                         next = lines.max(at + 1);
                     }
                 }
@@ -1797,7 +1833,7 @@ impl Page {
     /// `other` の項目・リンク・行を、後ろに足す。`other` は、同じ組版の結果のページ。
     pub(crate) fn append(&mut self, other: Page) {
         group::append(&mut self.groups, other.groups, self.items.len());
-        self.items.extend(other.items);
+        self.items.open().extend(other.items.into_vec());
         self.links.extend(other.links);
         self.lines.extend(other.lines);
         self.text_layers.extend(other.text_layers);
@@ -1820,12 +1856,12 @@ impl Page {
     }
 
     /// `g` が [`Page::parts`] で分かれうるか。行を探す前に見る。
-    fn may_split(&self, g: &GlyphPlacement) -> bool {
+    fn may_split(&self, g: &PageGlyph<'_>) -> bool {
         g.may_be_ligature() && self.ligatures.is_some()
     }
 
     /// 合字 `g` の分け方。分けない字形は `None`。`vertical` は字形の行の向き。
-    fn split_of(&self, g: &GlyphPlacement, vertical: bool) -> Option<&ligature::Split> {
+    fn split_of(&self, g: &PageGlyph<'_>, vertical: bool) -> Option<&ligature::Split> {
         if !self.may_split(g) {
             return None;
         }
@@ -1849,7 +1885,7 @@ impl Page {
     /// 分けない字形は `None`。`line` は字形の行。`right_to_left` は [`Page::right_to_left`] の値。
     fn parts(
         &self,
-        g: &GlyphPlacement,
+        g: &PageGlyph<'_>,
         line: Option<&LineBox>,
         right_to_left: bool,
     ) -> Option<Vec<Part>> {
@@ -1937,7 +1973,7 @@ impl Page {
         for layer in &mut self.text_layers {
             layer.scale_translate(scale, dx, dy);
         }
-        for item in &mut self.items {
+        for item in self.items.open() {
             match item {
                 DisplayItem::Glyph(g) => {
                     g.x = g.x * scale + dx;
@@ -2054,12 +2090,12 @@ impl Page {
     }
 
     /// 2 つの字が同じ字のページのものか。章の違うページを合わせていなければ、いつも同じ。
-    fn same_spread_page(&self, a: &GlyphPlacement, b: &GlyphPlacement) -> bool {
+    fn same_spread_page(&self, a: &PageGlyph<'_>, b: &PageGlyph<'_>) -> bool {
         self.spread_pages.is_empty() || a.effects().spread_page == b.effects().spread_page
     }
 
     /// 字のあるページを読み進む向き。行の分からない字に使う。
-    fn page_direction(&self, glyph: &GlyphPlacement) -> FlowDirection {
+    fn page_direction(&self, glyph: &PageGlyph<'_>) -> FlowDirection {
         self.spread_page_of(glyph).map_or_else(
             || inline_flow(self.vertical, self.inline_reversed),
             |part| part.inline,
@@ -2067,14 +2103,14 @@ impl Page {
     }
 
     /// `line` に置いた本文の字形か。章の違うページの行は、同じ位置の字を持つことがある。
-    fn on_line(&self, line: &LineBox, glyph: &GlyphPlacement) -> bool {
+    fn on_line(&self, line: &LineBox, glyph: &PageGlyph<'_>) -> bool {
         (self.spread_pages.is_empty()
             || line.range().chapter_index() == self.placement_chapter(glyph))
             && line.has_glyph(glyph)
     }
 
     /// [`Page::line_holding`] を、行の一覧 `lines` から引く。
-    fn line_from<'a>(&self, lines: &LineLookup<'a>, glyph: &GlyphPlacement) -> Option<&'a LineBox> {
+    fn line_from<'a>(&self, lines: &LineLookup<'a>, glyph: &PageGlyph<'_>) -> Option<&'a LineBox> {
         let chapter = (!self.spread_pages.is_empty()).then(|| self.placement_chapter(glyph));
         lines.holding(glyph, chapter)
     }
@@ -2096,7 +2132,7 @@ impl Page {
         // 装飾は 1 つの区間の項目で分け合っているので、印を付けた写しも分け合う。
         let mut marked: HashMap<*const DisplayEffects, Arc<DisplayEffects>> = HashMap::new();
         let mut originals = Vec::new();
-        for item in &mut other.items {
+        for item in other.items.open() {
             let own = match item {
                 DisplayItem::Glyph(glyph) => &mut glyph.effects,
                 DisplayItem::Rect(rect) => &mut rect.effects,
@@ -2132,15 +2168,15 @@ impl Page {
         self.base_glyphs().next().is_some()
     }
 
-    fn base_glyphs(&self) -> impl DoubleEndedIterator<Item = &GlyphPlacement> {
-        self.items.iter().filter_map(|item| match item {
-            DisplayItem::Glyph(g) if !g.annotation() => Some(g),
+    fn base_glyphs(&self) -> impl DoubleEndedIterator<Item = PageGlyph<'_>> {
+        self.items.source().entries().filter_map(|item| match item {
+            Entry::Glyph(g) if !g.annotation() => Some(g),
             _ => None,
         })
     }
 
     /// 点や範囲で指せる本文の字。`visibility: hidden` の字は除く。
-    fn shown_glyphs(&self) -> impl Iterator<Item = &GlyphPlacement> {
+    fn shown_glyphs(&self) -> impl Iterator<Item = PageGlyph<'_>> {
         self.base_glyphs().filter(|g| !g.hidden())
     }
 
@@ -2171,7 +2207,7 @@ impl Page {
         }
         .filter(|&(of, r)| {
             self.shown_glyphs()
-                .any(|g| self.same_spread_page(g, of) && in_range(g, r.start(), r.end()))
+                .any(|g| self.same_spread_page(&g, &of) && in_range(&g, r.start(), r.end()))
         });
         // 字の無い所で空行の中なら、その改行の位置。
         if self.glyph_at_point(x, y).is_none() {
@@ -2192,13 +2228,13 @@ impl Page {
         }
         let shown = self.shown_glyphs().filter(|g| {
             within.is_none_or(|(of, r)| {
-                self.same_spread_page(g, of) && in_range(g, r.start(), r.end())
+                self.same_spread_page(g, &of) && in_range(g, r.start(), r.end())
             })
         });
         let glyph = nearest_glyph(shown, x, y)?;
-        let offset = self.offset_beside(glyph, self.line_holding(glyph), x, y);
+        let offset = self.offset_beside(&glyph, self.line_holding(&glyph), x, y);
         Some(BookPosition::new(
-            self.placement_chapter(glyph),
+            self.placement_chapter(&glyph),
             CharOffset::new(offset),
         ))
     }
@@ -2206,7 +2242,7 @@ impl Page {
     /// 点（`x`, `y`）が指す、`glyph` の前か後ろの位置。`line` は字形の行。
     fn offset_beside(
         &self,
-        glyph: &GlyphPlacement,
+        glyph: &PageGlyph<'_>,
         line: Option<&LineBox>,
         x: f32,
         y: f32,
@@ -2255,7 +2291,7 @@ impl Page {
 
     /// `glyph` と同じ範囲を持つ字形（`alttext` の式）がほかにもあれば、まとめて囲む矩形。`line` を
     /// 渡したときは、その行の字形だけを囲む。
-    fn cell_of_same_chars(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> Option<Rect> {
+    fn cell_of_same_chars(&self, glyph: &PageGlyph<'_>, line: Option<&LineBox>) -> Option<Rect> {
         // 式の字形でなければ、ページの字形をなめない。
         if !glyph.described() || glyph.char_len == 0 {
             return None;
@@ -2266,13 +2302,13 @@ impl Page {
             .filter(|g| same_chars(g, glyph))
             .inspect(|_| count += 1)
             .filter(|g| line.is_none_or(|l| self.on_line(l, g)))
-            .map(GlyphPlacement::cell)
+            .map(|g| g.cell())
             .reduce(union_rect);
         all.filter(|_| count > 1)
     }
 
     /// `glyph` と同じ範囲の字形が、`line` より前の行と後ろの行にあるか。
-    fn lines_around(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> (bool, bool) {
+    fn lines_around(&self, glyph: &PageGlyph<'_>, line: Option<&LineBox>) -> (bool, bool) {
         let Some(at) = line.and_then(|line| self.lines.iter().position(|l| l == line)) else {
             return (false, false);
         };
@@ -2280,7 +2316,7 @@ impl Page {
         self.shown_glyphs()
             .filter(|g| same_chars(g, glyph))
             .filter_map(|g| {
-                let index = self.line_index_from(g, row);
+                let index = self.line_index_from(&g, row);
                 row = index.unwrap_or(row);
                 index
             })
@@ -2290,18 +2326,18 @@ impl Page {
     }
 
     /// `glyph` を置いた行。
-    fn line_holding(&self, glyph: &GlyphPlacement) -> Option<&LineBox> {
+    fn line_holding(&self, glyph: &PageGlyph<'_>) -> Option<&LineBox> {
         self.line_index(glyph).map(|i| &self.lines[i])
     }
 
     /// `glyph` を置いた行の番号。
-    fn line_index(&self, glyph: &GlyphPlacement) -> Option<usize> {
+    fn line_index(&self, glyph: &PageGlyph<'_>) -> Option<usize> {
         self.lines.iter().rposition(|l| self.on_line(l, glyph))
     }
 
     /// 式の字形を置いた行の番号。`from` の行から先を先に探す。字形は行の順に並ぶので、続けて
     /// 引くと、行の数だけなめ直さずに済む。
-    fn line_index_from(&self, glyph: &GlyphPlacement, from: usize) -> Option<usize> {
+    fn line_index_from(&self, glyph: &PageGlyph<'_>, from: usize) -> Option<usize> {
         let from = from.min(self.lines.len());
         (from..self.lines.len())
             .chain(0..from)
@@ -2333,7 +2369,7 @@ impl Page {
             // まとまりの続きの字形は範囲を持たない。終わりが同じ、前の字形の範囲を返す。
             holder = self
                 .base_glyphs()
-                .filter(|g| self.same_spread_page(g, found))
+                .filter(|g| self.same_spread_page(g, &found))
                 .find(|g| {
                     let range = g.text_range();
                     !range.is_empty() && range.end() == found.text_range().end()
@@ -2342,13 +2378,13 @@ impl Page {
         let mut range = holder.text_range();
         if !found.annotation() {
             // 合字は、点の下の部分の字だけ。
-            let line = self.line_holding(holder);
-            let right_to_left = self.right_to_left(holder, line);
-            if let Some(parts) = self.parts(holder, line, right_to_left) {
-                let (x, y) = in_cell(found, x, y);
+            let line = self.line_holding(&holder);
+            let right_to_left = self.right_to_left(&holder, line);
+            if let Some(parts) = self.parts(&holder, line, right_to_left) {
+                let (x, y) = in_cell(&found, x, y);
                 if let Some(part) = self.part_at(
                     &parts,
-                    self.reading_direction(holder, line).is_vertical(),
+                    self.reading_direction(&holder, line).is_vertical(),
                     x,
                     y,
                 ) {
@@ -2356,22 +2392,22 @@ impl Page {
                 }
             }
         }
-        (!range.is_empty()).then(|| ChapterRange::new(self.placement_chapter(found), range))
+        (!range.is_empty()).then(|| ChapterRange::new(self.placement_chapter(&found), range))
     }
 
     /// 点の下にある、本文の字か、親文字の読みと圏点の字形。
-    fn glyph_at_point(&self, x: f32, y: f32) -> Option<&GlyphPlacement> {
+    fn glyph_at_point(&self, x: f32, y: f32) -> Option<PageGlyph<'_>> {
         let glyphs = || {
-            self.items.iter().filter_map(|item| match item {
-                DisplayItem::Glyph(g) if (!g.annotation() || g.of_base()) && !g.hidden() => Some(g),
+            self.items.source().entries().filter_map(|item| match item {
+                Entry::Glyph(g) if (!g.annotation() || g.of_base()) && !g.hidden() => Some(g),
                 _ => None,
             })
         };
-        let mut found: Option<(&GlyphPlacement, i32)> = None;
+        let mut found: Option<(PageGlyph<'_>, i32)> = None;
         for g in glyphs().filter(|g| covers_point(g, x, y)) {
             let layer = paint_layer(g.z_index);
             // 同じ層なら本文の字を先にする。本文どうし、読みどうしは `paints_over` で決める。
-            let above = |(top, k): (&GlyphPlacement, i32)| {
+            let above = |(top, k): (PageGlyph<'_>, i32)| {
                 layer > k
                     || (layer == k
                         && (top.annotation() && !g.annotation()
@@ -2385,13 +2421,13 @@ impl Page {
             return Some(g);
         }
         // 読みの字の間。同じ行に続く、同じ親文字の読みは、ひと続きとして扱う。
-        let mut run: Option<(&GlyphPlacement, Rect)> = None;
+        let mut run: Option<(PageGlyph<'_>, Rect)> = None;
         for g in glyphs().filter(|g| g.of_base() && g.effects().transform.is_none()) {
             run = match run {
                 Some((first, around))
                     if g.text_range() == first.text_range()
-                        && self.same_spread_page(g, first)
-                        && if self.page_direction(first).is_vertical() {
+                        && self.same_spread_page(&g, &first)
+                        && if self.page_direction(&first).is_vertical() {
                             (g.x - first.x).abs() < 1.0
                         } else {
                             (g.y - first.y).abs() < 1.0
@@ -2472,7 +2508,7 @@ impl Page {
         let mut rects: Vec<Rect> = Vec::new();
         // 区間ごとの、描く所を囲む矩形と、`transform` のある字があるか。
         let mut drawn: Vec<(Rect, bool)> = Vec::new();
-        let mut previous: Option<&GlyphPlacement> = None;
+        let mut previous: Option<PageGlyph<'_>> = None;
         // 直前の字形の行（式の字形だけ）と、次の式の字形の行を探し始める行。
         let (mut row, mut hint) = (None, 0);
         // 向きの違う行か、逆に読む行（回したページだけ）があるページだけ、字の行を引く。
@@ -2485,27 +2521,27 @@ impl Page {
             })
             .then(|| LineLookup::new(&self.lines));
         for g in self.shown_glyphs() {
-            if !in_range(g, start, end) || (part != 0 && g.effects().spread_page != part) {
+            if !in_range(&g, start, end) || (part != 0 && g.effects().spread_page != part) {
                 continue;
             }
             // 同じ範囲の字形（`alttext` の式）は、行ごとにまとめて 1 つの矩形にする。
             let above = row;
             row = g
                 .described()
-                .then(|| self.line_index_from(g, hint))
+                .then(|| self.line_index_from(&g, hint))
                 .flatten();
             hint = row.unwrap_or(hint);
-            let joined = previous.is_some_and(|p| same_chars(p, g)) && above == row;
+            let joined = previous.is_some_and(|p| same_chars(&p, &g)) && above == row;
             previous = Some(g);
             let mut r = g.cell();
             // 合字は、範囲に入る部分だけ。全部の字が入る合字はマスのままなので、部分を求めない。
             let at_char = g.char_offset as usize;
             let cut_by_range =
                 at_char < start.get() || at_char + usize::from(g.char_len) > end.get();
-            let parts = (cut_by_range && self.may_split(g))
+            let parts = (cut_by_range && self.may_split(&g))
                 .then(|| {
-                    let line = self.line_holding(g);
-                    self.parts(g, line, self.right_to_left(g, line))
+                    let line = self.line_holding(&g);
+                    self.parts(&g, line, self.right_to_left(&g, line))
                 })
                 .flatten();
             if let Some(parts) = parts {
@@ -2521,7 +2557,7 @@ impl Page {
             }
             // 逆に読む行は、次の字が手前（左か上）に来る。
             let (vertical, reversed) = lookup.as_ref().map_or((vertical, false), |lines| {
-                let direction = self.reading_direction(g, self.line_from(lines, g));
+                let direction = self.reading_direction(&g, self.line_from(lines, &g));
                 (direction.is_vertical(), direction.is_reversed())
             });
             let merged = merge_rect(&mut rects, r, vertical, reversed, joined);
@@ -2575,7 +2611,8 @@ impl Page {
         // どの字も同じ層にあるページ（ほとんどのページ）は、最初の覆う字が答え。
         let flat = self
             .items
-            .iter()
+            .source()
+            .entries()
             .all(|item| paint_layer(item.z_index()) == 0);
         // 行の向きが混じるページだけ、合字の行を探す。
         let turned = self
@@ -2595,7 +2632,7 @@ impl Page {
                     && cy <= area.y + area.height
             };
             // 合字は、どれかの部分の中心が入れば覆う。部分を求めるのは、四角が字の一部にだけ重なるとき。
-            let covers = |glyph: &GlyphPlacement| {
+            let covers = |glyph: &PageGlyph<'_>| {
                 let transform = glyph.effects().transform;
                 let cell = transformed_bounds(glyph.cell(), transform);
                 if !self.may_split(glyph) {
@@ -2634,10 +2671,11 @@ impl Page {
             // 覆う字のうち、上に描くものの中で最初の字。
             let covering = |wanted: Option<ChapterRange>| {
                 let mut found: Option<(usize, i32)> = None;
-                for (index, item) in self.items.iter().enumerate() {
-                    let DisplayItem::Glyph(glyph) = item else {
+                for (index, item) in self.items.source().entries().enumerate() {
+                    let Entry::Glyph(glyph) = item else {
                         continue;
                     };
+                    let glyph = &glyph;
                     let wanted = wanted.is_none_or(|r| {
                         !glyph.annotation()
                             && (self.spread_pages.is_empty()
@@ -2658,10 +2696,13 @@ impl Page {
             // 覆う字が無ければ、最初の字の下に敷く。
             let glyph = covered.or_else(|| {
                 self.items
-                    .iter()
-                    .position(|item| matches!(item, DisplayItem::Glyph(_)))
+                    .source()
+                    .entries()
+                    .position(|item| matches!(item, Entry::Glyph(_)))
             });
-            if let Some(DisplayItem::Glyph(glyph)) = glyph.and_then(|i| self.items.get(i)) {
+            if let Some(Entry::Glyph(glyph)) =
+                glyph.map(|i| self.items.source().entry(i, &mut Default::default()))
+            {
                 rect.z_index = glyph.z_index;
             }
             // 覆う字の下に敷く矩形は、その字と同じまとまりに入る。覆う字の無い矩形は、
@@ -2676,7 +2717,7 @@ impl Page {
                     group::inserted_outside(&mut self.groups, index)
                 }
             };
-            self.items.insert(index, DisplayItem::Rect(rect));
+            self.items.insert_rect(index, rect);
         }
     }
 
@@ -2715,9 +2756,17 @@ impl Page {
     /// put the ones to keep in again afterwards. A rectangle added with
     /// [`push_rect`](Page::push_rect), or put into `items` directly, stays.
     pub fn clear_highlights(&mut self) {
-        self.retain_stored(
-            |item| !matches!(item, DisplayItem::Rect(rect) if matches!(rect.mark, RectMark::Added)),
-        );
+        if self.groups.is_some() && self.items.has_added_rects() {
+            let mut count = 0u32;
+            let kept: Vec<u32> = std::iter::once(0)
+                .chain(self.items.source().entries().map(|item| {
+                    count += u32::from(!matches!(item, Entry::Rect(rect) if rect.is_added()));
+                    count
+                }))
+                .collect();
+            group::renumber(&mut self.groups, &kept);
+        }
+        self.items.remove_added_rects();
     }
 
     /// Put the items in painting order: a stable sort by `z-index`, and within
@@ -2730,10 +2779,13 @@ impl Page {
         debug_assert!(self.groups.is_none(), "sorting would tear layers apart");
         if !self
             .items
+            .opened()
             .windows(2)
             .all(|w| paint_layer(w[0].z_index()) <= paint_layer(w[1].z_index()))
         {
-            self.items.sort_by_key(|item| paint_layer(item.z_index()));
+            self.items
+                .open()
+                .sort_by_key(|item| paint_layer(item.z_index()));
         }
         // 押した所のリンクは後ろから探すので、リンクも描く順に並べる。
         self.links.sort_by_key(|link| paint_layer(link.z_index));
@@ -2741,8 +2793,8 @@ impl Page {
 
     /// Images placed on this page, in drawing order.
     pub fn images(&self) -> impl Iterator<Item = &ImagePlacement> {
-        self.items.iter().filter_map(|item| match item {
-            DisplayItem::Image(img) => Some(img),
+        self.items.source().entries().filter_map(|item| match item {
+            Entry::Image(img) => Some(img),
             _ => None,
         })
     }
@@ -2750,10 +2802,14 @@ impl Page {
     /// Topmost image drawn at the point (see [`ImagePlacement::contains`]), for
     /// tap-to-zoom. `None` when the point is not on an image.
     pub fn image_at_point(&self, x: f32, y: f32) -> Option<&ImagePlacement> {
-        self.items.iter().rev().find_map(|item| match item {
-            DisplayItem::Image(img) if img.contains(x, y) => Some(img),
-            _ => None,
-        })
+        self.items
+            .source()
+            .entries()
+            .rev()
+            .find_map(|item| match item {
+                Entry::Image(img) if img.contains(x, y) => Some(img),
+                _ => None,
+            })
     }
 }
 
@@ -2763,7 +2819,7 @@ const POSITIONED: i32 = 1 << 30;
 
 /// 点にいちばん近いマスの字形。
 /// 本文の同じ字の並びを指す字形か。
-fn same_chars(a: &GlyphPlacement, b: &GlyphPlacement) -> bool {
+fn same_chars(a: &PageGlyph<'_>, b: &PageGlyph<'_>) -> bool {
     a.described()
         && b.described()
         // 章の違う見開きでは、左右のページが同じ番号の字を持つ。
@@ -2774,12 +2830,12 @@ fn same_chars(a: &GlyphPlacement, b: &GlyphPlacement) -> bool {
 }
 
 fn nearest_glyph<'a>(
-    glyphs: impl Iterator<Item = &'a GlyphPlacement>,
+    glyphs: impl Iterator<Item = PageGlyph<'a>>,
     x: f32,
     y: f32,
-) -> Option<&'a GlyphPlacement> {
+) -> Option<PageGlyph<'a>> {
     // 同じ距離なら、上に描いた字を選ぶ。
-    let mut best: Option<(&GlyphPlacement, f32, i32)> = None;
+    let mut best: Option<(PageGlyph<'_>, f32, i32)> = None;
     // Marks have an empty cell; their base glyph carries the same chars.
     for g in glyphs.filter(|g| g.cell_w > 0.0 && g.cell_h > 0.0) {
         let dist = distance_squared(transformed_bounds(g.cell(), g.effects().transform), x, y);
@@ -2920,7 +2976,7 @@ pub(crate) fn restack(z_index: i32, box_z: i32) -> i32 {
 }
 
 /// 点を、字の `transform` を掛ける前のマスの上に戻す。戻せない変形は、中心どうしを合わせる。
-fn in_cell(g: &GlyphPlacement, x: f32, y: f32) -> (f32, f32) {
+fn in_cell(g: &PageGlyph<'_>, x: f32, y: f32) -> (f32, f32) {
     let Some(m) = g.effects().transform else {
         return (x, y);
     };
@@ -2941,7 +2997,7 @@ fn in_cell(g: &GlyphPlacement, x: f32, y: f32) -> (f32, f32) {
 
 /// 字が `start..end` の範囲にあるか。クラスタの 2 つ目からの字は、そこで終わる字と一緒に扱う。
 /// 点が、描いた字のマスの中にあるか。
-fn covers_point(g: &GlyphPlacement, x: f32, y: f32) -> bool {
+fn covers_point(g: &PageGlyph<'_>, x: f32, y: f32) -> bool {
     if g.cell_w <= 0.0 || g.cell_h <= 0.0 {
         return false;
     }
@@ -2960,7 +3016,7 @@ fn covers_point(g: &GlyphPlacement, x: f32, y: f32) -> bool {
     x >= cell.x && x < cell.x + cell.width && y >= cell.y && y < cell.y + cell.height
 }
 
-fn in_range(g: &GlyphPlacement, start: CharOffset, end: CharOffset) -> bool {
+fn in_range(g: &PageGlyph<'_>, start: CharOffset, end: CharOffset) -> bool {
     let at = g.char_offset as usize;
     if g.continues_cluster() {
         at > start.get() && at <= end.get()
@@ -3286,6 +3342,50 @@ impl EffectsRef for Option<Arc<DisplayEffects>> {
 impl EffectsRef for Option<&Arc<DisplayEffects>> {
     fn shared(&self) -> Option<&Arc<DisplayEffects>> {
         *self
+    }
+}
+
+impl GlyphPlacement<Option<&Arc<DisplayEffects>>> {
+    /// 飾りを持つ形の写し。
+    fn owned(self) -> GlyphPlacement {
+        let GlyphPlacement {
+            font_id,
+            effects,
+            x,
+            y,
+            cell_w,
+            cell_h,
+            font_size,
+            char_offset,
+            z_index,
+            color,
+            ch,
+            draw,
+            offset,
+            glyph_id,
+            weight,
+            char_len,
+            kind,
+        } = self;
+        GlyphPlacement {
+            font_id,
+            effects: effects.cloned(),
+            x,
+            y,
+            cell_w,
+            cell_h,
+            font_size,
+            char_offset,
+            z_index,
+            color,
+            ch,
+            draw,
+            offset,
+            glyph_id,
+            weight,
+            char_len,
+            kind,
+        }
     }
 }
 
@@ -5966,7 +6066,7 @@ mod tests {
             ..Default::default()
         }));
         let mut page = Page::new(100.0, 100.0);
-        page.items = vec![DisplayItem::Image(placed)];
+        *page.items = vec![DisplayItem::Image(placed)];
         page.scale_translate(2.0, 5.0, 7.0);
         assert_eq!(
             page.items[0].effects().transform,
@@ -5978,7 +6078,7 @@ mod tests {
     #[test]
     fn changing_items_in_place_keeps_their_number_and_order() {
         let mut page = Page::new(100.0, 100.0);
-        page.items = vec![
+        *page.items = vec![
             DisplayItem::Image(image(0.0, 0.0, 0, 1)),
             DisplayItem::Rect(RectPlacement::new(
                 Rect::new(1.0, 2.0, 3.0, 4.0),
@@ -6034,7 +6134,7 @@ mod tests {
     #[test]
     fn a_point_on_overlapping_images_hits_the_one_painted_on_top() {
         let mut page = Page::new(100.0, 100.0);
-        page.items = vec![
+        *page.items = vec![
             DisplayItem::Image(image(0.0, 0.0, 0, 1)),
             DisplayItem::Image(image(10.0, 10.0, 0, 2)),
         ];
@@ -6054,7 +6154,8 @@ mod tests {
         page.items = order
             .iter()
             .map(|&(x, z)| DisplayItem::Image(image(x, 0.0, z, 9)))
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         page.sort_by_paint_order();
         let xs: Vec<f32> = page.items.iter().map(|i| i.bounds().x).collect();
         assert_eq!(xs, vec![3.0, 1.0, 4.0, 0.0, 2.0]);

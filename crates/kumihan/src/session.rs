@@ -187,7 +187,7 @@ impl Laid {
     /// ページに、その字が使う利用者の字体の持ち手を持たせる。`fonts` は組む前に取ったもの。
     fn keeping(mut self, fonts: &[Arc<UserFontHold>]) -> Self {
         for page in &mut self.pages {
-            keep_user_fonts(page, fonts);
+            hand_out(page, fonts);
         }
         self
     }
@@ -195,7 +195,7 @@ impl Laid {
 
 impl LaidPage {
     fn keeping(mut self, fonts: &[Arc<UserFontHold>]) -> Self {
-        keep_user_fonts(&mut self.page, fonts);
+        hand_out(&mut self.page, fonts);
         self
     }
 }
@@ -254,6 +254,13 @@ pub struct BookSession {
 /// 隠れた字の範囲を左右する設定の値（ページの幅と高さと字の大きさ、配色、利用者の CSS）。
 type HiddenKey = ([u32; 3], crate::ColorScheme, Option<String>);
 
+/// 組み終えたページを、外へ渡す形にする。
+fn hand_out(page: &mut Page, fonts: &[Arc<UserFontHold>]) {
+    keep_user_fonts(page, fonts);
+    // 合成（見開きや帯）が終わった後で、項目を詰める。
+    page.items.pack(page.vertical);
+}
+
 /// ページの字が使う利用者の字体の持ち手を、ページに持たせる。
 fn keep_user_fonts(page: &mut Page, fonts: &[Arc<UserFontHold>]) {
     if fonts.is_empty() {
@@ -262,11 +269,11 @@ fn keep_user_fonts(page: &mut Page, fonts: &[Arc<UserFontHold>]) {
     // 使っていないページでは、何も確保しない。
     let mut kept: Vec<Arc<UserFontHold>> = Vec::new();
     let mut last = None;
-    for item in &page.items {
-        let DisplayItem::Glyph(glyph) = item else {
+    for item in page.items() {
+        let crate::Item::Glyphs(run) = item else {
             continue;
         };
-        let id = glyph.font_id.0;
+        let id = run.font().0;
         if last == Some(id) {
             continue;
         }

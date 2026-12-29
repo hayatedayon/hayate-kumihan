@@ -1799,7 +1799,9 @@ pub(super) fn emit_table(
                     // 残すセルのほかの欠片の字は、移した字として欠片ごとに控える。欠片の間の、字に
                     // ならない位置も引けるように、前の欠片の終わりから続ける。
                     if (continued || !done) && k != kept {
-                        if let Some((start, end)) = text_range(&paged.page.items[placed_from..]) {
+                        if let Some((start, end)) =
+                            text_range(&paged.page.items.opened()[placed_from..])
+                        {
                             let chapter = paged.page.chapter_index;
                             let start = moved_to[k].map_or(start, |at| at.min(start));
                             moved_to[k] = Some(end);
@@ -2163,9 +2165,10 @@ impl TablePaint<'_> {
         for color in layers.into_iter().flatten() {
             if rounded {
                 page.items
+                    .open()
                     .extend(rounded_box(rect, radius, Some(color), None));
             } else {
-                page.items.push(color_rect(rect, color));
+                page.items.open().push(color_rect(rect, color));
             }
         }
     }
@@ -2185,9 +2188,10 @@ impl TablePaint<'_> {
         let (edges, radius) = cut_edges(spec.edges, spec.radius, cut, self.vertical);
         if radius.iter().any(|r| *r > 0.0) {
             page.items
+                .open()
                 .extend(rounded_box((x, y, w, h), radius, None, Some(edges)));
         } else {
-            page.items.extend(edges_items(x, y, w, h, edges));
+            page.items.open().extend(edges_items(x, y, w, h, edges));
         }
     }
 
@@ -2249,6 +2253,7 @@ impl TablePaint<'_> {
         );
         if !behind.is_empty() {
             page.items
+                .open()
                 .splice(fragment.item_start..fragment.item_start, behind);
         }
         match self.grid {
@@ -2377,10 +2382,11 @@ impl TablePaint<'_> {
         );
         if radius.iter().any(|r| *r > 0.0) {
             page.items
+                .open()
                 .extend(rounded_box(table_box, radius, None, Some(edges)));
         } else {
             let (x, y, w, h) = table_box;
-            page.items.extend(edges_items(x, y, w, h, edges));
+            page.items.open().extend(edges_items(x, y, w, h, edges));
         }
     }
 
@@ -2473,7 +2479,7 @@ impl TablePaint<'_> {
                 let horizontal = along_i != self.vertical;
                 let side = if horizontal { 0 } else { 3 };
                 let style = edge.style;
-                page.items.extend(
+                page.items.open().extend(
                     line_parts(
                         (x, y, w, h),
                         horizontal,
@@ -2565,7 +2571,7 @@ impl TablePaint<'_> {
                 let (across, down) = (e.width.min(ilen), e.width.min(blen));
                 if !special(i, k) {
                     let rect = self.rect(inline, block, across, down);
-                    page.items.push(color_rect(rect, e.color));
+                    page.items.open().push(color_rect(rect, e.color));
                     continue;
                 }
                 // 二重線の交点は 3×3 の升。四隅はいつも塗り、辺の中ほどは、その向きに線が
@@ -2585,7 +2591,7 @@ impl TablePaint<'_> {
                         };
                         if paint && w > 0.0 && h > 0.0 {
                             let rect = self.rect(inline + x, block + y, w, h);
-                            page.items.push(color_rect(rect, e.color));
+                            page.items.open().push(color_rect(rect, e.color));
                         }
                     }
                 }

@@ -40,7 +40,7 @@ fn page(body: &str, css: &str, vertical: bool) -> crate::Page {
 }
 
 fn items(body: &str, css: &str, vertical: bool) -> Vec<DisplayItem> {
-    page(body, css, vertical).items.clone()
+    page(body, css, vertical).items.into_vec()
 }
 
 fn glyphs(items: &[DisplayItem]) -> Vec<GlyphPlacement> {

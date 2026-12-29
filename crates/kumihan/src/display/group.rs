@@ -1,9 +1,10 @@
 //! 効果を 1 度に掛けるまとまり。ページは項目の列を平らに持ち、まとまりは項目の番号の範囲の
 //! 表で持つ。範囲は入れ子か、離れているかのどちらかで、始まりの番号の順、同じ始まりなら外側が先。
 
+use super::view::Source;
 use super::{
-    move_page_clip_path, union_rect, BlendMode, ClipPath, DisplayItem, FilterFn, Gradient,
-    ImageHandle, Item, Items, Rect,
+    move_page_clip_path, union_rect, BlendMode, ClipPath, FilterFn, Gradient, ImageHandle, Item,
+    Rect,
 };
 use crate::Transform;
 use std::ops::Range;
@@ -314,7 +315,7 @@ pub(super) fn place(groups: &mut Groups, from: usize, scale: f32, dx: f32, dy: f
 /// まとまりのあるページの項目を、`PushLayer`・`PopLayer` を挟んで並べる。`within` があれば、
 /// それに掛かる項目と、その項目を含むまとまりだけにする。
 pub(super) fn listed<'a>(
-    items: &'a [DisplayItem],
+    items: Source<'a>,
     groups: &'a [EffectGroup],
     within: Option<Rect>,
 ) -> Vec<Item<'a>> {
@@ -333,7 +334,7 @@ pub(super) fn listed<'a>(
 }
 
 fn walk<'a>(
-    items: &'a [DisplayItem],
+    items: Source<'a>,
     (groups, covers): (&'a [EffectGroup], &[Rect]),
     next: &mut usize,
     range: Range<usize>,
@@ -363,7 +364,7 @@ fn walk<'a>(
             }
             _ => {
                 let end = group.map_or(range.end, |g| (g.items.start as usize).min(range.end));
-                out.extend(Items::flat(&items[at..end], within));
+                out.extend(items.flat(at..end, within));
                 at = end;
             }
         }
@@ -372,7 +373,7 @@ fn walk<'a>(
 
 /// まとまりごとの、中の項目の描きうる範囲（そのまとまり自身のフィルターの広がりは足さない）。
 /// 内側のまとまりの広がりは段ごとに重ねる。どの項目も 1 回だけ読む。
-fn covered(items: &[DisplayItem], groups: &[EffectGroup]) -> Vec<Rect> {
+fn covered(items: Source<'_>, groups: &[EffectGroup]) -> Vec<Rect> {
     let mut covers = vec![Rect::new(0.0, 0.0, 0.0, 0.0); groups.len()];
     let mut next = 0;
     while next < groups.len() {
@@ -384,19 +385,12 @@ fn covered(items: &[DisplayItem], groups: &[EffectGroup]) -> Vec<Rect> {
 /// `at` 番目のまとまりの範囲を `covers` に入れ、その範囲と、次のまとまりの番号を返す。
 /// 深さは [`MAX_GROUP_DEPTH`] までなので、呼び合いも同じ深さで止まる。
 fn cover(
-    items: &[DisplayItem],
+    items: Source<'_>,
     groups: &[EffectGroup],
     at: usize,
     covers: &mut [Rect],
 ) -> (Option<Rect>, usize) {
-    let own = |from: u32, to: u32| {
-        items
-            .get(from as usize..to as usize)
-            .unwrap_or(&[])
-            .iter()
-            .map(DisplayItem::paint_bounds)
-            .reduce(union_rect)
-    };
+    let own = |from: u32, to: u32| items.paint_bounds(from as usize..to as usize);
     let join = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
         (Some(a), Some(b)) => Some(union_rect(a, b)),
         (a, b) => a.or(b),

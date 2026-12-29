@@ -36,6 +36,7 @@ fn lay(css: &str, body: &str, vertical: bool) -> Vec<DisplayItem> {
         .pages
         .remove(0)
         .items
+        .into_vec()
 }
 
 /// 全角の空白でない字の、行ごとの（行の位置、行の始まりの側の端）。行の位置は組み方向に直交する。

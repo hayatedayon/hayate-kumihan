@@ -1,6 +1,10 @@
 //! ページの項目を詰めて持つ形。字は 12 バイトの列にし、字ごとに同じ値は区切りと書式の表へ出す。
 //! 詰めて解くと、全部の欄がビットで同じに戻る（`effects` は同じ `Arc`）。
 
+mod walk;
+
+pub(super) use walk::{Found, PackedGlyph};
+
 use super::{
     ClipCoord, ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphKind, GlyphPlacement,
     Gradient, GradientKind, ImagePlacement, PaintTile, Rect, RectMark, RectPlacement, Shadow,
@@ -476,6 +480,13 @@ impl Packed {
         self.images.push((at, image));
     }
 
+    /// `Added` の矩形があるか。
+    pub(super) fn has_added_rects(&self) -> bool {
+        self.rects
+            .iter()
+            .any(|r| matches!(self.rect_styles[r.style as usize].mark, RectMark::Added))
+    }
+
     /// `Added` の矩形を除き、使わなくなった書式を表から除く。除く物が無ければ何も
     /// 書き換えない。
     pub(super) fn remove_added_rects(&mut self) {
@@ -569,96 +580,20 @@ impl Packed {
 
     /// 詰める前の項目の列。
     pub(super) fn unpack(&self) -> Vec<DisplayItem> {
-        let total = self.glyphs.len() + self.rects.len() + self.images.len();
-        let mut out = Vec::with_capacity(total);
-        let mut rects = self.rects.iter().peekable();
-        let mut images = self.images.iter().peekable();
-        let mut segments = self.segments.iter().peekable();
-        let mut segment = None;
-        let mut offsets = self.offsets.iter().peekable();
-        let mut extent_more = self.extent_more.iter();
-        let mut number = 0;
-        for at in 0..total as u32 {
-            if let Some(r) = rects.next_if(|r| r.item == at) {
-                out.push(DisplayItem::Rect(self.rect(r)));
-                continue;
-            }
-            if let Some((_, image)) = images.next_if(|(item, _)| *item == at) {
-                out.push(DisplayItem::Image(image.clone()));
-                continue;
-            }
-            let glyph = self.glyphs[number as usize];
-            if let Some(next) = segments.next_if(|s| s.first == number) {
-                segment = Some(next);
-            }
-            let segment: &Segment = segment.expect("the first glyph starts a segment");
-            let pair = (glyph.packed >> PAIR_SHIFT & 1) as usize;
-            let style = &self.styles[segment.style[pair] as usize];
-            let extent_index = (glyph.packed >> EXTENT_SHIFT) as usize;
-            let extent = if extent_index == EXTENT_ELSEWHERE {
-                extent_more.next().expect("a size for every such glyph").1
-            } else {
-                self.extents[extent_index]
-            };
-            let (cross, cross_size) = (segment.cross[pair], segment.cross_size[pair]);
-            let (x, y, cell_w, cell_h) = if segment.flags & VERTICAL != 0 {
-                (cross, glyph.main, cross_size, extent)
-            } else {
-                (glyph.main, cross, extent, cross_size)
-            };
-            let len = (glyph.packed >> LEN_SHIFT & 7) as u16;
-            let continues = if glyph.packed >> CONTINUES_SHIFT & 1 != 0 {
-                CONTINUES_CLUSTER
-            } else {
-                0
-            };
-            out.push(DisplayItem::Glyph(GlyphPlacement {
-                font_id: style.font_id,
-                effects: style.effects.clone(),
-                x,
-                y,
-                cell_w,
-                cell_h,
-                font_size: style.font_size,
-                char_offset: segment.char_base + u32::from(glyph.char_delta),
-                z_index: style.z_index,
-                color: style.color,
-                ch: char::from_u32(glyph.packed & ((1 << LEN_SHIFT) - 1))
-                    .expect("packed from a char"),
-                draw: style.draw | continues,
-                offset: offsets
-                    .next_if(|(g, _)| *g == number)
-                    .map_or([0, 0], |(_, offset)| *offset),
-                glyph_id: glyph.glyph_id,
-                weight: style.weight,
-                char_len: if len == LONG_LEN {
-                    segment.long_len
-                } else {
-                    len
-                },
-                kind: style.kind,
-            }));
-            number += 1;
-        }
-        out
+        self.items().collect()
     }
 
-    fn rect(&self, r: &PackedRect) -> RectPlacement {
-        let style = &self.rect_styles[r.style as usize];
-        let [x, y, width, height] = r.rect;
-        RectPlacement {
-            rect: Rect {
-                x,
-                y,
-                width,
-                height,
-            },
-            color: style.color,
-            corner_radii: style.corner_radii,
-            effects: style.effects.clone(),
-            z_index: style.z_index,
-            mark: style.mark,
-        }
+    /// [`Packed::unpack`] の項目を 1 つずつ。列は作らない。
+    pub(super) fn items(&self) -> impl Iterator<Item = DisplayItem> + '_ {
+        let mut segment = 0;
+        (0..self.len() as u32).map(move |at| match self.find(at) {
+            Found::Glyph(number) => {
+                segment = self.seek(segment, number);
+                DisplayItem::Glyph(self.glyph(number, segment).owned())
+            }
+            Found::Rect(rect) => DisplayItem::Rect(rect.placement()),
+            Found::Image(image) => DisplayItem::Image(image.clone()),
+        })
     }
 }
 

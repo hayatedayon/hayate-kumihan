@@ -1509,7 +1509,7 @@ impl Shaper<'_> {
             for &(chapter, at) in page.ligatures.iter().flat_map(|held| held.unsplit()) {
                 table.add_unsplit(chapter, at);
             }
-            for item in &page.items {
+            for item in page.items.opened() {
                 let crate::DisplayItem::Glyph(g) = item else {
                     continue;
                 };

@@ -1,8 +1,11 @@
+use super::super::group::{add, Groups};
+use super::super::view::Source;
 use super::super::{
     ClipCoord, ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphKind, GlyphPlacement,
     ImageHandle, ImageMeta, ImagePlacement, PaintTile, Rect, RectMark, RectPlacement, Shadow,
     Transform, CONTINUES_CLUSTER, HIDDEN, SIDEWAYS,
 };
+use super::super::{GroupEffects, Item, Items};
 use super::{Packed, SAME_RUN, SECOND_PAIR};
 use crate::color::Color;
 use crate::fonts::{FontId, FontWeight};
@@ -632,4 +635,112 @@ fn an_image_goes_on_top() {
     packed.push_image(added.clone());
     items.push(DisplayItem::Image(added));
     shown(&packed, &items);
+}
+
+// 字体・色・飾り・位置・大きさと、間の矩形・画像が混ざる列。種ごとに同じ物になる。
+fn shuffled(seed: u64, count: usize, vertical: bool) -> Vec<DisplayItem> {
+    let mut state = seed;
+    let mut next = move |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % below
+    };
+    let shared = Arc::new(DisplayEffects {
+        shadow: vec![Shadow {
+            dx: 2.0,
+            dy: 2.0,
+            blur: 1.0,
+            spread: 0.0,
+            color: Color::rgb(9, 9, 9),
+            inset: false,
+        }],
+        ..DisplayEffects::default()
+    });
+    let mut items = Vec::new();
+    let mut at = 0;
+    for _ in 0..count {
+        match next(20) {
+            0 => items.push(rect(next(400) as f32, None, RectMark::Plain)),
+            1 => items.push(image()),
+            _ => {
+                let main = next(40) as f32 * 16.0;
+                let cross = [8.0, 24.0, 40.0][next(8).saturating_sub(5) as usize];
+                let (x, y) = if vertical {
+                    (cross, main)
+                } else {
+                    (main, cross)
+                };
+                let mut g = glyph(x, y, at);
+                at += 1;
+                if next(10) == 0 {
+                    g.color = Color::rgb(200, 0, 0);
+                }
+                if next(10) == 0 {
+                    g.z_index = 1;
+                }
+                if next(12) == 0 {
+                    g.effects = Some(Arc::clone(&shared));
+                }
+                if next(12) == 0 {
+                    g.offset = [next(5) as i16, -1];
+                }
+                if next(9) == 0 {
+                    g.cell_w = 8.0 + next(80) as f32;
+                }
+                if next(9) == 0 {
+                    g.draw = CONTINUES_CLUSTER;
+                }
+                items.push(DisplayItem::Glyph(g));
+            }
+        }
+    }
+    items
+}
+
+fn walked(source: Source<'_>, groups: &Groups, within: Option<Rect>) -> (String, String) {
+    let items = Items::new(source, groups, within);
+    let back: Vec<_> = items
+        .clone()
+        .rev()
+        .map(|item| match item {
+            Item::Glyphs(run) => format!("{:?}", run.glyphs().rev().collect::<Vec<_>>()),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    let bounds: Vec<_> = items.clone().map(|item| item.paint_bounds()).collect();
+    (format!("{items:?} {bounds:?}"), format!("{back:?}"))
+}
+
+#[test]
+fn walking_the_packed_form_gives_the_same_items() {
+    for seed in 0..60 {
+        let vertical = seed % 2 == 0;
+        let items = shuffled(seed, 200, vertical);
+        let packed = Packed::pack(items.clone(), vertical).expect("few items");
+        let mut groups = None;
+        if seed % 3 == 0 {
+            for range in [10..90, 20..40, 150..151] {
+                let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+                add(
+                    &mut groups,
+                    200,
+                    range,
+                    frame,
+                    None,
+                    GroupEffects::default(),
+                )
+                .unwrap();
+            }
+        }
+        for within in [
+            None,
+            Some(Rect::new(100.0, 0.0, 200.0, 30.0)),
+            Some(Rect::new(-50.0, -50.0, 1.0, 1.0)),
+        ] {
+            let open = walked(Source::Open(&items), &groups, within);
+            let closed = walked(Source::Packed(&packed), &groups, within);
+            assert_eq!(open, closed, "seed {seed}, within {within:?}");
+        }
+    }
 }

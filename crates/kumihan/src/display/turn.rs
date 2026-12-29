@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::view::Entry;
 use super::{
     ClipCoord, ClipPath, DisplayEffects, DisplayItem, FilterFn, FlowDirection, Gradient,
     GradientKind, LineBox, Page, PageFlow, Rect, RectMark, Shadow, Transform, LINE_REVERSED,
@@ -335,17 +336,22 @@ impl Page {
         if turn == PageTurn::Mirror && !self.vertical {
             return Err("a horizontal page cannot be mirrored");
         }
-        for item in &self.items {
-            if matches!(item, DisplayItem::Image(_)) || item.effects().mask_image.is_some() {
-                return Err("images cannot be turned");
-            }
-            if let DisplayItem::Glyph(g) = item {
-                if g.turned_bits(turn).is_none() {
+        for item in self.items.source().entries() {
+            match item {
+                Entry::Image(_) => return Err("images cannot be turned"),
+                Entry::Rect(rect) if rect.effects().mask_image.is_some() => {
+                    return Err("images cannot be turned");
+                }
+                Entry::Glyph(g) if g.effects().mask_image.is_some() => {
+                    return Err("images cannot be turned");
+                }
+                Entry::Glyph(g) if g.turned_bits(turn).is_none() => {
                     return Err("a glyph cannot be turned this way");
                 }
+                _ => {}
             }
         }
-        self.turn(turn);
+        self.edit(|page| page.turn(turn));
         Ok(())
     }
 
@@ -356,19 +362,22 @@ impl Page {
         // 字と一緒に描く四角は、字の枠の左上を四角からの位置で持つ。回した後の左上は、その字の
         // 枠の大きさから分かる。
         let mut cells = HashMap::new();
+        // 下の読みは開いた列を読む。
+        self.items.open();
         if self
             .items
+            .opened()
             .iter()
             .any(|i| matches!(i, DisplayItem::Rect(r) if matches!(r.mark, RectMark::Glyph(_))))
         {
-            for item in &self.items {
+            for item in self.items.opened() {
                 if let DisplayItem::Glyph(g) = item {
                     cells.insert(corner_key(g.x, g.y), (g.cell_w, g.cell_h));
                 }
             }
         }
         let mut done = Turned::new();
-        for item in &mut self.items {
+        for item in self.items.open() {
             match item {
                 DisplayItem::Glyph(g) => {
                     let cell = g.cell();
@@ -586,8 +595,13 @@ mod tests {
         let mut found = 0;
         for item in &original.items {
             if let DisplayItem::Glyph(g) = item {
-                let expected = original.line_holding(g);
-                assert_eq!(lines.holding(g, None), expected, "{:?}", g.source_char());
+                let expected = original.line_holding(&g.borrowed());
+                assert_eq!(
+                    lines.holding(&g.borrowed(), None),
+                    expected,
+                    "{:?}",
+                    g.source_char()
+                );
                 found += usize::from(expected.is_some());
             }
         }
@@ -617,7 +631,7 @@ mod tests {
             .shown_glyphs()
             .filter(|g| spread.placement_chapter(g) == 0)
         {
-            let line = spread.line_from(&lines, g).unwrap();
+            let line = spread.line_from(&lines, &g).unwrap();
             assert_eq!(line.range().chapter_index(), 0, "{:?}", g.source_char());
             seen += 1;
         }

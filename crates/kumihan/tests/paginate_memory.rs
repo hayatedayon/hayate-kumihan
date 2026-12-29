@@ -72,7 +72,8 @@ const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 #[test]
 fn paginate_keeps_less_in_memory_than_a_layout() {
     let mut book = BookBuilder::new();
-    for i in 0..24 {
+    // 同時に組む章の分は `paginate` も持つので、章の数はスレッドの数よりずっと多くする。
+    for i in 0..60 {
         let body = "<p>これは章の本文の段落で、ページを何枚か使う長さにします。</p>".repeat(200);
         let xhtml = format!("<html><body>{body}</body></html>");
         book = book.chapter_html(format!("c{i}.xhtml"), xhtml);

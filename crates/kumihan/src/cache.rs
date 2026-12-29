@@ -1624,7 +1624,7 @@ mod tests {
             width: 1200.0,
             height: 1600.0,
             content: crate::Rect::new(0.0, 0.0, 1200.0, 1600.0),
-            items: Vec::new(),
+            items: Vec::new().into(),
             links: Vec::new(),
             lines: Vec::new(),
             ligatures: None,

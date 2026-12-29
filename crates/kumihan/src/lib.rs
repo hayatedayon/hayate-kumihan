@@ -3272,7 +3272,7 @@ fn merge_scroll_pages(
         width: settings.page_width,
         height: settings.page_height,
         content: Rect::new(0.0, 0.0, 0.0, 0.0),
-        items: Vec::new(),
+        items: Vec::new().into(),
         links: Vec::new(),
         lines: Vec::new(),
         ligatures: None,
@@ -3331,8 +3331,7 @@ fn merge_scroll_pages(
         if !stacked {
             end = end.max(origin + margin + page.flow_used);
         }
-        for item in &page.items {
-            let rect = item.bounds();
+        for rect in page.item_bounds() {
             end = end.max(
                 origin
                     + if turned {
@@ -3349,20 +3348,20 @@ fn merge_scroll_pages(
     // Trim to content bounds plus margin. Vertical content is
     // anchored at the right of the huge strip, so shift it to
     // the left edge first.
-    let bounds = merged.items.iter().fold(
+    let bounds = merged.item_bounds().fold(
         (
             f32::INFINITY,
             f32::INFINITY,
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
         ),
-        |(min_x, min_y, max_x, max_y), item| {
+        |(min_x, min_y, max_x, max_y), rect| {
             let Rect {
                 x,
                 y,
                 width: w,
                 height: h,
-            } = item.bounds();
+            } = rect;
             (
                 min_x.min(x),
                 min_y.min(y),
@@ -3389,7 +3388,8 @@ fn merge_scroll_pages(
     // The bands are composed: order the whole page, not each band.
     merged.sort_by_paint_order();
     // 帯を足して伸びた配列の余りを返す。
-    merged.items.shrink_to_fit();
+    merged.items.open().shrink_to_fit();
+    merged.items.pack(merged.vertical);
     merged.links.shrink_to_fit();
     merged.lines.shrink_to_fit();
     merged.content = screen.content_rect_in(merged.width, merged.height);
@@ -3994,7 +3994,7 @@ mod tests {
             width: 0.0,
             height: 0.0,
             content: crate::Rect::new(0.0, 0.0, 0.0, 0.0),
-            items: Vec::new(),
+            items: Vec::new().into(),
             links: Vec::new(),
             lines: Vec::new(),
             ligatures: None,

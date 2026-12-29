@@ -560,7 +560,7 @@ pub(crate) fn spread_page(
             width,
             height,
             content: crate::Rect::new(0.0, 0.0, width, height),
-            items,
+            items: items.into(),
             links,
             lines: Vec::new(),
             text_layers: Vec::new(),
@@ -865,14 +865,12 @@ impl Book {
                 let sheet = bare_spread_page(self, spread, size)?;
                 // 同じ見開きの中の同じ画像は 1 つの写しを分け合う。
                 let mut seen = Vec::new();
-                for item in &sheet.page.items {
-                    if let DisplayItem::Image(placed) = item {
-                        // 写しを持たない画像は、番号を作らずに済ませる。
-                        let bytes = placed.image.copied_bytes();
-                        if bytes > 0 && !seen.contains(&placed.image.id()) {
-                            seen.push(placed.image.id());
-                            copied = copied.saturating_add(bytes);
-                        }
+                for placed in sheet.page.images() {
+                    // 写しを持たない画像は、番号を作らずに済ませる。
+                    let bytes = placed.image.copied_bytes();
+                    if bytes > 0 && !seen.contains(&placed.image.id()) {
+                        seen.push(placed.image.id());
+                        copied = copied.saturating_add(bytes);
                     }
                 }
                 if copied > crate::layout::MAX_COPY_BYTES {
