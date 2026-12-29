@@ -80,9 +80,18 @@ pub struct BookInfo {
 /// The contents of a book: what [`open_info`] gives besides the facts when
 /// [`OpenOptions::with_navigation`] asks for it.
 ///
-/// It is what the opened book says, with one difference. For an EPUB the text
-/// of the chapters is not read, so an entry that names a fragment has no
-/// `char_offset`: open the book to find the position.
+/// It is what the opened book says, except for some `char_offset`s:
+///
+/// | Format | Read for the contents | `char_offset` |
+/// |---|---|---|
+/// | EPUB | the navigation document or NCX | `None` for an entry that names a fragment: open the book to find the position |
+/// | Comic zip | nothing | (a comic has no contents) |
+/// | PDF | the page tree and the outline, not the content of any page | as opened |
+/// | Every other format | the whole book | as opened |
+///
+/// A PDF whose parts are not of the plain shape is read whole. Read in part, a
+/// book can give its contents although text that was not read is broken and
+/// opening it fails.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct BookNavigation {
@@ -436,8 +445,9 @@ fn read_sized(mut source: impl Read, size: usize, cap: u64) -> Option<Arc<[u8]>>
 /// or a PDF whose facts cannot be found from its index (a KFX zip among them).
 /// The format is chosen as by [`crate::open`].
 ///
-/// Of a PDF no page is read, so there is no cover and whether it is fixed
-/// layout is not said.
+/// Of a PDF the content of no page is read, so there is no cover and whether it
+/// is fixed layout is not said, also when the contents are asked for, unless
+/// the file had to be read whole.
 ///
 /// The facts of a format that is opened in full cost what opening the book
 /// costs.
@@ -477,6 +487,13 @@ fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
             std::fs::File::open(path)?,
         )))
     };
+    #[cfg(feature = "pdf")]
+    if options.navigation && format == Format::Pdf {
+        let file = crate::cancel::Stoppable(std::fs::File::open(path)?);
+        if let Some(info) = pdf::in_part(file, path, options.password.as_deref(), true) {
+            return Ok(info);
+        }
+    }
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);
         return opened_for_contents(whole.open(path), format, path, limits, || {
@@ -529,6 +546,13 @@ fn read_from<R: Read + Seek>(
 ) -> Result<BookInfo> {
     let limits = Limits::of(options);
     let no_title = Path::new(NO_TITLE);
+    #[cfg(feature = "pdf")]
+    if options.navigation && format == Format::Pdf {
+        let password = options.password.as_deref();
+        if let Some(info) = pdf::in_part(&mut *reader, Path::new(""), password, true) {
+            return Ok(info);
+        }
+    }
     if options.navigation && opens_for_contents(format) {
         let (plain, whole) = split_for_contents(options);
         let opened = read_to_cap(reader, format).and_then(|bytes| whole.open_bytes(&bytes, format));
@@ -554,7 +578,7 @@ fn read_from<R: Read + Seek>(
             if format == Format::Pdf {
                 // A book held in memory has no file name to go by.
                 let password = options.password.as_deref();
-                if let Some(info) = pdf::in_part(&mut *reader, Path::new(""), password) {
+                if let Some(info) = pdf::in_part(&mut *reader, Path::new(""), password, false) {
                     return Ok(info);
                 }
             }

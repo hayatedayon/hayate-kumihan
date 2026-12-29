@@ -1,16 +1,19 @@
 //! The facts of a PDF, from its cross reference table, its information
 //! dictionary and the count of its page tree. No page is parsed, and most
-//! files are read only where those are.
+//! files are read only where those are. 目次を頼まれたときは、ページの木の
+//! 全部とアウトラインも読む。ページの中身は読まない。
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::rc::Rc;
 
-use lopdf::{Dictionary, Document, Object};
+use lopdf::{Dictionary, Document, Object, ObjectId};
 
-use super::{BookInfo, Protection};
+use super::{BookInfo, BookNavigation, ChapterInfo, Protection};
 use crate::book::{Metadata, PageProgressionDirection, PublicationRendition, Result};
 use crate::formats::Format;
-use crate::pdf::{Lock, MAX_PAGES, MAX_PDF_BYTES};
+use crate::pdf::{Held, Lock, Objects, MAX_PAGES, MAX_PDF_BYTES};
 use crate::pdf_tail::Tail;
 use crate::WritingMode;
 
@@ -18,7 +21,7 @@ use crate::WritingMode;
 /// parts looked at: the full opening then says what is wrong with it.
 pub(super) fn read_file(path: &Path, password: Option<&str>) -> Result<Option<BookInfo>> {
     let file = crate::cancel::Stoppable(std::fs::File::open(path)?);
-    if let Some(info) = in_part(file, path, password) {
+    if let Some(info) = in_part(file, path, password, false) {
         return Ok(Some(info));
     }
     let len = std::fs::metadata(path)?.len();
@@ -67,10 +70,13 @@ pub(super) fn read(bytes: &[u8], path: &Path, password: Option<&str>) -> Option<
 
 /// [`read`] from the parts of `source` that hold the facts. `None` when that
 /// cannot tell what `read` would.
+///
+/// `navigation` なら目次と章の一覧も返す。開いた本と同じ物を作れない形なら `None`。
 pub(super) fn in_part<R: Read + Seek>(
     source: R,
     path: &Path,
     password: Option<&str>,
+    navigation: bool,
 ) -> Option<BookInfo> {
     let mut tail = Tail::open(source, MAX_PDF_BYTES)?;
     if tail.trailer().has(b"Encrypt") {
@@ -95,8 +101,9 @@ pub(super) fn in_part<R: Read + Seek>(
         _ => Information::default(),
     };
     let catalog = tail.object(trailer.get(b"Root").ok()?.as_reference().ok()?)?;
-    let tree = catalog.as_dict().ok()?.get(b"Pages").ok()?;
-    let tree = tail.object(tree.as_reference().ok()?)?;
+    let catalog = catalog.as_dict().ok()?;
+    let root = catalog.get(b"Pages").ok()?.as_reference().ok()?;
+    let tree = tail.object(root)?;
     let tree = tree.as_dict().ok()?;
     if tree.get_type().ok()? != b"Pages" {
         return None;
@@ -107,7 +114,118 @@ pub(super) fn in_part<R: Read + Seek>(
     if pages == 0 || pages > MAX_PAGES {
         return None;
     }
-    Some(facts(information, pages, path))
+    if !navigation {
+        return Some(facts(information, pages, path));
+    }
+    tail.read_ahead();
+    let page_ids = page_ids(&mut tail, tree)?;
+    let page_index: HashMap<ObjectId, usize> = page_ids
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| (id, index))
+        .collect();
+    let mut source = Reading {
+        tail: &mut tail,
+        failed: false,
+        held: HashMap::new(),
+    };
+    let toc = crate::pdf::outline_toc(&mut source, catalog, &page_index);
+    // 引けなかった物があれば、項目が欠けたかもしれない。
+    if source.failed {
+        return None;
+    }
+    let chapters = (0..page_ids.len())
+        .map(|index| ChapterInfo {
+            href: crate::pdf::page_href(index),
+            linear: true,
+            spine_index: index,
+            idref: None,
+        })
+        .collect();
+    let mut info = facts(information, page_ids.len(), path);
+    info.navigation = Some(Box::new(BookNavigation {
+        toc,
+        landmarks: Vec::new(),
+        page_list: Vec::new(),
+        guide: Vec::new(),
+        chapters,
+    }));
+    Some(info)
+}
+
+/// ページの木の深さの上限。これより深い木は、全部開く道に任せる。
+const MAX_TREE_DEPTH: usize = 32;
+
+/// `root` から読む順に並べたページ。開く道（lopdf）と同じ並びになると言える木だけを
+/// 返し、ほかは `None`: 参照でない子、2 度現れる物、辞書でない物、`Page` でも
+/// `Pages` でもない物。
+fn page_ids<R: Read + Seek>(tail: &mut Tail<R>, root: &Dictionary) -> Option<Vec<ObjectId>> {
+    fn walk<R: Read + Seek>(
+        tail: &mut Tail<R>,
+        node: &Dictionary,
+        depth: usize,
+        seen: &mut HashSet<ObjectId>,
+        pages: &mut Vec<ObjectId>,
+    ) -> Option<()> {
+        let kids = tail.resolve(node.get(b"Kids").ok()?)?;
+        for kid in kids.as_array().ok()? {
+            if crate::cancel::check().is_err() {
+                return None;
+            }
+            let id = kid.as_reference().ok()?;
+            if !seen.insert(id) {
+                return None;
+            }
+            let kid = tail.object(id)?;
+            let kid = kid.as_dict().ok()?;
+            match kid.get_type().ok()? {
+                b"Page" if pages.len() < MAX_PAGES => pages.push(id),
+                b"Pages" if depth < MAX_TREE_DEPTH => walk(tail, kid, depth + 1, seen, pages)?,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    let mut pages = Vec::new();
+    walk(tail, root, 0, &mut HashSet::new(), &mut pages)?;
+    (!pages.is_empty()).then_some(pages)
+}
+
+/// 一部読みで引くオブジェクト。引けなかったことを覚える。
+struct Reading<'a, R> {
+    tail: &'a mut Tail<R>,
+    failed: bool,
+    /// 2 度目に引いた物から持つ。同じ物を何度指されても、写すのは 2 度までになる。
+    /// 目次の項目のように 1 度しか引かない物は、持たない。
+    held: HashMap<ObjectId, Option<Rc<Object>>>,
+}
+
+impl<R: Read + Seek> Objects for Reading<'_, R> {
+    fn follow<'v>(&mut self, value: &'v Object) -> Option<Held<'v>>
+    where
+        Self: 'v,
+    {
+        let found = match value {
+            Object::Reference(id) => match self.held.get(id) {
+                Some(Some(object)) => Some(Held::Shared(object.clone())),
+                // 参照の先が参照の形は、ここでは追わない。
+                seen => {
+                    let again = seen.is_some();
+                    self.tail
+                        .object(*id)
+                        .filter(|object| !matches!(object, Object::Reference(_)))
+                        .map(|object| {
+                            let object = Rc::new(object);
+                            self.held.insert(*id, again.then(|| object.clone()));
+                            Held::Shared(object)
+                        })
+                }
+            },
+            value => Some(Held::Borrowed(value)),
+        };
+        self.failed |= found.is_none();
+        found
+    }
 }
 
 /// The texts of the information dictionary that are facts of the book.
@@ -181,6 +299,7 @@ mod tests {
 
     use lopdf::{dictionary, SaveOptions, Stream};
 
+    use super::super::BookNavigation;
     use super::*;
     use crate::pdf::tests::encrypted_pdf;
 
@@ -303,7 +422,7 @@ mod tests {
     }
 
     fn part(bytes: &[u8], password: Option<&str>) -> Option<BookInfo> {
-        in_part(Cursor::new(bytes), Path::new("name.pdf"), password)
+        in_part(Cursor::new(bytes), Path::new("name.pdf"), password, false)
     }
 
     fn whole(bytes: &[u8], password: Option<&str>) -> Option<BookInfo> {
@@ -418,8 +537,234 @@ mod tests {
             let bytes = saved(modern, 4 * 1024 * 1024);
             let read = std::cell::Cell::new(0);
             let source = Counted(Cursor::new(&bytes), &read);
-            assert!(in_part(source, Path::new("name.pdf"), None).is_some());
+            assert!(in_part(source, Path::new("name.pdf"), None, false).is_some());
             assert!(read.get() < 64 * 1024, "{} bytes read", read.get());
         }
+    }
+
+    /// 目次を持つ本。章が 4 ページで、項目は入れ子になり、行き先の順は
+    /// ページの順と違い、行き先の無い行と題の無い行がある。
+    fn outlined(modern: bool, pages: usize) -> Vec<u8> {
+        let mut doc = Document::with_version("1.7");
+        let tree = doc.new_object_id();
+        let ids: Vec<_> = (0..pages)
+            .map(|_| doc.add_object(dictionary! { "Type" => "Page", "Parent" => tree }))
+            .collect();
+        // ページの木は 2 段にする。
+        let halves: Vec<Object> = ids
+            .chunks(pages.div_ceil(2))
+            .map(|half| {
+                let kids: Vec<Object> = half.iter().map(|&id| id.into()).collect();
+                let count = kids.len() as i64;
+                Object::Reference(doc.add_object(
+                    dictionary! { "Type" => "Pages", "Parent" => tree, "Count" => count, "Kids" => kids },
+                ))
+            })
+            .collect();
+        doc.objects.insert(
+            tree,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Count" => pages as i64, "Kids" => halves,
+            }),
+        );
+        let dest = |page: usize| Object::Array(vec![ids[page].into(), "Fit".into()]);
+        let outlines = doc.new_object_id();
+        let items: Vec<_> = (0..4).map(|_| doc.new_object_id()).collect();
+        let child = doc.new_object_id();
+        let action = doc.add_object(dictionary! { "S" => "GoTo", "D" => dest(1) });
+        let title = |text: &str| lopdf::text_string(text);
+        let set = |doc: &mut Document, id, dictionary: Dictionary| {
+            doc.objects.insert(id, Object::Dictionary(dictionary));
+        };
+        set(
+            &mut doc,
+            items[0],
+            dictionary! {
+                "Title" => title("後ろの章"), "Dest" => dest(pages - 1), "Next" => items[1],
+                "First" => child,
+            },
+        );
+        set(
+            &mut doc,
+            child,
+            dictionary! { "Title" => title("その節"), "A" => action },
+        );
+        set(
+            &mut doc,
+            items[1],
+            dictionary! {
+                "Title" => title("行き先の無い行"), "Next" => items[2],
+            },
+        );
+        set(
+            &mut doc,
+            items[2],
+            dictionary! {
+                "Title" => title(""), "Dest" => dest(0), "Next" => items[3],
+            },
+        );
+        set(
+            &mut doc,
+            items[3],
+            dictionary! { "Title" => title("初めの章"), "Dest" => dest(0) },
+        );
+        set(
+            &mut doc,
+            outlines,
+            dictionary! { "Type" => "Outlines", "First" => items[0] },
+        );
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => tree, "Outlines" => outlines,
+        });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        if modern {
+            let options = SaveOptions::builder()
+                .use_object_streams(true)
+                .use_xref_streams(true)
+                .build();
+            doc.save_with_options(&mut bytes, options).unwrap();
+        } else {
+            doc.save_to(&mut bytes).unwrap();
+        }
+        bytes
+    }
+
+    /// 開いた本の目次と章の一覧。
+    fn opened_navigation(bytes: &[u8]) -> Option<BookNavigation> {
+        let book = crate::OpenOptions::default()
+            .with_page_text_positions(false)
+            .open_bytes(bytes, Format::Pdf)
+            .ok()?;
+        Some(BookNavigation::of_book(&book))
+    }
+
+    fn contents_in_part(bytes: &[u8]) -> Option<BookInfo> {
+        in_part(Cursor::new(bytes), Path::new("name.pdf"), None, true)
+    }
+
+    #[test]
+    fn contents_read_in_part_are_those_of_the_opened_book() {
+        let mut samples = samples();
+        for modern in [false, true] {
+            for pages in [4, 600] {
+                samples.push(outlined(modern, pages));
+            }
+        }
+        for (index, bytes) in samples.iter().enumerate() {
+            let found = contents_in_part(bytes);
+            let found = found.unwrap_or_else(|| panic!("sample {index} is not read in part"));
+            assert_eq!(
+                found.navigation(),
+                opened_navigation(bytes).as_ref(),
+                "sample {index}"
+            );
+            let chapters = found.navigation().unwrap().chapters().len();
+            assert_eq!(found.chapter_count(), Some(chapters), "sample {index}");
+        }
+        let found = contents_in_part(&outlined(false, 4)).unwrap();
+        let labels: Vec<_> = found
+            .navigation()
+            .unwrap()
+            .toc()
+            .iter()
+            .map(|entry| (entry.label.as_str(), entry.level, entry.chapter_index))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("後ろの章", 0, Some(3)),
+                ("その節", 1, Some(1)),
+                ("行き先の無い行", 0, None),
+                ("初めの章", 0, Some(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn contents_of_a_large_file_are_read_without_its_pages_content() {
+        for modern in [false, true] {
+            let mut doc = Document::load_mem(&outlined(modern, 40)).unwrap();
+            doc.add_object(Stream::new(Dictionary::new(), vec![b'x'; 4 * 1024 * 1024]));
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            let read = std::cell::Cell::new(0);
+            let source = Counted(Cursor::new(&bytes), &read);
+            assert!(in_part(source, Path::new("name.pdf"), None, true).is_some());
+            assert!(read.get() < 128 * 1024, "{} bytes read", read.get());
+        }
+    }
+
+    #[test]
+    fn damaged_contents_are_never_read_in_part_as_something_else() {
+        for modern in [false, true] {
+            let bytes = outlined(modern, 4);
+            let check = |damaged: &[u8], what: &str| {
+                let found = std::panic::catch_unwind(|| contents_in_part(damaged));
+                let Ok(found) = found else {
+                    panic!("{what}");
+                };
+                let Some(found) = found else {
+                    return;
+                };
+                // 開く道が失敗する壊れ方なら、突き合わせる相手が無い。
+                let Ok(Some(all)) = std::panic::catch_unwind(|| opened_navigation(damaged)) else {
+                    return;
+                };
+                assert_eq!(found.navigation(), Some(&all), "{what}");
+            };
+            for length in 0..bytes.len() {
+                check(&bytes[..length], &format!("cut at {length}"));
+            }
+            for at in 0..bytes.len() {
+                for byte in *b"019 /<>R\0" {
+                    let mut damaged = bytes.clone();
+                    damaged[at] = byte;
+                    check(&damaged, &format!("{byte} at {at}"));
+                }
+            }
+        }
+    }
+    /// 開く道と同じ並びになると言えないページの木は、一部読みにしない。
+    #[test]
+    fn a_page_tree_that_is_not_plain_is_left_to_the_full_opening() {
+        let tree_of = |edit: &dyn Fn(&mut Document, ObjectId)| {
+            let mut doc = Document::load_mem(&outlined(false, 4)).unwrap();
+            let catalog = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let root = doc.get_dictionary(catalog).unwrap();
+            let root = root.get(b"Pages").unwrap().as_reference().unwrap();
+            edit(&mut doc, root);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            bytes
+        };
+        let kids = |doc: &mut Document, node: ObjectId, kids: Vec<Object>| {
+            let node = doc.get_dictionary_mut(node).unwrap();
+            node.set("Kids", kids);
+        };
+        // 自分を子にする木と、深すぎる木。
+        let itself = tree_of(&|doc, root| kids(doc, root, vec![root.into()]));
+        let deep = tree_of(&|doc, root| {
+            let mut inner = doc.add_object(dictionary! { "Type" => "Page" });
+            for _ in 0..100 {
+                let below = vec![Object::Reference(inner)];
+                inner = doc.add_object(dictionary! { "Type" => "Pages", "Kids" => below });
+            }
+            kids(doc, root, vec![inner.into()]);
+        });
+        for bytes in [itself, deep] {
+            assert_eq!(contents_in_part(&bytes), None);
+        }
+    }
+
+    #[test]
+    fn asking_for_contents_does_not_open_the_book() {
+        let info = crate::OpenOptions::default()
+            .with_navigation(true)
+            .open_info_reader(Cursor::new(outlined(false, 4)), Format::Pdf)
+            .unwrap();
+        assert!(info.navigation().is_some());
+        // 開いた本は、固定レイアウトかどうかを答える。一部読みは答えない。
+        assert_eq!(info.is_fixed_layout(), None);
     }
 }

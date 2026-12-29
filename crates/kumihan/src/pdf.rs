@@ -26,6 +26,7 @@
 use crate::book::{BookParts, ChapterPart};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
+use std::ops::Deref;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -2770,15 +2771,76 @@ fn xml_escape(s: &str) -> String {
 /// 目次（アウトライン）で訪れる項目の総数の上限。題の有無によらず数える。
 const MAX_OUTLINE_ITEMS: usize = 10_000;
 
+/// 目次を読むのに要る、オブジェクトの引き方。開く道は読み込んだ文書から、
+/// 一部読みはファイルの中の要る所から引く。
+pub(crate) trait Objects {
+    /// `value` そのもの。参照なら、その先。引けなければ `None`。写さずに返す。
+    fn follow<'v>(&mut self, value: &'v Object) -> Option<Held<'v>>
+    where
+        Self: 'v;
+}
+
+/// [`Objects::follow`] が返す物。
+pub(crate) enum Held<'a> {
+    Borrowed(&'a Object),
+    Shared(Rc<Object>),
+}
+
+impl Deref for Held<'_> {
+    type Target = Object;
+
+    fn deref(&self) -> &Object {
+        match self {
+            Held::Borrowed(object) => object,
+            Held::Shared(object) => object,
+        }
+    }
+}
+
+impl Objects for &Document {
+    fn follow<'v>(&mut self, value: &'v Object) -> Option<Held<'v>>
+    where
+        Self: 'v,
+    {
+        deref(self, value).map(Held::Borrowed)
+    }
+}
+
+/// `dictionary` の `key` の値。
+fn entry<'v, O: Objects + 'v>(
+    doc: &mut O,
+    dictionary: &'v Dictionary,
+    key: &str,
+) -> Option<Held<'v>> {
+    doc.follow(dictionary.get(key.as_bytes()).ok()?)
+}
+
+/// `object` が辞書かストリームなら、その辞書。
+fn as_dictionary(object: &Object) -> Option<&Dictionary> {
+    match object {
+        Object::Dictionary(dictionary) => Some(dictionary),
+        Object::Stream(stream) => Some(&stream.dict),
+        _ => None,
+    }
+}
+
+/// 目次の題で読むバイトの上限。同じ字の列を多くの項目が指せるので、短く切る。
+const MAX_TITLE_BYTES: usize = 4096;
+
+/// ページの番号から作る、章の名前。
+pub(crate) fn page_href(index: usize) -> String {
+    format!("page{:04}.xhtml", index + 1)
+}
+
 /// Outline (bookmarks) as TOC entries pointing at pages.
-fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<TocEntry> {
+pub(crate) fn outline_toc(
+    doc: &mut impl Objects,
+    catalog: &Dictionary,
+    page_index: &HashMap<ObjectId, usize>,
+) -> Vec<TocEntry> {
     let mut toc = Vec::new();
-    let Ok(catalog) = doc.catalog() else {
-        return toc;
-    };
-    let Some(outlines) = get(doc, catalog, "Outlines").and_then(|o| dict_of(doc, o)) else {
-        return toc;
-    };
+    let first = entry(doc, catalog, "Outlines")
+        .and_then(|o| as_dictionary(&o)?.get(b"First").ok().cloned());
     /// 目次をたどる間の状態。題の無い項目や、`First`・`Next` が自分や祖先を指す
     /// 循環でも、訪れた項目の数と間接参照の重複で必ず止める。
     struct Walk {
@@ -2788,8 +2850,8 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
         visits: usize,
     }
     fn walk(
-        doc: &Document,
-        dict: &Dictionary,
+        doc: &mut impl Objects,
+        first: Option<Object>,
         level: usize,
         page_index: &HashMap<ObjectId, usize>,
         toc: &mut Vec<TocEntry>,
@@ -2799,8 +2861,12 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
         if depth > 32 || toc.len() >= MAX_OUTLINE_ITEMS {
             return;
         }
-        let mut current = dict.get(b"First").ok().cloned();
+        let mut current = first;
         while let Some(obj) = current {
+            // 取り消された呼び出しは、呼び元がエラーにする。
+            if crate::cancel::check().is_err() {
+                break;
+            }
             state.visits += 1;
             if state.visits > MAX_OUTLINE_ITEMS {
                 break;
@@ -2810,37 +2876,35 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
                     break;
                 }
             }
-            let Some(item) = dict_of(doc, &obj) else {
+            let Some(held) = doc.follow(&obj) else {
                 break;
             };
-            let label = match get(doc, item, "Title") {
-                Some(Object::String(bytes, _)) => pdf_string(bytes),
+            let Some(item) = as_dictionary(&held) else {
+                break;
+            };
+            let label = match entry(doc, item, "Title").as_deref() {
+                Some(Object::String(bytes, _)) => {
+                    pdf_string(&bytes[..bytes.len().min(MAX_TITLE_BYTES)])
+                }
                 _ => String::new(),
             };
-            let dest_page = get(doc, item, "Dest")
-                .and_then(|o| match o {
-                    Object::Array(items) => items.first().cloned(),
-                    _ => None,
-                })
-                .or_else(|| {
-                    get(doc, item, "A")
-                        .and_then(|o| dict_of(doc, o))
-                        .and_then(|a| get(doc, a, "D"))
-                        .and_then(|o| match o {
-                            Object::Array(items) => items.first().cloned(),
-                            _ => None,
-                        })
-                });
-            let chapter_index = dest_page.and_then(|o| match o {
-                Object::Reference(id) => page_index.get(&id).copied(),
+            // 行き先の配列の初めの要素が、ページの番号。
+            let page_of = |destination: &Object| match destination {
+                Object::Array(items) => items.first().and_then(|item| item.as_reference().ok()),
                 _ => None,
-            });
+            };
+            let dest_page = entry(doc, item, "Dest")
+                .and_then(|o| page_of(&o))
+                .or_else(|| {
+                    let action = entry(doc, item, "A")?;
+                    let destination = entry(doc, as_dictionary(&action)?, "D")?;
+                    page_of(&destination)
+                });
+            let chapter_index = dest_page.and_then(|id| page_index.get(&id).copied());
             if !label.is_empty() {
                 toc.push(TocEntry {
                     label,
-                    href: chapter_index
-                        .map(|i| format!("page{:04}.xhtml", i + 1))
-                        .unwrap_or_default(),
+                    href: chapter_index.map(page_href).unwrap_or_default(),
                     fragment: None,
                     level,
                     chapter_index,
@@ -2848,10 +2912,9 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
                     epub_type: None,
                 });
             }
-            if let Some(first) = item.get(b"First").ok().cloned() {
-                let mut wrapper = Dictionary::new();
-                wrapper.set("First", first);
-                walk(doc, &wrapper, level + 1, page_index, toc, depth + 1, state);
+            if let Ok(first) = item.get(b"First") {
+                let first = Some(first.clone());
+                walk(doc, first, level + 1, page_index, toc, depth + 1, state);
             }
             current = item.get(b"Next").ok().cloned();
         }
@@ -2860,7 +2923,7 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
         seen: HashSet::new(),
         visits: 0,
     };
-    walk(doc, outlines, 0, page_index, &mut toc, 0, &mut state);
+    walk(doc, first, 0, page_index, &mut toc, 0, &mut state);
     toc
 }
 
@@ -3187,7 +3250,7 @@ fn parse_pdf_book_unguarded(
         let placement =
             best_object.and_then(|at| placement_of(&candidates, &draws, &candidates[at]));
         if let (Some(left), Some(placement), false) = (budget, placement, lines.is_empty()) {
-            let href = format!("page{:04}.xhtml", index + 1);
+            let href = page_href(index);
             if text.overflowed() {
                 warnings.push(TEXT_LIMIT, Some(&href));
             }
@@ -3209,7 +3272,7 @@ fn parse_pdf_book_unguarded(
         }
         widths.recycle(text);
         chapters.push(ChapterPart {
-            href: format!("page{:04}.xhtml", index + 1),
+            href: page_href(index),
             xhtml,
             linear: true,
             spine_index: index,
@@ -3220,7 +3283,10 @@ fn parse_pdf_book_unguarded(
         });
     }
 
-    let toc = outline_toc(&doc, &page_index);
+    let toc = doc.catalog().map_or_else(
+        |_| Vec::new(),
+        |catalog| outline_toc(&mut &doc, catalog, &page_index),
+    );
     let fixed_layout = image_only_pages == page_ids.len() && !fixed_pages.is_empty();
     let cover = fixed_pages.first().and_then(|page| {
         page.image

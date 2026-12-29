@@ -6,7 +6,7 @@
 //! means what it means to a full load. Anything that is not of the plain
 //! shape is `None`, and the caller then reads the whole file.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, ObjectStream, Stream};
@@ -17,6 +17,15 @@ const MAX_READ: u64 = 16 * 1024 * 1024;
 const MAX_OBJECT: u64 = 4 * 1024 * 1024;
 /// The most a compressed stream may grow to.
 const MAX_INFLATED: usize = 16 * 1024 * 1024;
+/// The most that the object streams kept may hold in all, once inflated.
+const MAX_HELD: usize = 32 * 1024 * 1024;
+/// The most objects parsed together when reading ahead.
+const BATCH: usize = 64;
+/// The most objects looked at to find a batch.
+const WINDOW: usize = 4 * BATCH;
+/// The longest object read ahead: the dictionaries of pages and of an outline
+/// are short, and what is longer is read when it is asked for.
+const MAX_AHEAD: u64 = 2048;
 /// The most cross reference sections followed.
 const MAX_SECTIONS: usize = 64;
 /// The most cross reference entries kept.
@@ -37,6 +46,20 @@ pub(crate) struct Tail<R> {
     header: Vec<u8>,
     entries: BTreeMap<u32, Entry>,
     trailer: Dictionary,
+    /// 表にある物の始まりの位置を小さい順に並べた物。物を読むときに作る。
+    offsets: Vec<u64>,
+    /// 一度開いたオブジェクトストリームの中身。
+    containers: HashMap<u32, ObjectStream>,
+    /// `containers` に持っている中身の、元のストリームの展開後の大きさの和。
+    held: usize,
+    /// 読んだ相互参照ストリームの番号と位置。
+    streams: Vec<(u32, u64)>,
+    /// [`Tail::read_ahead`] の後の、位置の順に並べた短い物の番号。空なら先読みしない。
+    order: Vec<(u64, u32, u16)>,
+    /// 先読みして解析した物。
+    ahead: HashMap<ObjectId, Object>,
+    /// 一度まとめて解析した物。二度は先読みしない。
+    parsed: HashSet<ObjectId>,
 }
 
 fn is_space(byte: u8) -> bool {
@@ -119,28 +142,57 @@ fn rfind(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
     bytes.windows(pattern.len()).rposition(|w| w == pattern)
 }
 
+/// The numbers of the empty catalog and page tree put in the files made up
+/// here. lopdf reads a file whose page tree it cannot find a second time.
+const CATALOG: u32 = 4_000_000_000;
+const TREE: u32 = CATALOG + 1;
+
+/// A file of the objects `bodies`, read by lopdf.
+fn made_up<'a>(
+    header: &[u8],
+    bodies: impl IntoIterator<Item = (ObjectId, &'a [u8])>,
+) -> Option<Document> {
+    let catalog = format!("{CATALOG} 0 obj\n<</Type/Catalog/Pages {TREE} 0 R>>\nendobj");
+    let tree = format!("{TREE} 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj");
+    let mut file = header.to_vec();
+    let mut table = String::from("xref\n0 1\n0000000000 65535 f \n");
+    let own = [
+        ((CATALOG, 0), catalog.as_bytes()),
+        ((TREE, 0), tree.as_bytes()),
+    ];
+    // この 2 つを先に置く。壊れた物が後ろを飲み込んでも、木は読める。
+    let mut add = |id: ObjectId, body: &[u8]| {
+        table.push_str(&format!("{} 1\n{:010} {:05} n \n", id.0, file.len(), id.1));
+        file.extend_from_slice(body);
+        file.push(b'\n');
+    };
+    own.into_iter().for_each(|(id, body)| add(id, body));
+    bodies.into_iter().for_each(|(id, body)| add(id, body));
+    let xref = file.len();
+    table.push_str(&format!(
+        "trailer\n<</Size {}/Root {CATALOG} 0 R>>\nstartxref\n{xref}\n%%EOF\n",
+        TREE + 1
+    ));
+    file.extend_from_slice(table.as_bytes());
+    load(&file)
+}
+
 /// The document that holds nothing but `body`, the bytes of object `id`, as
 /// lopdf reads it.
 fn read_alone(header: &[u8], body: &[u8], id: ObjectId) -> Option<Document> {
-    let mut file = header.to_vec();
-    let offset = file.len();
-    file.extend_from_slice(body);
-    file.push(b'\n');
-    let xref = file.len();
-    let size = id.0.checked_add(1)?;
-    file.extend_from_slice(
-        format!(
-            "xref\n0 1\n0000000000 65535 f \n{} 1\n{offset:010} {:05} n \n\
-             trailer\n<</Size {size}/Root {} {} R>>\nstartxref\n{xref}\n%%EOF\n",
-            id.0, id.1, id.0, id.1
-        )
-        .as_bytes(),
-    );
+    if id.0 >= CATALOG {
+        return None;
+    }
+    made_up(header, [(id, body)])
+}
+
+/// `file` as lopdf reads it.
+fn load(file: &[u8]) -> Option<Document> {
     let options = LoadOptions {
         max_decompressed_size: Some(MAX_INFLATED),
         ..LoadOptions::default()
     };
-    Document::load_mem_with_options(&file, options).ok()
+    Document::load_mem_with_options(file, options).ok()
 }
 
 impl<R: Read + Seek> Tail<R> {
@@ -158,6 +210,13 @@ impl<R: Read + Seek> Tail<R> {
             header: Vec::new(),
             entries: BTreeMap::new(),
             trailer: Dictionary::new(),
+            offsets: Vec::new(),
+            containers: HashMap::new(),
+            held: 0,
+            streams: Vec::new(),
+            order: Vec::new(),
+            ahead: HashMap::new(),
+            parsed: HashSet::new(),
         };
         let head = tail.bytes(0, 16)?;
         if !head.starts_with(b"%PDF-") {
@@ -248,7 +307,18 @@ impl<R: Read + Seek> Tail<R> {
                 self.trailer = trailer;
             }
         }
-        Some(())
+        // A full load also keeps each cross reference stream as an object, under
+        // the number it says it has. One that says the number of another object
+        // would take its place there.
+        let taken = self
+            .streams
+            .iter()
+            .any(|&(number, at)| match self.entries.get(&number) {
+                None | Some(Entry::Free) => false,
+                Some(&Entry::At { offset, .. }) => offset != at,
+                Some(Entry::Inside { .. }) => true,
+            });
+        (!taken).then_some(())
     }
 
     /// The classic table at `start` and the trailer after it.
@@ -404,23 +474,109 @@ impl<R: Read + Seek> Tail<R> {
                 return None;
             }
         }
+        self.streams.push((id.0, start));
         Some((entries, stream.dict.clone()))
     }
 
     /// The bytes of the object that starts at `offset`: up to where the next
     /// one starts.
     fn body(&mut self, id: ObjectId, offset: u64) -> Option<Vec<u8>> {
-        let next = self
-            .entries
-            .values()
-            .filter_map(|entry| match *entry {
-                Entry::At { offset: other, .. } if other > offset => Some(other),
-                _ => None,
-            })
-            .min()
-            .unwrap_or(self.len);
+        if self.offsets.is_empty() {
+            self.offsets = self
+                .entries
+                .values()
+                .filter_map(|entry| match *entry {
+                    Entry::At { offset, .. } => Some(offset),
+                    _ => None,
+                })
+                .collect();
+            self.offsets.sort_unstable();
+        }
+        let after = self.offsets.partition_point(|&other| other <= offset);
+        let next = self.offsets.get(after).copied().unwrap_or(self.len);
         let bytes = self.bytes(offset, next.saturating_sub(offset).min(MAX_OBJECT))?;
         begins_object(&bytes, id).then_some(bytes)
+    }
+
+    /// Many objects are to be asked for: from now on the short objects that
+    /// follow one in the file are parsed with it, once for all of them.
+    pub(crate) fn read_ahead(&mut self) {
+        self.order = self
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| match *entry {
+                Entry::At { offset, generation } => Some((offset, id, generation)),
+                _ => None,
+            })
+            .collect();
+        self.order.sort_unstable();
+    }
+
+    /// The object `id` at `offset` and the short objects after it, parsed as
+    /// one file and kept. `None` leaves `id` to be read alone.
+    fn batch(&mut self, id: ObjectId, offset: u64) -> Option<Object> {
+        let start = self.order.partition_point(|&(other, _, _)| other < offset);
+        let mut taken: Vec<(ObjectId, Vec<u8>)> = Vec::new();
+        for index in start..self.order.len().min(start.saturating_add(WINDOW)) {
+            let (at, number, generation) = self.order[index];
+            let other = (number, generation);
+            let next = self.order.get(index + 1).map_or(self.len, |next| next.0);
+            if other != id && (next.saturating_sub(at) > MAX_AHEAD || self.parsed.contains(&other))
+            {
+                continue;
+            }
+            match self.body(other, at) {
+                // ストリームは展開が重いので、引かれるまで読まない。
+                Some(body) if other != id && body.windows(6).any(|w| w == b"stream") => {}
+                Some(body) if number < CATALOG => taken.push((other, body)),
+                _ if other == id => return None,
+                _ => {}
+            }
+            if taken.len() >= BATCH {
+                break;
+            }
+        }
+        let bodies = taken.iter().map(|(other, body)| (*other, body.as_slice()));
+        let mut document = made_up(&self.header, bodies)?;
+        for (other, _) in taken {
+            self.parsed.insert(other);
+            if let Some(object) = document.objects.remove(&other) {
+                self.ahead.insert(other, object);
+            }
+        }
+        self.ahead.remove(&id)
+    }
+
+    /// The object stream `container`, read once and kept.
+    fn container(&mut self, container: u32) -> Option<&ObjectStream> {
+        if !self.containers.contains_key(&container) {
+            // A container is never inside another.
+            let Entry::At { offset, generation } = *self.entries.get(&container)? else {
+                return None;
+            };
+            let outer = (container, generation);
+            let body = self.body(outer, offset)?;
+            let document = read_alone(&self.header, &body, outer)?;
+            let stream = document.get_object(outer).ok()?.as_stream().ok()?;
+            if !exact(stream, &body) {
+                return None;
+            }
+            let size = if stream.is_compressed() {
+                stream
+                    .decompressed_content_with_limit(MAX_INFLATED)
+                    .ok()?
+                    .len()
+            } else {
+                stream.content.len()
+            };
+            self.held = self.held.checked_add(size)?;
+            if self.held > MAX_HELD {
+                return None;
+            }
+            let objects = ObjectStream::new_with_limit(stream, Some(MAX_INFLATED)).ok()?;
+            self.containers.insert(container, objects);
+        }
+        self.containers.get(&container)
     }
 
     /// The object `id`.
@@ -431,25 +587,20 @@ impl<R: Read + Seek> Tail<R> {
                 if generation != id.1 {
                     return None;
                 }
+                // 一度返した物は持たない。同じ物をもう一度引くことはまれである。
+                if let Some(object) = self.ahead.remove(&id) {
+                    return Some(object);
+                }
+                if !self.order.is_empty() {
+                    if let Some(object) = self.batch(id, offset) {
+                        return Some(object);
+                    }
+                }
                 let body = self.body(id, offset)?;
                 let document = read_alone(&self.header, &body, id)?;
                 document.get_object(id).ok().cloned()
             }
-            Entry::Inside { container } => {
-                // A container is never inside another.
-                let Entry::At { offset, generation } = *self.entries.get(&container)? else {
-                    return None;
-                };
-                let outer = (container, generation);
-                let body = self.body(outer, offset)?;
-                let document = read_alone(&self.header, &body, outer)?;
-                let stream = document.get_object(outer).ok()?.as_stream().ok()?;
-                if !exact(stream, &body) {
-                    return None;
-                }
-                let objects = ObjectStream::new_with_limit(stream, Some(MAX_INFLATED)).ok()?;
-                objects.objects.get(&id).cloned()
-            }
+            Entry::Inside { container } => self.container(container)?.objects.get(&id).cloned(),
         }
     }
 
@@ -459,5 +610,50 @@ impl<R: Read + Seek> Tail<R> {
             Object::Reference(id) => self.object(*id),
             value => Some(value.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    use super::Tail;
+
+    fn saved(mut doc: Document) -> Vec<u8> {
+        let tree = doc.add_object(dictionary! { "Type" => "Pages", "Count" => 0 });
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn what_was_read_ahead_and_given_is_not_read_ahead_again() {
+        let mut doc = Document::with_version("1.7");
+        let ids: Vec<_> = (0..300)
+            .map(|n| doc.add_object(dictionary! { "N" => n }))
+            .collect();
+        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
+        tail.read_ahead();
+        for (n, &id) in ids.iter().enumerate().rev() {
+            let object = tail.object(id).unwrap();
+            let got = object.as_dict().unwrap().get(b"N").unwrap();
+            assert_eq!(got.as_i64().unwrap(), n as i64);
+        }
+        // 残るのは、一度も引いていないカタログとページの木だけである。
+        assert!(tail.ahead.len() <= 2, "{} read again", tail.ahead.len());
+    }
+
+    #[test]
+    fn streams_are_not_read_ahead() {
+        let mut doc = Document::with_version("1.7");
+        let first = doc.add_object(Object::Integer(1));
+        let stream = doc.add_object(Stream::new(dictionary! {}, b"abc".to_vec()));
+        let mut tail = Tail::open(std::io::Cursor::new(saved(doc)), u64::MAX).unwrap();
+        tail.read_ahead();
+        tail.object(first).unwrap();
+        assert!(!tail.ahead.contains_key(&stream));
+        assert!(tail.object(stream).unwrap().as_stream().is_ok());
     }
 }
