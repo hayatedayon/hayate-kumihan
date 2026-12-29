@@ -2213,3 +2213,21 @@ pub(super) fn walk_boundary(
         line(from, to, e);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_span_sweeps_stop_at_the_budget() {
+        let mut budget = table_borders::MAX_TABLE_SLOTS;
+        let (mut swept, mut dropped) = (0, false);
+        for _ in 0..10_000 {
+            let (rows, cut) = covered_rows(&mut budget, 1, 65_534, 65_534);
+            swept += rows - 1;
+            dropped |= cut;
+        }
+        assert!(swept <= table_borders::MAX_TABLE_SLOTS, "{swept}");
+        assert!(dropped);
+    }
+}

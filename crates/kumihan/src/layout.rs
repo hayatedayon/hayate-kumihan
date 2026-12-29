@@ -1443,6 +1443,32 @@ fn cell_place(rows: &[ElemId], path: &[&ElemRef]) -> Option<CellPlace> {
     })
 }
 
+/// 下の題から外した、箱の始めの側の余白と線。
+struct StrippedCaption {
+    /// 題の表（経路の要素の番号）。
+    table: u32,
+    /// 持っている題の区間の中で、この題が始まる位置。
+    from: usize,
+    side: usize,
+    padding: f32,
+    border: f32,
+}
+
+/// 行が 1 つも出なかった表の下の題には、外した余白と線を戻す。
+fn restore_caption_box(deferred: &mut [Segment], stripped: Option<StrippedCaption>) {
+    let Some(caption) = stripped else { return };
+    for segment in deferred.iter_mut().skip(caption.from) {
+        if let Segment::Text {
+            box_style: Some(st),
+            ..
+        } = segment
+        {
+            st.padding_sides[caption.side] = caption.padding;
+            st.border_widths[caption.side] = caption.border;
+        }
+    }
+}
+
 /// セルより内側の塊の、行の始まりの側の余白と `padding` の和。
 fn cell_lead(
     chain: &[(u32, std::sync::Arc<ComputedStyle>)],
@@ -10580,6 +10606,9 @@ fn chapter_segments(
     let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
+    // 下の題から外した箱の余白と線と、直近の行の表。行の無い表なら、題に戻す。
+    let mut stripped: Option<StrippedCaption> = None;
+    let mut row_table: Option<u32> = None;
     // 下の題を持つ表。
     let mut deferred_table: Option<ElemId> = None;
     // 直前の表の行と、その区間の番号。
@@ -10759,6 +10788,7 @@ fn chapter_segments(
             && (deferred_table.is_some_and(|table| !block_rows.contains(&table))
                 || (block.tag != "caption" && block.tag != "tr" && cell.is_none()))
         {
+            restore_caption_box(&mut deferred_caption, stripped.take());
             segments.append(&mut deferred_caption);
             deferred_table = None;
         }
@@ -11030,6 +11060,8 @@ fn chapter_segments(
         });
         if let Some(row) = &row_spec {
             last_table = Some((Arc::clone(&row.table), block.elem));
+            row_table = Some(row.table.id);
+            stripped = stripped.filter(|caption| caption.table != row.table.id);
         }
         for depth in 1..=box_len {
             if row_spec.is_some() {
@@ -11102,15 +11134,23 @@ fn chapter_segments(
         let bottom_caption =
             block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom;
         let box_style = match box_style {
-            Some(mut st)
-                if bottom_caption
-                    && box_depth.is_some_and(|depth| {
-                        block_refs.iter().rposition(|e| e.tag == "table") > Some(depth)
-                    }) =>
-            {
-                let before = usize::from(vertical);
-                st.padding_sides[before] = 0.0;
-                st.border_widths[before] = 0.0;
+            Some(mut st) if bottom_caption => {
+                let table = block_refs.iter().rposition(|e| e.tag == "table");
+                if let Some(table) = table.filter(|&at| box_depth.is_some_and(|depth| at > depth)) {
+                    let side = usize::from(vertical);
+                    let id = chain[table].0;
+                    if row_table != Some(id) {
+                        stripped = Some(StrippedCaption {
+                            table: id,
+                            from: deferred_caption.len(),
+                            side,
+                            padding: st.padding_sides[side],
+                            border: st.border_widths[side],
+                        });
+                    }
+                    st.padding_sides[side] = 0.0;
+                    st.border_widths[side] = 0.0;
+                }
                 Some(st)
             }
             other => other,
@@ -13755,6 +13795,7 @@ fn chapter_segments(
         }
     }
     float_planner.finish(&mut segments, float_cx);
+    restore_caption_box(&mut deferred_caption, stripped);
     segments.append(&mut deferred_caption);
     if run_shared.paper {
         gather_boxes(&mut segments, elems, run_shared);

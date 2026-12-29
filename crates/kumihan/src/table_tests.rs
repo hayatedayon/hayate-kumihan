@@ -1947,6 +1947,7 @@ fn a_bottom_caption_in_a_padded_box_follows_the_last_row() {
 }
 
 /// 外の表の升の中の余白のある箱でも、中の表の下の題は最後の行のすぐ後に置く。
+// 箱の木が入るまで、題はいちばん外の表の後ろに置く。
 #[test]
 fn a_bottom_caption_of_a_nested_table_follows_its_last_row() {
     let css = "div { padding: 40px; background: #eee } p { margin: 0 } \
@@ -1972,4 +1973,24 @@ fn a_bottom_caption_of_a_nested_table_follows_its_last_row() {
         gap(&format!("<table><tr><td>{inner}</td></tr></table>")),
     );
     assert!((boxed - bare).abs() < 1.0, "{boxed} {bare}");
+}
+
+#[test]
+fn a_bottom_caption_of_a_table_without_rows_keeps_the_box_padding() {
+    let css = "div { padding: 40px; background: #eee } p { margin: 0 } \
+               table { border-spacing: 0 } caption { caption-side: bottom }";
+    let top_of = |body: &str| {
+        page(css, body, false)
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == 'c' => Some(g.y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let caption = top_of("<div><table><caption>c</caption></table></div>");
+    let above =
+        top_of("<div><table><caption style=\"caption-side: top\">c</caption></table></div>");
+    assert!((caption - above).abs() < 1.0, "{caption} {above}");
 }
