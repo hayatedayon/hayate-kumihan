@@ -160,7 +160,7 @@ pub(super) fn column_specs(
         let mut full = path.to_vec();
         full.push(child);
         let style = css.resolve_step(&full, table_style, resolve_ctx, false);
-        let grouped = child.tag == "colgroup";
+        let grouped = tag_role(&child.tag) == Some(TableRole::ColumnGroup);
         let group = grouped.then(|| {
             groups += 1;
             let (_, edges, background) = spec(&style);
@@ -321,7 +321,9 @@ pub(super) fn row_spec_of(
 ) -> RowSpec {
     let last = chain.len() - 1;
     let row = &chain[last].1;
-    let table_at = path[..last].iter().rposition(|e| e.tag == "table");
+    let table_at = path[..last]
+        .iter()
+        .rposition(|e| tag_role(&e.tag) == Some(TableRole::Table));
     let id = table_at.map_or(0, |i| chain[i].0);
     // `table` の無い行（番号 0）は、行の指定から作るので、値が同じ間だけ使い回す。
     let table = match cache.get(&id).filter(|spec| {
@@ -415,7 +417,7 @@ pub(super) fn row_spec_of(
     };
     let group = path[table_at.map_or(0, |i| i + 1)..last]
         .iter()
-        .rposition(|e| matches!(e.tag.as_str(), "thead" | "tbody" | "tfoot"))
+        .rposition(|e| matches!(tag_role(&e.tag), Some(TableRole::RowGroup(_))))
         .map(|i| {
             let i = i + table_at.map_or(0, |i| i + 1);
             let st = &chain[i].1;
@@ -424,8 +426,10 @@ pub(super) fn row_spec_of(
                 _ => {
                     let group = Arc::new(RowGroup {
                         id: chain[i].0,
-                        header: path[i].tag == "thead",
-                        footer: path[i].tag == "tfoot",
+                        header: tag_role(&path[i].tag)
+                            == Some(TableRole::RowGroup(GroupKind::Header)),
+                        footer: tag_role(&path[i].tag)
+                            == Some(TableRole::RowGroup(GroupKind::Footer)),
                         edges: table_borders::edges_of(st),
                         background: faded(st.background_color, st.opacity),
                         valign: st.cell_valign,

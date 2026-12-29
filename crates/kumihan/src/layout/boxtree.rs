@@ -9,6 +9,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::table_roles::{tag_role, TableRole};
 use super::StyleCache;
 use crate::css::{ComputedStyle, Display, PageParity, ResolveContext, StyleSheet};
 use crate::html::{Block, ElemId, ElemRef, ElemTable};
@@ -256,10 +257,10 @@ pub(super) fn build_box_tree(
 
 /// 箱の種類。表の行とセルは、区間を作る側と同じくタグで見分ける。
 fn kind_of(tag: &str, style: &ComputedStyle) -> BoxKind {
-    match tag {
-        "table" => BoxKind::Table,
-        "tr" => BoxKind::TableRow,
-        "td" | "th" => BoxKind::TableCell,
+    match tag_role(tag) {
+        Some(TableRole::Table) => BoxKind::Table,
+        Some(TableRole::Row) => BoxKind::TableRow,
+        Some(TableRole::Cell) => BoxKind::TableCell,
         _ => match style.display {
             Display::Table | Display::InlineTable => BoxKind::Table,
             Display::Flex | Display::InlineFlex => BoxKind::Flex,

@@ -148,6 +148,7 @@ use table::{
     emit_table, row_spec_of, shared_cell_spec, shared_row_spec, CellSpec, PlacedCell, RowGroup,
     RowSpec, TableCell, TableColumn, TableRow, TableSpec,
 };
+use table_roles::{tag_role, GroupKind, TableRole};
 mod table_borders;
 pub(crate) use table_borders::MAX_TABLE_SLOTS;
 mod table_widths;
@@ -1439,11 +1440,11 @@ struct CellPlace {
 fn cell_place(rows: &[ElemId], path: &[&ElemRef]) -> Option<CellPlace> {
     let at = path
         .iter()
-        .rposition(|e| matches!(e.tag.as_ref(), "tr" | "table"))
-        .filter(|&at| path[at].tag == "tr")?;
+        .rposition(|e| matches!(tag_role(&e.tag), Some(TableRole::Row | TableRole::Table)))
+        .filter(|&at| tag_role(&path[at].tag) == Some(TableRole::Row))?;
     let cell = path[at..]
         .iter()
-        .position(|e| matches!(e.tag.as_ref(), "td" | "th"));
+        .position(|e| tag_role(&e.tag) == Some(TableRole::Cell));
     Some(CellPlace {
         row: *rows.get(at)?,
         row_depth: at + 1,
@@ -8448,7 +8449,7 @@ fn block_page_name<'a>(
             break;
         }
         name = style.page_name.as_deref().or(name);
-        if tag == "table"
+        if tag_role(tag) == Some(TableRole::Table)
             || matches!(
                 style.display,
                 Display::Table
@@ -10216,13 +10217,6 @@ struct TextFloatPlanner {
     prev_float: Option<(u32, Float)>,
 }
 
-fn is_table_part(tag: &str) -> bool {
-    matches!(
-        tag,
-        "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup" | "col"
-    )
-}
-
 impl TextFloatPlanner {
     fn new() -> Self {
         Self {
@@ -10240,7 +10234,7 @@ impl TextFloatPlanner {
         from: usize,
         segs: &[Segment],
     ) -> bool {
-        if path.iter().any(|e| is_table_part(&e.tag)) {
+        if path.iter().any(|e| tag_role(&e.tag).is_some()) {
             return false;
         }
         for (i, (_, st)) in chain.iter().enumerate() {
@@ -10700,7 +10694,9 @@ fn least_block_extent(
             || st.column_width.is_some()
             || st.float != Float::None
             || matches!(st.position, Position::Absolute | Position::Fixed)
-    }) || refs.iter().any(|e| &*e.tag == "table");
+    }) || refs
+        .iter()
+        .any(|e| tag_role(&e.tag) == Some(TableRole::Table));
     let Some((_, st)) = chain.last().filter(|_| !beside) else {
         return 0.0;
     };
@@ -11027,7 +11023,7 @@ fn chapter_segments(
                 })
         });
         // 行の途中ではページを分けられないので、セルの中の改ページと名前付きページは読まない。
-        let in_cell = cell.is_some() && block.tag != "tr";
+        let in_cell = cell.is_some() && tag_role(&block.tag) != Some(TableRole::Row);
         let named_depth = cell
             .filter(|_| in_cell)
             .map_or(block_refs.len(), |c| c.row_depth);
@@ -11035,7 +11031,10 @@ fn chapter_segments(
         // 続けて並ぶ次の表の行や題が来たときも、表は終わっている。
         if !deferred_caption.is_empty()
             && (deferred_table.is_some_and(|table| !block_rows.contains(&table))
-                || (block.tag != "caption" && block.tag != "tr" && cell.is_none()))
+                || (!matches!(
+                    tag_role(&block.tag),
+                    Some(TableRole::Caption | TableRole::Row)
+                ) && cell.is_none()))
         {
             restore_caption_box(&mut deferred_caption, stripped.take());
             segments.append(&mut deferred_caption);
@@ -11092,7 +11091,7 @@ fn chapter_segments(
         } else {
             counters.insert("list-item".to_string(), item_numbers.clone());
         }
-        let in_row = block.tag == "tr" || cell.is_some();
+        let in_row = tag_role(&block.tag) == Some(TableRole::Row) || cell.is_some();
         // 行の箱の飾りは、行の要素までから取る。
         let box_len = cell.map_or(block_len, |c| c.row_depth);
         let mut items: Vec<Item> = Vec::new();
@@ -11260,7 +11259,7 @@ fn chapter_segments(
         // 位置指定や直交の中の行はセルの中の塊をまとめないが、行の指定は持つ。
         let row_depth = cell
             .map(|cell| cell.row_depth)
-            .or_else(|| (block.tag == "tr").then_some(chain.len()));
+            .or_else(|| (tag_role(&block.tag) == Some(TableRole::Row)).then_some(chain.len()));
         let row_spec = row_depth.map(|row_depth| {
             let spec = row_spec_of(
                 &chain[..row_depth],
@@ -11286,7 +11285,9 @@ fn chapter_segments(
             },
         );
         // 下の題は表の後ろに置くので、後ろの行の前にある中身に数えない。
-        if !(block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom) {
+        if !(tag_role(&block.tag) == Some(TableRole::Caption)
+            && block_style.caption_side == CaptionSide::Bottom)
+        {
             prev_elem = Some(block.elem);
         }
         // 表の指定が替わり、入れ子でもなければ、この行は前の行と別の表の始まり。
@@ -11321,10 +11322,10 @@ fn chapter_segments(
                 break;
             }
             // 表の題は表の箱の外なので、表の枠と背景を題の後ろには塗らない。
-            if block_refs[depth - 1].tag == "table"
+            if tag_role(&block_refs[depth - 1].tag) == Some(TableRole::Table)
                 && block_refs[depth..block_len]
                     .iter()
-                    .any(|e| e.tag == "caption")
+                    .any(|e| tag_role(&e.tag) == Some(TableRole::Caption))
             {
                 continue;
             }
@@ -11380,11 +11381,13 @@ fn chapter_segments(
                     .then(|| Box::new((*own).clone()))
             });
         // 表を囲む箱の下の題は、箱の中で表の後ろに続くので、始めの側の余白と線を持たない。
-        let bottom_caption =
-            block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom;
+        let bottom_caption = tag_role(&block.tag) == Some(TableRole::Caption)
+            && block_style.caption_side == CaptionSide::Bottom;
         let box_style = match box_style {
             Some(mut st) if bottom_caption => {
-                let table = block_refs.iter().rposition(|e| e.tag == "table");
+                let table = block_refs
+                    .iter()
+                    .rposition(|e| tag_role(&e.tag) == Some(TableRole::Table));
                 if let Some(table) = table.filter(|&at| box_depth.is_some_and(|depth| at > depth)) {
                     let side = usize::from(vertical);
                     let id = chain[table].0;
@@ -12304,7 +12307,7 @@ fn chapter_segments(
                     // セルの背景は表が塗るので、セルの字の後ろにも塗らない。
                     if ctx_node == block_node
                         || own_box.is_some_and(|b| b.row == ctx.elem)
-                        || (in_row && matches!(elems.get(ctx.elem).tag.as_str(), "td" | "th"))
+                        || (in_row && tag_role(&elems.get(ctx.elem).tag) == Some(TableRole::Cell))
                     {
                         // Block background paints as a box; the
                         // inline run must not paint it again
@@ -14072,13 +14075,15 @@ fn chapter_segments(
             drop_default_indent(&mut items);
         }
         items.push(Item::Break(NO_BREAK_OFFSET));
-        if block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom {
+        if tag_role(&block.tag) == Some(TableRole::Caption)
+            && block_style.caption_side == CaptionSide::Bottom
+        {
             // いちばん外の表が終わるまで持つ。入れ子の表のすぐ下に置くのは、箱の木で直す。
             // 箱の木が入ったら外す。
             deferred_table = block_refs
                 .iter()
                 .zip(&block_rows)
-                .find(|(elem, _)| elem.tag == "table")
+                .find(|(elem, _)| tag_role(&elem.tag) == Some(TableRole::Table))
                 .map(|(_, &id)| id);
             if let Some((lo, hi)) = text_extent(&mut items) {
                 run.state
@@ -14135,7 +14140,7 @@ fn chapter_segments(
         );
         match cell
             .map(|c| c.row)
-            .or((block.tag == "tr").then_some(block.elem))
+            .or((tag_role(&block.tag) == Some(TableRole::Row)).then_some(block.elem))
         {
             Some(row) => join_row(&mut segments, block_segments_start, &mut open_row, row),
             None if segments.len() > block_segments_start => open_row = None,

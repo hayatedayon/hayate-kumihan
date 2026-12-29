@@ -1,5 +1,5 @@
 //! 表の中の役割を `display` から決め、足りない表・行・セルを補う（CSS 2.2 17.2.1）。
-//! 組版からはまだ呼ばない。
+//! `display` から役を組み立てる所は、組版からはまだ呼ばない。
 //!
 //! 鎖（根から塊までの要素）だけで決まる所は [`chain_parts`]、前の塊とつながるかで決まる所は
 //! [`Fixup`] が受け持つ。
@@ -26,6 +26,24 @@ pub(super) enum TableRole {
     ColumnGroup,
     Column,
     Caption,
+}
+
+/// HTML の表の要素の役。組版が表の要素を見分ける所は、ここを通す。
+///
+/// 値は既定の CSS の `display` の役と同じ。本が `display` を変えても、今は要素の役で組む。
+pub(super) fn tag_role(tag: &str) -> Option<TableRole> {
+    Some(match tag {
+        "table" => TableRole::Table,
+        "thead" => TableRole::RowGroup(GroupKind::Header),
+        "tbody" => TableRole::RowGroup(GroupKind::Body),
+        "tfoot" => TableRole::RowGroup(GroupKind::Footer),
+        "tr" => TableRole::Row,
+        "td" | "th" => TableRole::Cell,
+        "colgroup" => TableRole::ColumnGroup,
+        "col" => TableRole::Column,
+        "caption" => TableRole::Caption,
+        _ => return None,
+    })
 }
 
 /// 計算した `display` の役。
@@ -290,6 +308,25 @@ mod tests {
         Block, Contents, InlineTable, Table, TableCaption, TableCell, TableColumn,
         TableColumnGroup, TableHeaderGroup, TableRow, TableRowGroup,
     };
+
+    #[test]
+    fn a_table_tag_has_the_role_of_its_default_display() {
+        for (tag, display) in [
+            ("table", Table),
+            ("thead", TableHeaderGroup),
+            ("tbody", TableRowGroup),
+            ("tfoot", Display::TableFooterGroup),
+            ("tr", TableRow),
+            ("td", TableCell),
+            ("th", TableCell),
+            ("caption", TableCaption),
+            ("col", TableColumn),
+            ("colgroup", TableColumnGroup),
+            ("div", Block),
+        ] {
+            assert_eq!(tag_role(tag), role_of(display), "{tag}");
+        }
+    }
 
     fn link(node: u32, display: Display) -> Link {
         Link {

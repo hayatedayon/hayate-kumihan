@@ -90,7 +90,9 @@ pub(super) fn paper_box(
 ) -> Option<OutOfFlow> {
     if matches!(&*refs[depth].tag, "html" | "body" | "img" | "br" | "hr")
         || !refs[..depth].iter().any(|e| e.tag == "body")
-        || refs.iter().any(|e| matches!(&*e.tag, "svg" | "table"))
+        || refs
+            .iter()
+            .any(|e| &*e.tag == "svg" || tag_role(&e.tag) == Some(TableRole::Table))
         || chain[..=depth].iter().any(|(_, st)| st.display_none)
     {
         return None;
