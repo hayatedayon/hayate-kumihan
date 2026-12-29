@@ -250,6 +250,8 @@ pub(super) struct NativeShaper {
     work: BlankWork,
     /// この章の整形の覚え。
     cache: ShapeCache,
+    /// この章の、1 字の語の結果の表。
+    singles: Singles,
     /// 前の語の字形を受けた入れ物（中身は空）。覚えから答えるときに使い回す。
     spare: Vec<Sg>,
     /// 語の整形で使い回す入れ物（中身は語ごとに作り直す）。
@@ -408,6 +410,7 @@ impl NativeShaper {
             #[cfg(test)]
             work: BlankWork::default(),
             cache: ShapeCache::default(),
+            singles: Singles::default(),
             spare: Vec::new(),
             scripts: Vec::new(),
             tried: Vec::new(),
@@ -426,6 +429,7 @@ impl NativeShaper {
             .saturating_add(CHAPTER_ALLOWANCE_FLOOR);
         self.remaining = self.remaining.min(allowance);
         self.allowance = self.remaining;
+        self.singles.off = chapter_chars < SINGLE_MIN_CHARS;
     }
 
     /// 章の余地の初めの値。
@@ -544,6 +548,10 @@ impl NativeShaper {
             }
             let n = self.blowups.entry(id).or_insert(0);
             *n = n.saturating_add(1);
+            // 面を使わなくなると、候補を辿った結果が変わるので、1 字の語の表は捨てる。
+            if *n == BLOWUP_LIMIT {
+                self.singles.clear();
+            }
         }
     }
 
@@ -891,25 +899,12 @@ impl NativeShaper {
         {
             return shape_face(face, part, spec, features, (stopped, allowed), None);
         }
-        let weight = spec.weight.0;
-        let key = {
-            use std::hash::{BuildHasher, Hash, Hasher};
-            let mut h = cache.hasher.build_hasher();
-            (face.id, weight, part.rtl, spec.top_to_bottom, run).hash(&mut h);
-            spec.features.hash(&mut h);
-            h.finish()
-        };
+        let key = cache.key(face.id, part.rtl, spec, run);
         if let Some(&e) = cache.entries.get(&key) {
-            let text = e.run_at as usize..e.run_at as usize + usize::from(e.run_len);
-            let units = e.units_at as usize..e.units_at as usize + usize::from(e.units_len);
-            if e.face == face.id
-                && e.weight == weight
-                && e.rtl == part.rtl
-                && e.top_to_bottom == spec.top_to_bottom
-                && cache.text[text] == *run
-                && *cache.features[usize::from(e.features)] == *spec.features
-                // 余地が覚えた字形より小さいときは、整形し直して、上限の扱いを通す。
-                && units.len() <= allowed
+            // 余地が覚えた字形より小さいときは、整形し直して、上限の扱いを通す。
+            if let Some(units) = cache
+                .units_of(e, face.id, part.rtl, spec, run)
+                .filter(|units| units.len() <= allowed)
             {
                 #[cfg(test)]
                 {
@@ -1010,6 +1005,30 @@ impl NativeShaper {
         spec: &Spec<'_>,
     ) -> Vec<Sg> {
         let word_chars = line[range.clone()].chars().count();
+        // 語の全体が 1 字で、その字を同じ書式でもう組んだなら、候補の面を辿らない。長い語を分けた片は、
+        // 前後の字を文脈に取るので、表を通さない。
+        let single = (word_chars == 1 && range == *whole && !self.singles.off)
+            .then(|| line[range.clone()].chars().next())
+            .flatten();
+        #[cfg(test)]
+        let single = single.filter(|_| !self.cache.off);
+        if let Some((face, unit)) = single.and_then(|c| self.singles.get(spec, rtl, c)) {
+            #[cfg(test)]
+            {
+                self.cache.hits += 1;
+            }
+            let (glyphs, _) = glyphs_of(
+                std::iter::once(unit),
+                &face,
+                range,
+                rtl,
+                spec,
+                std::mem::take(&mut self.spare),
+            );
+            return glyphs;
+        }
+        // 表に持てる結果か。
+        let mut simple = single.is_some();
         // 語の一部を整形するときは、語の中の前後の字を文脈として渡す。
         let context = (range != *whole).then(|| {
             let before = &line[whole.start..range.start];
@@ -1120,6 +1139,7 @@ impl NativeShaper {
             let (glyphs, missing, outcome) =
                 self.shape_remembered(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
+            simple &= outcome == Outcome::Shaped && glyphs.len() <= 1;
             if outcome == Outcome::Shaped {
                 if let Some(plain) = plain {
                     self.remember_blank(&face, run, plain, spec, (glyphs.len(), missing.len()));
@@ -1160,6 +1180,7 @@ impl NativeShaper {
             let (mut fallback, fb_missing, outcome) =
                 self.shape_remembered(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
+            simple &= outcome == Outcome::Shaped && fallback.len() <= 1;
             if outcome != Outcome::Shaped {
                 continue;
             }
@@ -1265,6 +1286,17 @@ impl NativeShaper {
         drop(faces);
         self.tried = tried;
         self.features = features;
+        if let Some(c) = single.filter(|_| simple && missing.is_empty()) {
+            if let [sg] = out.as_slice() {
+                let id = sg.glyph.font_id;
+                let found = (sg.glyph.glyph_id != 0)
+                    .then(|| self.cache.single(id, rtl, spec, run))
+                    .flatten();
+                if let (Some(unit), Some(face)) = (found, fs.face(id, spec.weight.0)) {
+                    self.singles.insert(spec, rtl, c, face, unit);
+                }
+            }
+        }
         self.remaining = self
             .remaining
             .saturating_sub(out.len().saturating_sub(word_chars));
@@ -1531,6 +1563,40 @@ struct Remembered {
 }
 
 impl ShapeCache {
+    fn key(&self, face: ID, rtl: bool, spec: &Spec<'_>, run: &str) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut h = self.hasher.build_hasher();
+        (face, spec.weight.0, rtl, spec.top_to_bottom, run).hash(&mut h);
+        spec.features.hash(&mut h);
+        h.finish()
+    }
+
+    /// `e` が同じ鍵の欄を持つとき、覚えた字形の置き場所。
+    fn units_of(
+        &self,
+        e: Remembered,
+        face: ID,
+        rtl: bool,
+        spec: &Spec<'_>,
+        run: &str,
+    ) -> Option<std::ops::Range<usize>> {
+        let text = e.run_at as usize..e.run_at as usize + usize::from(e.run_len);
+        (e.face == face
+            && e.weight == spec.weight.0
+            && e.rtl == rtl
+            && e.top_to_bottom == spec.top_to_bottom
+            && self.text[text] == *run
+            && *self.features[usize::from(e.features)] == *spec.features)
+            .then(|| e.units_at as usize..e.units_at as usize + usize::from(e.units_len))
+    }
+
+    /// 覚えが、この語を字形 1 つと覚えているときの、その字形。
+    fn single(&self, face: ID, rtl: bool, spec: &Spec<'_>, run: &str) -> Option<Unit> {
+        let e = *self.entries.get(&self.key(face, rtl, spec, run))?;
+        let units = self.units_of(e, face, rtl, spec, run)?;
+        (units.len() == 1).then(|| self.units[units.start])
+    }
+
     /// `scratch` に受けた字形を、上限の内なら覚える。整形に失敗した（字形が無い）語は覚えない。
     fn remember(&mut self, key: u64, face: ID, rtl: bool, spec: &Spec<'_>, run: &str) {
         let glyphs = self.scratch.len();
@@ -1565,6 +1631,219 @@ impl ShapeCache {
         );
         self.text.push_str(run);
         self.units.extend_from_slice(&self.scratch);
+    }
+}
+
+/// 1 字の語の表が持つ、書式の枠の数。
+const SINGLE_SLOTS: usize = 4;
+/// 全部の枠を合わせた、字の数の上限。表は字が増えるたびに広がり、これで 1 章あたり 256 KB より小さい。
+const SINGLE_ENTRIES: usize = 4096;
+/// 1 つの枠が持つ面の数の上限。
+const SINGLE_FACES: usize = 8;
+/// これより字の少ない章では、表を持たない。同じ字がくり返し出ないうちに章が終わり、表の確保が増える
+/// だけになる。
+const SINGLE_MIN_CHARS: usize = 1024;
+
+/// 1 字の語の結果の表。仮名や漢字は 1 字ずつの語になるので、同じ書式で同じ字をもう 1 度組むときは、
+/// 候補の面を辿らず、字だけで引く。
+///
+/// 持つのは、候補を辿るあいだに試した面がどれも字形を 1 つ以下で返し、結果が字形 1 つで、その字が
+/// ある語だけ。そういう語の結果は、章の残りの余地にも、字形が多すぎた回数にもよらない。面を使わなく
+/// なったときは、全部捨てる。
+#[derive(Default)]
+struct Singles {
+    slots: Vec<Slot>,
+    /// 全部の枠の字の数。
+    total: usize,
+    /// 前に引いた枠（本文は同じ書式が続く）。
+    last: usize,
+    /// 短い章では覚えない。
+    off: bool,
+}
+
+/// 書式 1 つ分の表。
+struct Slot {
+    format: Format,
+    chars: HashMap<char, Single, foldhash::fast::RandomState>,
+    faces: Vec<Arc<Face>>,
+}
+
+/// 1 字の語の結果を変える、字のほかの全部。字の大きさと斜体の見せかけは、引いた後で字形に付ける。
+struct Format {
+    /// 家族の名前。総称の家族は `generic` に持つ。
+    name: String,
+    generic: Option<Family<'static>>,
+    monospace: bool,
+    mincho: bool,
+    weight: Weight,
+    stretch: Stretch,
+    style: Style,
+    features: FeatureList,
+    extra_forbidden: Vec<String>,
+    han: crate::font_order::HanForm,
+    han_decided: bool,
+    top_to_bottom: bool,
+    rtl: bool,
+}
+
+/// 字 1 つの結果。面は枠の `faces` の番号で持つ。
+#[derive(Clone, Copy)]
+struct Single {
+    face: u8,
+    glyph: u16,
+    advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+}
+
+fn generic(family: Family<'_>) -> Option<Family<'static>> {
+    match family {
+        Family::Name(_) => None,
+        Family::Serif => Some(Family::Serif),
+        Family::SansSerif => Some(Family::SansSerif),
+        Family::Cursive => Some(Family::Cursive),
+        Family::Fantasy => Some(Family::Fantasy),
+        Family::Monospace => Some(Family::Monospace),
+    }
+}
+
+impl Format {
+    fn of(spec: &Spec<'_>, rtl: bool) -> Self {
+        Self {
+            name: match spec.family {
+                Family::Name(name) => name.to_owned(),
+                _ => String::new(),
+            },
+            generic: generic(spec.family),
+            monospace: spec.monospace,
+            mincho: spec.mincho,
+            weight: spec.weight,
+            stretch: spec.stretch,
+            style: spec.style,
+            features: spec.features.into(),
+            extra_forbidden: spec
+                .extra_forbidden
+                .iter()
+                .map(|&family| family.to_owned())
+                .collect(),
+            han: spec.han,
+            han_decided: spec.han_decided,
+            top_to_bottom: spec.top_to_bottom,
+            rtl,
+        }
+    }
+
+    fn is(&self, spec: &Spec<'_>, rtl: bool) -> bool {
+        self.weight == spec.weight
+            && self.rtl == rtl
+            && self.top_to_bottom == spec.top_to_bottom
+            && self.style == spec.style
+            && self.stretch == spec.stretch
+            && self.monospace == spec.monospace
+            && self.mincho == spec.mincho
+            && self.han == spec.han
+            && self.han_decided == spec.han_decided
+            && match spec.family {
+                Family::Name(name) => self.generic.is_none() && self.name == name,
+                family => self.generic == generic(family),
+            }
+            && *self.features == *spec.features
+            && self
+                .extra_forbidden
+                .iter()
+                .map(String::as_str)
+                .eq(spec.extra_forbidden.iter().copied())
+    }
+}
+
+impl Singles {
+    fn find(&mut self, spec: &Spec<'_>, rtl: bool) -> Option<usize> {
+        if self
+            .slots
+            .get(self.last)
+            .is_some_and(|slot| slot.format.is(spec, rtl))
+        {
+            return Some(self.last);
+        }
+        let at = self
+            .slots
+            .iter()
+            .position(|slot| slot.format.is(spec, rtl))?;
+        self.last = at;
+        Some(at)
+    }
+
+    fn get(&mut self, spec: &Spec<'_>, rtl: bool, c: char) -> Option<(Arc<Face>, Unit)> {
+        let at = self.find(spec, rtl)?;
+        let slot = &self.slots[at];
+        let single = *slot.chars.get(&c)?;
+        let unit = Unit {
+            cluster: 0,
+            glyph: single.glyph,
+            advance: single.advance,
+            x_offset: single.x_offset,
+            y_offset: single.y_offset,
+        };
+        Some((Arc::clone(&slot.faces[usize::from(single.face)]), unit))
+    }
+
+    /// 上限の内なら覚える。枠が足りなければ、いちばん古い枠を捨てる。
+    fn insert(&mut self, spec: &Spec<'_>, rtl: bool, c: char, face: Arc<Face>, unit: Unit) {
+        if self.off {
+            return;
+        }
+        let at = match self.find(spec, rtl) {
+            Some(at) => at,
+            None if self.total >= SINGLE_ENTRIES && self.slots.len() < SINGLE_SLOTS => return,
+            None => {
+                if self.slots.len() >= SINGLE_SLOTS {
+                    self.evict_oldest();
+                }
+                self.slots.push(Slot {
+                    format: Format::of(spec, rtl),
+                    chars: HashMap::default(),
+                    faces: Vec::new(),
+                });
+                self.last = self.slots.len() - 1;
+                self.last
+            }
+        };
+        if self.total >= SINGLE_ENTRIES {
+            return;
+        }
+        let slot = &mut self.slots[at];
+        let face = match slot.faces.iter().position(|kept| Arc::ptr_eq(kept, &face)) {
+            Some(at) => at,
+            None if slot.faces.len() < SINGLE_FACES => {
+                slot.faces.push(face);
+                slot.faces.len() - 1
+            }
+            None => return,
+        };
+        let single = Single {
+            face: face as u8,
+            glyph: unit.glyph,
+            advance: unit.advance,
+            x_offset: unit.x_offset,
+            y_offset: unit.y_offset,
+        };
+        if slot.chars.insert(c, single).is_none() {
+            self.total += 1;
+        }
+    }
+
+    // 捨てる回数を、測るときに呼び出しの数で数えられるようにする。
+    #[inline(never)]
+    fn evict_oldest(&mut self) {
+        let slot = self.slots.remove(0);
+        self.total -= slot.chars.len();
+        self.last = 0;
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.total = 0;
+        self.last = 0;
     }
 }
 
@@ -3077,6 +3356,151 @@ mod tests {
         for limit in [0, 1, 2, 3, 5, 100] {
             assert_cache_changes_nothing(&mut fs, &specs, &texts, limit);
         }
+    }
+
+    /// 1 字の語の表を使っても使わなくても、結果が同じ。仮名・漢字・約物・欧文・右から左の字に、異体字の
+    /// 選択子・結合文字・タブ・どの面にも無い字を混ぜた行を、くじで作る。枠の数より多い書式を行き来する。
+    #[test]
+    fn lines_drawn_by_lot_shape_the_same_with_the_table_of_single_characters() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.load_font_data(include_bytes!("../../tests/fonts/rtl/HayateTestArabic.ttf").to_vec());
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let upright: &[([u8; 4], u32)] = &[(*b"vert", 1), (*b"vrt2", 1)];
+        let mut specs = Vec::new();
+        for family in ["HayateTestSerif", "HayateTestLigatures"] {
+            specs.push(spec_for(family));
+            let mut s = spec_for(family);
+            s.size = 9.0;
+            s.style = fontdb::Style::Italic;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.top_to_bottom = true;
+            s.features = upright;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.weight = fontdb::Weight(700);
+            s.mincho = true;
+            specs.push(s);
+        }
+        let pool: Vec<&str> = [
+            "あ",
+            "い",
+            "う",
+            "漢",
+            "字",
+            "。",
+            "、",
+            "「",
+            "」",
+            "（",
+            "a",
+            "f",
+            "i",
+            " ",
+            "1",
+            "12",
+            "\t",
+            "\u{FE00}",
+            "\u{E0100}",
+            "\u{3099}",
+            "\u{301}",
+            "\u{E000}",
+            "\u{10FFFD}",
+            "\u{627}",
+            "\u{644}",
+            "\u{3400}",
+            "―",
+            "…",
+            "！？",
+        ]
+        .into();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut lot = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let lines: Vec<String> = (0..60)
+            .map(|_| (0..1 + lot(30)).map(|_| pool[lot(pool.len())]).collect())
+            .collect();
+        let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+        for limit in [usize::MAX, 0] {
+            assert!(assert_cache_changes_nothing(&mut fs, &specs, &texts, limit) > 0);
+        }
+    }
+
+    /// 表の字の数は、捨てた枠の分を引いて数え、枠の数は上限を超えない。
+    #[test]
+    fn the_table_of_single_characters_counts_what_it_holds() {
+        let (mut fs, ids) = crate::test_faces::font_system("ja");
+        assert!(fs.face(ids[0], 400).is_some());
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        let held = |shaper: &super::NativeShaper| {
+            let chars: usize = shaper.singles.slots.iter().map(|s| s.chars.len()).sum();
+            assert_eq!(shaper.singles.total, chars);
+            assert!(shaper.singles.slots.len() <= super::SINGLE_SLOTS);
+            chars
+        };
+        for weight in [100, 200, 300, 400, 500, 600] {
+            let mut spec = spec_for("DejaVu Sans");
+            spec.weight = fontdb::Weight(weight);
+            shaper.shape_line(&mut fs, "a b c", &spec, &ShapeLevels::Detect);
+            assert!(held(&shaper) > 0);
+        }
+        assert_eq!(shaper.singles.slots.len(), super::SINGLE_SLOTS);
+
+        let face = fs.face(ids[0], 400).expect("a face");
+        let unit = super::Unit {
+            cluster: 0,
+            glyph: 1,
+            advance: 1,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let spec = spec_for("DejaVu Sans");
+        for c in (0x4E00..)
+            .filter_map(char::from_u32)
+            .take(2 * super::SINGLE_ENTRIES)
+        {
+            shaper.singles.insert(&spec, false, c, face.clone(), unit);
+        }
+        assert_eq!(held(&shaper), super::SINGLE_ENTRIES);
+    }
+
+    /// 短い章では表を持たない。
+    #[test]
+    fn a_short_chapter_keeps_no_table_of_single_characters() {
+        let (mut fs, _) = crate::test_faces::font_system("ja");
+        for (chars, held) in [
+            (super::SINGLE_MIN_CHARS - 1, 0),
+            (super::SINGLE_MIN_CHARS, 1),
+        ] {
+            let mut shaper = super::NativeShaper::new(usize::MAX);
+            shaper.limit_to_chapter(chars);
+            shaper.shape_line(&mut fs, "a", &spec_for("DejaVu Sans"), &ShapeLevels::Detect);
+            assert_eq!(shaper.singles.total, held, "{chars}");
+        }
+    }
+
+    /// 面を使わなくなったときは、表を捨てる。
+    #[test]
+    fn the_table_of_single_characters_is_dropped_when_a_face_is_stopped() {
+        let (mut fs, bomb) = fonts_with_bomb();
+        let good = spec_for("HayateTestSerif");
+        let bad = spec_for(&bomb);
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        shaper.shape_line(&mut fs, "あ", &good, &ShapeLevels::Detect);
+        assert_eq!(shaper.singles.total, 1);
+        // 結果を捨てた語は表に入らないので、同じ字を組むたびに数える。
+        for _ in 0..super::BLOWUP_LIMIT {
+            shaper.shape_line(&mut fs, "あ", &bad, &ShapeLevels::Detect);
+        }
+        assert!(shaper.blowups.values().any(|&n| n >= super::BLOWUP_LIMIT));
+        assert_eq!(shaper.singles.total, 0);
     }
 
     /// 覚える量は章ごとの上限で止まり、超えた語は毎回整形する。
