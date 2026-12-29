@@ -1,0 +1,488 @@
+use super::super::{
+    ClipCoord, ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphKind, GlyphPlacement,
+    ImageHandle, ImageMeta, ImagePlacement, PaintTile, Rect, RectMark, RectPlacement, Shadow,
+    Transform, CONTINUES_CLUSTER, HIDDEN, SIDEWAYS,
+};
+use super::{Packed, SAME_RUN, SECOND_PAIR};
+use crate::color::Color;
+use crate::fonts::{FontId, FontWeight};
+use crate::DecodedImage;
+use std::sync::Arc;
+
+fn glyph(x: f32, y: f32, at: u32) -> GlyphPlacement {
+    GlyphPlacement {
+        font_id: FontId(fontdb::ID::dummy()),
+        effects: None,
+        x,
+        y,
+        cell_w: 16.0,
+        cell_h: 16.0,
+        font_size: 16.0,
+        char_offset: at,
+        z_index: 0,
+        color: Color::rgb(0, 0, 0),
+        ch: 'あ',
+        draw: 0,
+        offset: [0, 0],
+        glyph_id: 7,
+        weight: FontWeight(400),
+        char_len: 1,
+        kind: GlyphKind::Text,
+    }
+}
+
+fn line(count: u32) -> Vec<DisplayItem> {
+    (0..count)
+        .map(|i| DisplayItem::Glyph(glyph(i as f32 * 16.0, 8.0, i)))
+        .collect()
+}
+
+fn rect(x: f32, effects: Option<Arc<DisplayEffects>>, mark: RectMark) -> DisplayItem {
+    DisplayItem::Rect(RectPlacement {
+        rect: Rect {
+            x,
+            y: -0.0,
+            width: f32::NAN,
+            height: 1.0,
+        },
+        color: Color::rgb(1, 2, 3),
+        corner_radii: [0.0, -0.0, 2.0, f32::NAN],
+        effects,
+        z_index: -1,
+        mark,
+    })
+}
+
+fn image() -> DisplayItem {
+    DisplayItem::Image(ImagePlacement {
+        rect: Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+        },
+        image: ImageHandle::from_decoded(DecodedImage::new(1, 1, vec![0; 4]).expect("one pixel")),
+        meta: Some(Box::new(ImageMeta::default())),
+        intrinsic_width: 3,
+        intrinsic_height: 4,
+        corner_radius: 0.0,
+        effects: None,
+        z_index: 0,
+    })
+}
+
+fn same_effects_ptr(a: &Option<Arc<DisplayEffects>>, b: &Option<Arc<DisplayEffects>>) {
+    match (a, b) {
+        (None, None) => {}
+        (Some(a), Some(b)) => assert!(Arc::ptr_eq(a, b), "effects are another allocation"),
+        _ => panic!("effects differ"),
+    }
+}
+
+fn assert_same(before: &DisplayItem, after: &DisplayItem) {
+    let rect_bits = |r: &Rect| [r.x, r.y, r.width, r.height].map(f32::to_bits);
+    match (before, after) {
+        (DisplayItem::Glyph(a), DisplayItem::Glyph(b)) => {
+            let GlyphPlacement {
+                font_id,
+                effects,
+                x,
+                y,
+                cell_w,
+                cell_h,
+                font_size,
+                char_offset,
+                z_index,
+                color,
+                ch,
+                draw,
+                offset,
+                glyph_id,
+                weight,
+                char_len,
+                kind,
+            } = a;
+            same_effects_ptr(effects, &b.effects);
+            assert!(*font_id == b.font_id);
+            assert_eq!(
+                [x, y, cell_w, cell_h, font_size].map(|v| v.to_bits()),
+                [b.x, b.y, b.cell_w, b.cell_h, b.font_size].map(f32::to_bits)
+            );
+            assert_eq!(
+                (char_offset, z_index, color, ch, draw, offset),
+                (
+                    &b.char_offset,
+                    &b.z_index,
+                    &b.color,
+                    &b.ch,
+                    &b.draw,
+                    &b.offset
+                )
+            );
+            assert_eq!(
+                (glyph_id, weight, char_len, kind),
+                (&b.glyph_id, &b.weight, &b.char_len, &b.kind)
+            );
+        }
+        (DisplayItem::Rect(a), DisplayItem::Rect(b)) => {
+            assert_eq!(rect_bits(&a.rect), rect_bits(&b.rect));
+            assert_eq!(a.color, b.color);
+            assert_eq!(
+                a.corner_radii.map(f32::to_bits),
+                b.corner_radii.map(f32::to_bits)
+            );
+            assert_eq!(a.z_index, b.z_index);
+            assert_eq!(format!("{:?}", a.mark), format!("{:?}", b.mark));
+        }
+        (DisplayItem::Image(a), DisplayItem::Image(b)) => {
+            assert_eq!(rect_bits(&a.rect), rect_bits(&b.rect));
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        }
+        _ => panic!("another kind of item: {before:?} / {after:?}"),
+    }
+}
+
+/// 詰めて解き、項目が全部ビットで戻ることを確かめる。`effects` は重ねた矩形だけ別の `Arc` でよい。
+fn round_trip(items: Vec<DisplayItem>, vertical: bool) -> Packed {
+    let packed =
+        Packed::pack(items.clone(), vertical).unwrap_or_else(|_| panic!("the page should pack"));
+    let back = packed.unpack();
+    assert_eq!(items.len(), back.len());
+    for (a, b) in items.iter().zip(&back) {
+        assert_same(a, b);
+    }
+    packed
+}
+
+#[test]
+fn a_line_of_the_same_style_is_one_segment() {
+    for vertical in [false, true] {
+        let packed = round_trip(line(100), vertical);
+        // 縦に並べると字ごとに `main` が同じになり、交わる向きが変わる。
+        if !vertical {
+            assert_eq!((packed.segments.len(), packed.styles.len()), (1, 1));
+        }
+        assert_eq!(packed.glyphs.len(), 100);
+    }
+}
+
+#[test]
+fn an_empty_page_round_trips() {
+    round_trip(Vec::new(), false);
+}
+
+#[test]
+fn glyphs_stay_small() {
+    assert_eq!(std::mem::size_of::<super::Glyph12>(), 12);
+    assert_eq!(std::mem::size_of::<super::Segment>(), 36);
+}
+
+#[test]
+fn values_keep_their_bits() {
+    let mut a = glyph(-0.0, f32::NAN, 0);
+    a.cell_w = -0.0;
+    a.cell_h = f32::NAN;
+    a.font_size = f32::from_bits(0x7fc0_0001);
+    a.ch = '\u{10ffff}';
+    a.glyph_id = u16::MAX;
+    a.offset = [i16::MIN, i16::MAX];
+    a.z_index = i32::MIN;
+    a.draw = SIDEWAYS | CONTINUES_CLUSTER | HIDDEN;
+    a.kind = GlyphKind::Described;
+    let mut b = a.clone();
+    b.x = 0.0;
+    b.offset = [0, 0];
+    b.draw = SIDEWAYS;
+    let items = vec![DisplayItem::Glyph(a), DisplayItem::Glyph(b)];
+    round_trip(items.clone(), false);
+    round_trip(items, true);
+}
+
+#[test]
+fn lengths_and_offsets_past_their_fields_round_trip() {
+    let lens = [0, 1, 6, 7, 8, 65535, 7, 65535, 65535, 1];
+    let offsets = [
+        70_000,
+        0,
+        65_535,
+        65_536,
+        u32::MAX,
+        3,
+        2,
+        1,
+        200_000,
+        200_001,
+    ];
+    let items = lens
+        .iter()
+        .zip(offsets)
+        .enumerate()
+        .map(|(i, (&len, at))| {
+            let mut g = glyph(i as f32, 0.0, at);
+            g.char_len = len;
+            DisplayItem::Glyph(g)
+        })
+        .collect();
+    round_trip(items, false);
+}
+
+#[test]
+fn two_pairs_alternate_within_a_segment_and_a_third_starts_another() {
+    let mut items = Vec::new();
+    for i in 0..40u32 {
+        let mut g = glyph(i as f32, if i % 2 == 0 { 0.0 } else { 3.0 }, i);
+        g.color = Color::rgb((i % 2) as u8, 0, 0);
+        items.push(DisplayItem::Glyph(g));
+    }
+    let packed = round_trip(items.clone(), false);
+    assert_eq!((packed.segments.len(), packed.styles.len()), (1, 2));
+    assert_eq!(packed.segments[0].flags, SECOND_PAIR);
+
+    items.push(DisplayItem::Glyph(glyph(0.0, 9.0, 40)));
+    let packed = round_trip(items, false);
+    assert_eq!((packed.segments.len(), packed.styles.len()), (2, 2));
+}
+
+#[test]
+fn pairs_that_differ_only_in_position_share_a_run() {
+    let items = vec![
+        DisplayItem::Glyph(glyph(0.0, 0.0, 0)),
+        DisplayItem::Glyph(glyph(16.0, 2.0, 1)),
+    ];
+    let packed = round_trip(items, false);
+    assert_eq!(packed.segments[0].flags, SECOND_PAIR | SAME_RUN);
+}
+
+#[test]
+fn every_glyph_in_its_own_column_round_trips() {
+    let items = (0..500u32)
+        .map(|i| DisplayItem::Glyph(glyph(8.0, i as f32 * 16.0, i)))
+        .collect();
+    round_trip(items, false);
+}
+
+#[test]
+fn more_sizes_than_the_table_holds_round_trip() {
+    let items = (0..200u32)
+        .map(|i| {
+            let mut g = glyph(i as f32, 0.0, i);
+            g.cell_w = (i % 100) as f32;
+            DisplayItem::Glyph(g)
+        })
+        .collect();
+    let packed = round_trip(items, false);
+    assert_eq!(packed.extents.len(), 63);
+    assert_eq!(packed.extent_more.len(), 74);
+}
+
+#[test]
+fn more_styles_than_u16_holds_round_trip() {
+    let items = (0..70_000u32)
+        .map(|i| {
+            let mut g = glyph(i as f32, 0.0, i);
+            g.z_index = i as i32;
+            DisplayItem::Glyph(g)
+        })
+        .collect();
+    let packed = round_trip(items, false);
+    assert_eq!(packed.styles.len(), 70_000);
+}
+
+#[test]
+fn glyph_effects_keep_their_allocation() {
+    let effects = Arc::new(DisplayEffects::default());
+    let other = Arc::new(DisplayEffects::default());
+    let items = (0..30u32)
+        .map(|i| {
+            let mut g = glyph(i as f32, 0.0, i);
+            g.effects = match i % 3 {
+                0 => None,
+                1 => Some(effects.clone()),
+                _ => Some(other.clone()),
+            };
+            DisplayItem::Glyph(g)
+        })
+        .collect();
+    let packed = round_trip(items, false);
+    assert_eq!(packed.styles.len(), 3);
+    drop(packed);
+    assert_eq!(Arc::strong_count(&effects), 1);
+}
+
+#[test]
+fn items_keep_their_order() {
+    let marks = [
+        RectMark::Plain,
+        RectMark::Glyph([1.0, -0.0, f32::NAN]),
+        RectMark::Added,
+    ];
+    let mut items = vec![rect(0.0, None, marks[0]), image()];
+    for i in 0..9 {
+        items.push(DisplayItem::Glyph(glyph(i as f32, 0.0, i)));
+        items.push(rect(i as f32, None, marks[i as usize % 3]));
+        if i % 4 == 0 {
+            items.push(image());
+        }
+    }
+    items.push(image());
+    let packed = round_trip(items, true);
+    assert_eq!(packed.rect_styles.len(), 3);
+}
+
+#[test]
+fn rectangle_styles_merge_only_when_every_bit_is_the_same() {
+    let shadow = |blur: f32| {
+        Arc::new(DisplayEffects {
+            shadow: vec![Shadow {
+                dx: 1.0,
+                dy: 1.0,
+                blur,
+                spread: 0.0,
+                color: Color::rgb(0, 0, 0),
+                inset: false,
+            }],
+            ..DisplayEffects::default()
+        })
+    };
+    let first = shadow(0.0);
+    let items = vec![
+        rect(0.0, Some(first.clone()), RectMark::Plain),
+        rect(1.0, Some(first.clone()), RectMark::Plain),
+        rect(2.0, Some(shadow(0.0)), RectMark::Plain),
+        rect(3.0, Some(shadow(-0.0)), RectMark::Plain),
+        rect(4.0, None, RectMark::Plain),
+        rect(
+            5.0,
+            Some(Arc::new(DisplayEffects::default())),
+            RectMark::Plain,
+        ),
+    ];
+    let packed = Packed::pack(items, false).unwrap_or_else(|_| panic!("the page should pack"));
+    assert_eq!(packed.rect_styles.len(), 4);
+}
+
+#[test]
+fn rectangle_styles_that_differ_only_in_effects_stay_apart() {
+    let turned = |at: f32| {
+        Arc::new(DisplayEffects {
+            transform: Some(Transform([1.0, 0.0, 0.0, 1.0, at, 0.0])),
+            ..DisplayEffects::default()
+        })
+    };
+    let items = (0..5_000u32)
+        .map(|i| rect(i as f32, Some(turned((i % 2_500) as f32)), RectMark::Plain))
+        .collect();
+    let packed = Packed::pack(items, false).unwrap_or_else(|_| panic!("the page should pack"));
+    assert_eq!(packed.rect_styles.len(), 2_500);
+}
+
+#[test]
+fn every_effect_field_is_compared() {
+    let base = DisplayEffects::default;
+    let area = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+    let tile = PaintTile::new(area);
+    let changed: Vec<DisplayEffects> = vec![
+        DisplayEffects {
+            clip: Some(ClipPath::Circle {
+                radius: ClipCoord {
+                    value: 1.0,
+                    percent: false,
+                },
+                cx: ClipCoord {
+                    value: 1.0,
+                    percent: true,
+                },
+                cy: ClipCoord {
+                    value: 1.0,
+                    percent: true,
+                },
+            }),
+            ..base()
+        },
+        DisplayEffects {
+            clip: Some(ClipPath::PageRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            }),
+            ..base()
+        },
+        DisplayEffects {
+            filter: vec![FilterFn::Blur(1.0)],
+            ..base()
+        },
+        DisplayEffects {
+            backdrop_filter: vec![FilterFn::Blur(1.0)],
+            ..base()
+        },
+        DisplayEffects {
+            filter: vec![FilterFn::Opacity(1.0)],
+            ..base()
+        },
+        DisplayEffects {
+            filter: vec![FilterFn::DropShadow(Shadow {
+                dx: 1.0,
+                dy: 0.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: Color::rgb(0, 0, 0),
+                inset: false,
+            })],
+            ..base()
+        },
+        DisplayEffects {
+            paint_marks: 1,
+            ..base()
+        },
+        DisplayEffects {
+            paint_faded: 1,
+            ..base()
+        },
+        DisplayEffects {
+            spread_page: 1,
+            ..base()
+        },
+        DisplayEffects {
+            clip_center_px: (-0.0, 0.0),
+            ..base()
+        },
+        DisplayEffects {
+            tile: Some(tile),
+            ..base()
+        },
+        DisplayEffects {
+            tile: Some(tile.with_steps(Some(0.0), None)),
+            ..base()
+        },
+        DisplayEffects {
+            tile: Some(tile.with_steps(None, Some(0.0))),
+            ..base()
+        },
+        DisplayEffects {
+            tile: Some(PaintTile::new(Rect { x: -0.0, ..area })),
+            ..base()
+        },
+        DisplayEffects {
+            reference_box: Some(area),
+            ..base()
+        },
+        DisplayEffects {
+            reference_box: Some(Rect { x: -0.0, ..area }),
+            ..base()
+        },
+    ];
+    for one in &changed {
+        assert!(super::same_bits(one, &one.clone()), "{one:?}");
+        for other in changed.iter().chain([&base()]) {
+            if !std::ptr::eq(one, other) {
+                assert!(!super::same_bits(one, other), "{one:?} / {other:?}");
+            }
+        }
+    }
+}

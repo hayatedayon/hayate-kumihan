@@ -25,6 +25,9 @@ use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRan
 use crate::WritingMode;
 
 mod group;
+// 詰めた形は、ページに持たせるまで試験だけが使う。
+#[cfg_attr(not(test), allow(dead_code))]
+mod packed;
 mod text_layer;
 mod turn;
 mod view;
