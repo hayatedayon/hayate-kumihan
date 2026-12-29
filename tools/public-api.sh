@@ -23,7 +23,7 @@ list() {
     CARGO_TARGET_DIR="$target" RUSTC_BOOTSTRAP=1 cargo +1.96 rustdoc --locked -p "$package" --lib "$@" \
         -- -Z unstable-options --output-format json >/dev/null
     echo "# $package"
-    python3 -I tools/public_api.py "$target/doc/$json" "${mode[@]}"
+    python3 -I tools/public_api.py "$target/doc/$json" ${mode[@]+"${mode[@]}"}
 }
 
 out="$work/public-api.txt"

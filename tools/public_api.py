@@ -221,9 +221,16 @@ def serde_traits(info):
         if line.startswith('    traits: '):
             return [t for t in line[len('    traits: '):].split(', ') if t in ('Deserialize','Serialize')]
     return []
+serde_only='--serde' in sys.argv[2:]
+listed=0
 for p,k,i,r in sorted(out):
-    if '--serde' not in sys.argv[2:]:
+    if not serde_only:
         print(f"{p} | {k} | {i}")
     elif serde_traits(i):
+        listed+=1
         print(f"{p} | {', '.join(serde_traits(i))}")
+if serde_only and not listed:
+    # serde の機能を入れずに作った JSON では、何も出ない。空の一覧にしない。
+    print("serde の実装が 1 つも無い。serde の機能を入れて作った JSON を渡す",file=sys.stderr)
+    sys.exit(1)
 if not check_root(): sys.exit(1)
