@@ -165,12 +165,17 @@ pub(crate) struct WebPart {
 /// stylesheet, and references (Content-Location URLs and `cid:`)
 /// are rewritten to stored names. External references are left
 /// as-is and never fetched.
-pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Result<BookParts> {
+pub(crate) fn book_from_web_parts(mut parts: Vec<WebPart>, title_hint: &str) -> Result<BookParts> {
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     let mut css = String::new();
     let mut rewrites: Vec<(String, String)> = Vec::new();
     let mut total_image_bytes = 0usize;
     let mut warnings = Warnings::default();
+    // 読む所は上限より 1 つ多く読む。超えた分は落として知らせる。
+    if parts.len() > MAX_ARCHIVE_PARTS {
+        parts.truncate(MAX_ARCHIVE_PARTS);
+        warnings.push(BookWarningKind::LimitReached(crate::Limit::Chapters), None);
+    }
     for (index, part) in parts.iter().enumerate() {
         if part.content_type.starts_with("image/")
             && part.body.len() <= MAX_IMAGE_BYTES
@@ -315,7 +320,7 @@ pub(crate) fn mhtml_from_bytes(bytes: &[u8], path: &Path) -> Result<BookParts> {
     let mut parts: Vec<WebPart> = Vec::new();
     let mut total = 0usize;
     let mut pos = 0usize;
-    while pos < body.len() && parts.len() < MAX_ARCHIVE_PARTS {
+    while pos < body.len() && parts.len() <= MAX_ARCHIVE_PARTS {
         if crate::cancel::is_cancelled() {
             break;
         }
@@ -455,7 +460,7 @@ pub(crate) fn warc_from_bytes(raw: Vec<u8>, path: &Path) -> Result<BookParts> {
     let mut parts: Vec<WebPart> = Vec::new();
     let mut total = 0usize;
     let mut pos = 0usize;
-    while pos < bytes.len() && parts.len() < MAX_ARCHIVE_PARTS {
+    while pos < bytes.len() && parts.len() <= MAX_ARCHIVE_PARTS {
         if crate::cancel::is_cancelled() {
             break;
         }

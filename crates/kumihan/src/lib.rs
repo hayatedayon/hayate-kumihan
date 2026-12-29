@@ -1745,7 +1745,8 @@ pub enum Limit {
     /// their clips. The ones past it are left out.
     MediaOverlays,
     /// The cap on the chapters, where a format leaves out the ones past it
-    /// rather than refuse the book.
+    /// rather than refuse the book, and the cap of 10,000 on the parts of a web
+    /// archive (MHTML or WARC), whose later parts are not read.
     Chapters,
     /// The cap on the positions of the text over the picture pages of a PDF
     /// (see [`FixedLayoutPage::has_text_positions`]): 64 MiB a book, and

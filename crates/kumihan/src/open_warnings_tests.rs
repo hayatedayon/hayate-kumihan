@@ -752,3 +752,66 @@ fn epub_types_of_a_chapter_past_their_cap_are_told() {
         assert_eq!(said(&book), expected, "{n} {long}");
     }
 }
+
+#[cfg(feature = "web")]
+#[test]
+fn the_parts_of_a_web_archive_past_the_limit_are_told() {
+    let archive = |parts: usize| {
+        let mut archive = String::from(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<html><body><p>text</p></body></html>\r\n",
+        );
+        archive.push_str(&"--b\r\nContent-Type: text/plain\r\n\r\nx\r\n".repeat(parts - 1));
+        archive.push_str("--b--\r\n");
+        OpenOptions::default()
+            .open_bytes(archive.as_bytes(), Format::Mhtml)
+            .unwrap()
+    };
+    let max = crate::formats::web_archive::MAX_ARCHIVE_PARTS;
+    assert!(archive(max).warnings().is_empty());
+    assert_eq!(
+        said(&archive(max + 1)),
+        [(BookWarningKind::LimitReached(Limit::Chapters), None)]
+    );
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn the_style_elements_of_an_html_document_past_the_limit_are_told() {
+    let filler = "/* */\n".repeat(16 * 1024 * 1024 / 6 + 1);
+    let html = format!(
+        "<html><head><style>{filler}</style><style>p{{}}</style></head><body><p>a</p></body></html>"
+    );
+    let book = OpenOptions::default()
+        .open_bytes(html.as_bytes(), Format::Html)
+        .unwrap();
+    assert_eq!(
+        said(&book),
+        [(
+            BookWarningKind::LimitReached(Limit::CssBytes),
+            Some("index.html")
+        )]
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn an_xps_document_with_too_many_pages_is_refused_rather_than_cut() {
+    let pages = "<PageContent Source=\"1.fpage\"/>".repeat(crate::book::MAX_CHAPTERS + 1);
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [
+        (
+            "Documents/1/FixedDocument.fdoc",
+            format!("<FixedDocument>{pages}</FixedDocument>"),
+        ),
+        ("Documents/1/1.fpage", "<FixedPage/>".to_string()),
+    ] {
+        zip.start_file(name, stored).unwrap();
+        zip.write_all(bytes.as_bytes()).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let refused = OpenOptions::default().open_bytes(&bytes, Format::Xps);
+    assert!(refused.is_err_and(|e| e.to_string().contains("page count")));
+}

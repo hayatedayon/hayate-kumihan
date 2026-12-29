@@ -726,7 +726,8 @@ fn xps_sources(xml: &str) -> Vec<String> {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
                 if let Some(source) = attr(&e, "Source") {
-                    if out.len() < MAX_CHAPTERS {
+                    // 上限より 1 件多く持つ。超える本は、呼んだ所が断る。
+                    if out.len() <= MAX_CHAPTERS {
                         out.push(source);
                     }
                 }

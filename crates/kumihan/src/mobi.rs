@@ -1771,6 +1771,7 @@ fn build_mobi6(
             .find('>')
             .map(|e| at + e + 1)
             .unwrap_or(html.len());
+        // 上限を超える改ページは、最後の章の中に残る。本文は落ちないので知らせない。
         if end < html.len() && starts.len() < MAX_CHAPTERS {
             starts.push(end);
         }
@@ -1820,6 +1821,7 @@ fn build_kf8(
     // FDST splits the flow into HTML (flow 0) and CSS flows.
     let mut html_end = flow.len();
     let mut css = String::new();
+    let mut css_left_out = false;
     if let Some(flows) = fdst_flows(db, base, header) {
         let ranges: Vec<(usize, usize)> = flows
             .iter()
@@ -1831,11 +1833,16 @@ fn build_kf8(
         // 2 つ目以降の流れは CSS として読む。SVG のページの流れ（`kindle:flow:` の参照）は
         // まだ描かない。
         for &(start, end) in &ranges[1..] {
-            if end > start && css.len() < MAX_CSS_BYTES {
+            if end > start && css.len() >= MAX_CSS_BYTES {
+                css_left_out = true;
+            } else if end > start {
                 css.push_str(&decode_text(&flow[start..end], header.encoding));
                 css.push('\n');
             }
         }
+    }
+    if css_left_out || css.len() > MAX_CSS_BYTES {
+        book.warn(BookWarningKind::LimitReached(crate::Limit::CssBytes), None);
     }
     crate::book::truncate_to_char_boundary(&mut css, MAX_CSS_BYTES);
     // @font-face sources reference FONT records through
@@ -1898,6 +1905,9 @@ fn build_kf8(
             .push(make_chapter(0, wrap_chapter(&book.title, &rewritten)));
         skeleton_starts.push(0);
     } else {
+        if skeletons.len() > MAX_CHAPTERS {
+            book.warn(BookWarningKind::LimitReached(crate::Limit::Chapters), None);
+        }
         for (skel_index, entry) in skeletons.iter().enumerate().take(MAX_CHAPTERS) {
             crate::cancel::check()?;
             let geom = entry.tag(6).unwrap_or(&[]);

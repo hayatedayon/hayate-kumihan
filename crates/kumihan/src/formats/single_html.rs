@@ -295,6 +295,7 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
         base => (None, base),
     };
     let mut css = String::new();
+    let mut css_left_out = false;
     let mut data_fonts = crate::chapter_fonts::DataFonts::new(0, MAX_TOTAL_FONT_BYTES);
     for style in styles {
         // 指す先のファイルは読まないので、`<style>` の中身だけを使う。
@@ -302,6 +303,7 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
             continue;
         };
         if css.len() >= MAX_HTML_CSS_BYTES {
+            css_left_out = true;
             break;
         }
         let mut sheet = sheet;
@@ -322,6 +324,12 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
     let mut fonts = std::collections::HashMap::new();
     let mut warnings = Warnings::default();
     data_fonts.add_to(&mut fonts, &mut warnings);
+    if css_left_out {
+        warnings.push(
+            BookWarningKind::LimitReached(crate::Limit::CssBytes),
+            Some("index.html"),
+        );
+    }
     // 字体の登録は `css_files` の宣言を読む。章の名前とは別の名前にする。
     // 読めない字体の宣言も、その family を無い family にするので残す。
     let css_files = if fonts.is_empty() && !crate::book::prepare::may_declare_fonts(&css) {
