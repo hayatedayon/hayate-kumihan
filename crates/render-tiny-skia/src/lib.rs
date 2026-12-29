@@ -1229,6 +1229,27 @@ fn polygon_coverage(
     Some(mask)
 }
 
+/// 角の丸い長方形（x、y、幅、高さは覆いの中の位置）の中を塗った、`(cw, ch)` の大きさの覆い。
+/// 幅か高さが無いか、覆いを作れなければ `None`。
+fn rounded_coverage(
+    (x, y, w, h): (f32, f32, f32, f32),
+    radius: f32,
+    (cw, ch): (usize, usize),
+) -> Option<tiny_skia::Mask> {
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let path = rounded_rect_path(x, y, w, h, [radius; 4])?;
+    let mut mask = tiny_skia::Mask::new(u32::try_from(cw).ok()?, u32::try_from(ch).ok()?)?;
+    mask.fill_path(
+        &path,
+        tiny_skia::FillRule::Winding,
+        true,
+        tiny_skia::Transform::identity(),
+    );
+    Some(mask)
+}
+
 type ItemEffects = (
     Vec<Shadow>,
     Option<Transform>,
@@ -2377,8 +2398,27 @@ impl Renderer {
         }
         // Clip-path.
         if let Some(clip) = &clip {
-            // 多角形は縁をぼかす（画素の内か外かだけだと、弧がぎざぎざになる）。
+            // 多角形と丸い角は縁をぼかす（画素の内か外かだけだと、弧がぎざぎざになる）。
             let coverage = match clip {
+                ClipPath::Inset {
+                    top,
+                    right,
+                    bottom,
+                    left,
+                    radius,
+                } if *radius > 0.0 => {
+                    let (l, t) = (left.resolve(bw), top.resolve(bh));
+                    rounded_coverage(
+                        (
+                            bx + l - (cx as f32 + ox),
+                            by + t - (cy as f32 + oy),
+                            bw - l - right.resolve(bw),
+                            bh - t - bottom.resolve(bh),
+                        ),
+                        *radius,
+                        (cw, ch),
+                    )
+                }
                 ClipPath::Polygon(points) | ClipPath::EvenOddPolygon(points) => polygon_coverage(
                     points,
                     match clip {
@@ -3635,6 +3675,61 @@ mod tests {
             drawn_larger.data() == laid_larger.data(),
             "a blur, a transform or a clip drawn at a scale differs from one laid out that large"
         );
+    }
+
+    /// `clip-path: inset(... round r)` の角は丸く切り抜く。判定の `contains` も同じ形。
+    #[test]
+    fn a_rounded_inset_clip_cuts_the_corners_it_reports() {
+        let (_engine, mut page) = page_scaled_by(
+            "<div style=\"width:200px;height:100px;background:#000;\
+             clip-path:inset(10px round 30px)\">う</div>",
+            1.0,
+        );
+        boxes_only(&mut page);
+        let (bounds, clip) = page
+            .items()
+            .find_map(|i| match i {
+                Item::Rect(r) => r.effects().clip.clone().map(|c| (r.rect(), c)),
+                _ => None,
+            })
+            .expect("a clipped box");
+        let pixmap = Renderer::new()
+            .render(&page, &RenderOptions::new(1.0))
+            .unwrap()
+            .into_pixmap();
+        let dark = |dx: f32, dy: f32| {
+            let at = (bounds.y + dy) as u32 * pixmap.width() + (bounds.x + dx) as u32;
+            pixmap.pixels()[at as usize].red() < 128
+        };
+        let has = |dx: f32, dy: f32| {
+            clip.contains(
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                bounds.x + dx,
+                bounds.y + dy,
+            )
+        };
+        let (w, h) = (bounds.width, bounds.height);
+        for (dx, dy) in [
+            (13.0, 13.0),
+            (w - 14.0, 13.0),
+            (13.0, h - 14.0),
+            (w - 14.0, h - 14.0),
+        ] {
+            assert!(!dark(dx, dy), "a corner is filled at {dx},{dy}");
+            assert!(!has(dx, dy), "a corner is inside at {dx},{dy}");
+        }
+        for (dx, dy) in [
+            (w / 2.0, 11.0),
+            (11.0, h / 2.0),
+            (w / 2.0, h / 2.0),
+            (22.0, 22.0),
+        ] {
+            assert!(dark(dx, dy), "not filled at {dx},{dy}");
+            assert!(has(dx, dy), "not inside at {dx},{dy}");
+        }
     }
 
     fn first_glyph_of(page: &Page) -> Glyph<'_> {

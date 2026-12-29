@@ -11964,12 +11964,17 @@ fn parse_clip_path(
             .map(|s| s.to_string())
     };
     if let Some(arg) = inner("inset") {
+        // 角の丸みは、4 隅と縦横で同じ長さだけを読む。
         let (sides_part, radius) = match arg.split_once(" round ") {
-            Some((sides, radius)) => (
-                sides.to_string(),
-                parse_length(radius.split_whitespace().next().unwrap_or("0"), em, ctx)
-                    .unwrap_or(0.0),
-            ),
+            Some((sides, radius)) => {
+                let mut values = radius.split(|c: char| c == '/' || c.is_ascii_whitespace());
+                let first = values.by_ref().find(|t| !t.is_empty()).unwrap_or("0");
+                let same = values.all(|t| t.is_empty() || t == first);
+                let length = (same && !first.ends_with('%'))
+                    .then(|| parse_length(first, em, ctx))
+                    .flatten();
+                (sides.to_string(), length.unwrap_or(0.0).max(0.0))
+            }
             None => (arg.clone(), 0.0),
         };
         let vals: Vec<ClipCoord> = sides_part.split_whitespace().map(coord).collect();
@@ -12076,6 +12081,32 @@ fn parse_clip_path(
 mod tests {
     use super::*;
     use crate::html::ElemRef;
+
+    /// `inset()` の `round` は、4 隅と縦横で同じ長さのときだけ角を丸める。
+    #[test]
+    fn an_inset_rounds_only_equal_circular_corners() {
+        let ctx = ctx();
+        let radius = |v: &str| match parse_clip_path(v, 16.0, &ctx, &mut (0.0, 0.0)) {
+            Some(ClipPath::Inset { radius, .. }) => radius,
+            other => panic!("{v}: {other:?}"),
+        };
+        for v in [
+            "inset(0 round 8px)",
+            "inset(0 round 8px 8px 8px 8px)",
+            "inset(0 round 8px / 8px)",
+            "inset(0 round 8px/8px)",
+        ] {
+            assert_eq!(radius(v), 8.0, "{v}");
+        }
+        for v in [
+            "inset(0 round 8px 0)",
+            "inset(0 round 8px / 4px)",
+            "inset(0 round 50%)",
+            "inset(0 round -8px)",
+        ] {
+            assert_eq!(radius(v), 0.0, "{v}");
+        }
+    }
 
     fn elem(tag: &str, class: Option<&str>) -> ElemRef {
         let mut e = ElemRef::bare(tag);

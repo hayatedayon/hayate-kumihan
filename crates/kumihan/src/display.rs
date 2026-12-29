@@ -4976,7 +4976,9 @@ pub enum ClipPath {
         bottom: ClipCoord,
         /// Distance from the left edge.
         left: ClipCoord,
-        /// Corner radius in page units.
+        /// Corner radius in page units, the same circular arc at all four corners
+        /// (0 for square corners). A radius larger than half the width or the
+        /// height of the shrunk box counts as that half.
         radius: f32,
     },
     /// `circle()`.
@@ -5028,12 +5030,21 @@ impl ClipPath {
                 right,
                 bottom,
                 left,
-                ..
+                radius,
             } => {
-                px >= x + left.resolve(w)
-                    && px <= x + w - right.resolve(w)
-                    && py >= y + top.resolve(h)
-                    && py <= y + h - bottom.resolve(h)
+                let (x0, x1) = (x + left.resolve(w), x + w - right.resolve(w));
+                let (y0, y1) = (y + top.resolve(h), y + h - bottom.resolve(h));
+                if !(px >= x0 && px <= x1 && py >= y0 && py <= y1) {
+                    return false;
+                }
+                let r = radius.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0);
+                if r <= 0.0 {
+                    return true;
+                }
+                // 角の円の中心からの隔たり。角の外の点は 0 になる。
+                let dx = (x0 + r - px).max(px - (x1 - r)).max(0.0);
+                let dy = (y0 + r - py).max(py - (y1 - r)).max(0.0);
+                dx * dx + dy * dy <= r * r
             }
             ClipPath::Circle { radius, cx, cy } => {
                 let r = radius.resolve((w * w + h * h).sqrt() / std::f32::consts::SQRT_2);
