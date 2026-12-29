@@ -18308,13 +18308,17 @@ fn keep_within_ceilings(
 
 fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings: &LayoutSettings) {
     if !page.items.is_empty() {
+        // 次のページもほぼ同じ数の項目になるので、並びを 1 つずつ伸ばし直さないように先に広げる。
+        // 確保する数は、1 つずつ足したときに広がる先（2 のべき乗）にする。閉じたページの数そのままにすると、
+        // 少し多いページで倍に広がり、閉じるまで持つ量が増える。
+        let room = page.items.len().next_power_of_two();
         pages.push(std::mem::replace(
             page,
             Page {
                 width: settings.page_width,
                 height: settings.page_height,
                 content: page.content,
-                items: Vec::new(),
+                items: Vec::with_capacity(room),
                 links: Vec::new(),
                 lines: Vec::new(),
                 ligatures: None,
