@@ -2508,10 +2508,12 @@ impl Fonts {
     /// page to reach it. To bound how far a glyph goes past each side of its
     /// [`Glyph::cell`], in page units: take the distance from the origin to the
     /// farthest side of this box; add one em for the place of the origin in the
-    /// cell; for [`GlyphFlags::FAKE_ITALIC`], add a quarter of the farther of
+    /// cell; take at least three ems for that sum, whatever the box says,
+    /// because a font can state too small a box; for [`GlyphFlags::FAKE_ITALIC`], add a quarter of the farther of
     /// its top and bottom; multiply by [`Glyph::font_size`]; then add half the
     /// width of a stroke and the larger absolute coordinate of
-    /// [`Glyph::offset`].
+    /// [`Glyph::offset`]. On the device, leave about two pixels more on every
+    /// side for antialiasing and hinting.
     ///
     /// `None` when the box does not say that much: a variable face, a face
     /// with colour layers or bitmaps, one that cannot be read, or one that is

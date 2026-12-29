@@ -1,7 +1,7 @@
 //! ページの項目を外へ見せる形。中の持ち方（字形 1 つが 1 要素の列）はここで隠し、隣り合う
 //! 同じ見た目の字形はまとめて返す。どれも確保しない。
 
-use super::{paint_bounds_of, GlyphOrientation, ImagePlacement, RectPlacement};
+use super::{paint_bounds_of, GlyphOrientation, ImagePlacement, RectMark, RectPlacement};
 use super::{union_rect, DisplayEffects, DisplayItem, GlyphPlacement, GlyphRole, Rect};
 use crate::{Color, FontId, FontWeight, GlyphFlags, Point, TextRange, Transform};
 
@@ -79,9 +79,14 @@ impl<'a> RectView<'a> {
 
     /// A rectangle of its own with the same place, color, corners and
     /// decorations, to change it or to add it to a page with
-    /// [`Page::push_rect`](crate::Page::push_rect).
+    /// [`Page::push_rect`](crate::Page::push_rect). It is a rectangle like one
+    /// made with [`RectPlacement::new`]: a copy of a highlight is not one, and
+    /// [`Page::clear_highlights`](crate::Page::clear_highlights) leaves it.
     pub fn to_placement(&self) -> RectPlacement {
-        self.rect.clone()
+        let mut rect = self.rect.clone();
+        rect.z_index = 0;
+        rect.mark = RectMark::Plain;
+        rect
     }
 }
 
@@ -234,9 +239,9 @@ impl<'a> Glyph<'a> {
     /// [`Glyph::paint_transform`] and [`Glyph::paint_bounds`] follow. The page
     /// is not changed, and neither are the [effects](Glyph::effects): a clip
     /// given in page coordinates ([`ClipPath::PageRect`](crate::ClipPath)) is
-    /// for the renderer to move. Rectangles and images are moved with
-    /// [`RectPlacement::with_rect`] and [`ImagePlacement::with_rect`] on a
-    /// copy.
+    /// for the renderer to move. A rectangle is moved with
+    /// [`RectPlacement::with_rect`] on [`RectView::to_placement`], and an
+    /// image with [`ImagePlacement::with_rect`] on a copy.
     #[must_use]
     pub fn translated(self, dx: f32, dy: f32) -> Self {
         Self {
