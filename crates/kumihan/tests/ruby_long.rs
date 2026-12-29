@@ -637,6 +637,46 @@ fn justified_lines_of_a_long_ruby_reach_the_end() {
     }
 }
 
+/// 読みの方が長い親文字、語の間に空白のある欧文の親文字、回り込みの横でも、長いルビの行は
+/// 行末がそろい、版面の中に収まる。
+#[test]
+fn justified_long_ruby_lines_with_other_shapes_reach_the_end() {
+    let css = "p{margin-right:10px;margin-bottom:10px;text-align:justify}\
+               .f{float:left;width:105px;height:105px}";
+    let long_reading = format!(
+        "<p><ruby>{}<rt>{}</rt></ruby></p>",
+        "字".repeat(60),
+        "よ".repeat(150)
+    );
+    let latin = format!(
+        "<p><ruby>{}<rt>{}</rt></ruby></p>",
+        "alpha beta gamma ".repeat(8),
+        "よ".repeat(20)
+    );
+    let floated = format!(
+        "<div class=\"f\"></div><p><ruby>{}</ruby></p>",
+        pairs(40, 2, 3)
+    );
+    // 欧文は横組みだけで確かめる（縦組みでは横倒しの 1 続きになる）。
+    for (body, vertical) in [
+        (&long_reading, false),
+        (&long_reading, true),
+        (&latin, false),
+        (&floated, false),
+        (&floated, true),
+    ] {
+        let ends: Vec<f32> = rows(body, vertical, css).iter().map(|r| r.end).collect();
+        assert!(ends.len() > 2, "{vertical} {body}: {ends:?}");
+        for &end in &ends[..ends.len() - 1] {
+            assert!(
+                (end - (END - 10.0)).abs() < 1.0,
+                "{vertical} {body}: {ends:?}"
+            );
+        }
+        placed(body, vertical, "両端ぞろえの形");
+    }
+}
+
 /// 読みを後ろの仮名へ掛けて入る残りは、その仮名が同じ行に入らないときに外へ出ない。
 #[test]
 fn a_remainder_does_not_hang_a_reading_past_the_line() {
@@ -656,6 +696,13 @@ fn a_remainder_does_not_hang_a_reading_past_the_line() {
                 text_of(&cells, false),
                 format!("{}の。あ", "字".repeat(base))
             );
+            // 後ろが別の長いルビでも、外へ出ない。
+            let body = body.replace(
+                "の。あ",
+                &format!("<ruby>後<rt>{}</rt></ruby>。", "あ".repeat(60)),
+            );
+            let cells = placed(&body, vertical, "長いルビが続く");
+            assert_eq!(text_of(&cells, false), format!("{}後。", "字".repeat(base)));
         }
     }
 }
