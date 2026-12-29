@@ -104,8 +104,9 @@ pub struct BookInfo {
 ///
 /// The chapters of a MOBI6 book end at marks in its text, so it is read whole,
 /// as is a PDF, a KF8 book or a KFX book that cannot be read in part: parts it
-/// needs are over the size limits of a partial reading, compressed where that
-/// is not taken, or not laid out as expected.
+/// needs are compressed where that is not taken, not laid out as expected, or,
+/// for some of the size limits of a partial reading, too large (of a KFX book:
+/// its metadata, without which it has no title).
 ///
 /// A PDF or a KF8 book whose parts would take too much memory once read (for
 /// example very large objects, or more labels than a partial reading takes) is
@@ -116,6 +117,13 @@ pub struct BookInfo {
 /// chapters when that could not be told. The entries of a table of contents past
 /// the cap on the length of the titles are left out, with
 /// [`Limit::TocEntries`](crate::Limit::TocEntries).
+///
+/// A KFX book over a size limit of a partial reading (for example a storyline
+/// of more than 1 MiB) is not opened in full either. It comes with the same
+/// warning, asked for with or without the contents. What could not be told is
+/// left unknown: the contents, the number of chapters, the cover
+/// ([`BookInfo::is_cover_known`] is `false`), whether it has a fixed layout or
+/// the direction of its pages.
 ///
 /// A book read in part can give its contents although text that was not read is
 /// broken and opening it fails. Its warnings are not collected (see
@@ -250,7 +258,8 @@ impl BookInfo {
     /// Whether [`BookInfo::cover`] says what the book has: `true` when it gives
     /// a cover, or when a `None` means the book has none. It is `false` when the
     /// cover was not looked for, as for a PDF read by [`open_info`], or could
-    /// not be read because the book is protected: open the book to know.
+    /// not be read, because the book is protected or, of a KFX book, its parts
+    /// are over a size limit of a partial reading: open the book to know.
     pub fn is_cover_known(&self) -> bool {
         self.cover.is_some() || self.cover_read
     }
@@ -294,7 +303,9 @@ impl BookInfo {
     /// `None` for a protected book when what can be read does not say, and
     /// from [`open_info`] for a PDF that is not opened in full: a PDF is fixed
     /// layout only when every page is nothing but an image, which takes the
-    /// content of every page to tell. [`Book::info`] always knows it, and a
+    /// content of every page to tell. It is also `None` for a KFX book whose
+    /// parts that would say are over a size limit of a partial reading.
+    /// [`Book::info`] always knows it, and a
     /// `Some` is what opening the book would say.
     pub fn is_fixed_layout(&self) -> Option<bool> {
         self.fixed_layout
@@ -302,8 +313,9 @@ impl BookInfo {
 
     /// The number of chapters of the book: the documents of the reading order
     /// of an EPUB, which in a fixed-layout one are its pages, and the pages of
-    /// a comic. `None` for a protected book, and from [`open_info`] for a
-    /// MOBI, AZW3 or KFX book that is read in part without its contents.
+    /// a comic. `None` for a protected book, from [`open_info`] for a MOBI,
+    /// AZW3 or KFX book that is read in part without its contents, and for a
+    /// book whose chapters are over a size limit of a partial reading.
     pub fn chapter_count(&self) -> Option<usize> {
         self.chapter_count
     }

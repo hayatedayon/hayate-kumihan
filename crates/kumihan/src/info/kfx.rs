@@ -8,6 +8,7 @@ use std::path::Path;
 use super::{attach, BookInfo, BookNavigation, ChapterInfo, Limits};
 use crate::book::Cover;
 use crate::book::Result;
+use crate::book::{BookWarning, BookWarningKind};
 use crate::formats::Format;
 use crate::kfx::read_bibliography;
 use crate::Protection;
@@ -73,10 +74,10 @@ pub(super) fn read<R: Read + Seek>(
             }
         }),
         page_progression: found.page_progression,
-        // What marks it may be among the encrypted parts.
+        // What marks it may be among the encrypted parts, or past a limit.
         fixed_layout: match &found.rendition {
             Some(_) => Some(true),
-            None => (!found.drm).then_some(false),
+            None => (!found.drm && !found.layout_unknown).then_some(false),
         },
         // Chapters come from the storylines, which are read for the contents.
         chapter_count,
@@ -86,8 +87,15 @@ pub(super) fn read<R: Read + Seek>(
             Protection::Unprotected
         },
         renditions: found.rendition.into_iter().collect(),
-        warnings: Vec::new(),
-        cover_read: !found.drm,
+        warnings: found
+            .over_limit
+            .then_some(BookWarning {
+                kind: BookWarningKind::LimitReached(crate::Limit::InfoBytes),
+                href: None,
+            })
+            .into_iter()
+            .collect(),
+        cover_read: !found.drm && !found.cover_unknown,
         all_warnings: false,
         navigation: contents,
     }))

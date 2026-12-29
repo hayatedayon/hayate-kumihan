@@ -274,6 +274,12 @@ struct IonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
+    /// 値と注釈の記号の数がこれを超える前にやめる。
+    limit: usize,
+    /// `limit` でやめた。
+    over: bool,
+    /// 配列と辞書の余りの確保を返す。一部読みは、覚える値の重さを抑える。
+    tight: bool,
 }
 
 impl<'a> IonParser<'a> {
@@ -283,7 +289,19 @@ impl<'a> IonParser<'a> {
             pos: 0,
             nodes: 0,
             annotations: 0,
+            limit: usize::MAX,
+            over: false,
+            tight: false,
         }
+    }
+
+    /// [`IonParser::limit`] を超えるなら、確保する前にやめる。
+    fn within_limit(&mut self) -> Result<()> {
+        if self.nodes + self.annotations > self.limit {
+            self.over = true;
+            return Err(Error::limit_exceeded("ion values"));
+        }
+        Ok(())
     }
 
     fn var_uint(&mut self, end: usize) -> Result<u64> {
@@ -345,6 +363,7 @@ impl<'a> IonParser<'a> {
         if self.nodes > MAX_ION_NODES {
             return Err(Error::limit_exceeded("ion node count"));
         }
+        self.within_limit()?;
         if self.bytes.get(self.pos..self.pos + 4) == Some(b"\xe0\x01\x00\xea") {
             self.pos += 4;
         }
@@ -395,6 +414,9 @@ impl<'a> IonParser<'a> {
                     pos: self.pos,
                     nodes: 0,
                     annotations: 0,
+                    limit: usize::MAX,
+                    over: false,
+                    tight: false,
                 };
                 let exponent = sub.var_int(value_end)?;
                 let coeff_bytes = &self.bytes[sub.pos..value_end];
@@ -420,6 +442,9 @@ impl<'a> IonParser<'a> {
                 while self.pos < value_end {
                     items.push(self.value(value_end, depth + 1)?);
                 }
+                if self.tight {
+                    items.shrink_to_fit();
+                }
                 Ion::List(items)
             }
             13 => {
@@ -428,6 +453,9 @@ impl<'a> IonParser<'a> {
                     let fid = self.var_uint(value_end)?;
                     let value = self.value(value_end, depth + 1)?;
                     fields.push((fid, value));
+                }
+                if self.tight {
+                    fields.shrink_to_fit();
                 }
                 Ion::Struct(fields)
             }
@@ -443,6 +471,10 @@ impl<'a> IonParser<'a> {
                 while self.pos < annot_end {
                     annotations.push(self.var_uint(annot_end)?);
                     self.annotations += 1;
+                    self.within_limit()?;
+                }
+                if self.tight {
+                    annotations.shrink_to_fit();
                 }
                 let inner = self.value(value_end, depth + 1)?;
                 Ion::Annotated(annotations, Box::new(inner))
@@ -459,13 +491,26 @@ fn parse_ion(bytes: &[u8]) -> Result<Ion> {
     parser.value(bytes.len(), 0)
 }
 
-/// [`parse_ion`], taking the values read (annotation symbols among them) out of
-/// `budget`. `None` when the value cannot be read or the budget does not cover it.
-fn parse_ion_within(bytes: &[u8], budget: &mut usize) -> Option<Ion> {
+/// 一部読みで部品を読んだ結果。
+enum Part<T> {
+    Read(T),
+    /// 大きさの上限を超えた。全部開かずに、分かることだけを答える。
+    Over,
+    /// ここからは読めない。
+    Open,
+}
+
+/// [`parse_ion`], stopping before more than `limit` values (annotation symbols among them) are
+/// built. The value comes with their number.
+fn parse_ion_within(bytes: &[u8], limit: usize) -> Part<(Ion, usize)> {
     let mut parser = IonParser::new(bytes);
-    let value = parser.value(bytes.len(), 0).ok()?;
-    *budget = budget.checked_sub(parser.nodes + parser.annotations)?;
-    Some(value)
+    parser.limit = limit;
+    parser.tight = true;
+    match parser.value(bytes.len(), 0) {
+        Ok(value) => Part::Read((value, parser.nodes + parser.annotations)),
+        Err(_) if parser.over => Part::Over,
+        Err(_) => Part::Open,
+    }
 }
 
 struct Entity<'a> {
@@ -640,6 +685,8 @@ struct ContainerIndex {
     rows: Vec<(u64, u64, usize, usize)>,
     /// The container declares that it is encrypted.
     drm: bool,
+    /// The symbol table is over the limits of a partial reading, and no name is taken from it.
+    symbols_over: bool,
 }
 
 fn drm_protected() -> Error {
@@ -664,6 +711,10 @@ fn parse_index(source: &dyn Source, keep_drm: bool) -> Result<ContainerIndex> {
         info_length,
         ..
     } = header;
+    // 暗号化の本も索引を読むのは一部読みだけなので、`keep_drm` のときは一部読みの上限を掛ける。
+    if keep_drm && info_length > MAX_BIBLIOGRAPHY_ENTITY_BYTES {
+        return Err(Error::limit_exceeded("kfx container info"));
+    }
     let info = parse_ion(&source.read(info_offset, info_offset + info_length)?)?;
     let info_int = |id: u64| info.field(id).and_then(Ion::as_int).unwrap_or(0);
     let drm = info_int(F_BC_DRM_SCHEME) != 0;
@@ -700,8 +751,25 @@ fn parse_index(source: &dyn Source, keep_drm: bool) -> Result<ContainerIndex> {
     let mut symbols: HashMap<u64, String> = HashMap::new();
     let mut shared_max: u64 = 851;
     let symbol_end = symbol_offset.checked_add(symbol_length);
+    let mut symbols_over = false;
     if symbol_length > 0 && symbol_end.is_some_and(|end| end <= total) {
-        if let Ok(table) = parse_ion(&source.read(symbol_offset, symbol_offset + symbol_length)?) {
+        let table = if !keep_drm {
+            parse_ion(&source.read(symbol_offset, symbol_offset + symbol_length)?).ok()
+        } else if symbol_length > MAX_BIBLIOGRAPHY_SYMBOL_BYTES {
+            symbols_over = true;
+            None
+        } else {
+            let bytes = source.read(symbol_offset, symbol_offset + symbol_length)?;
+            match parse_ion_within(&bytes, MAX_BIBLIOGRAPHY_SYMBOL_VALUES) {
+                Part::Read((table, _)) => Some(table),
+                Part::Over => {
+                    symbols_over = true;
+                    None
+                }
+                Part::Open => None,
+            }
+        };
+        if let Some(table) = table {
             // A missing or implausible shared-table size falls
             // back to the known YJ table end, like an
             // unparseable table yields no local names at all.
@@ -758,6 +826,7 @@ fn parse_index(source: &dyn Source, keep_drm: bool) -> Result<ContainerIndex> {
         shared_max,
         rows,
         drm,
+        symbols_over,
     })
 }
 
@@ -1687,12 +1756,76 @@ fn fixed_rendition() -> PublicationRendition {
     }
 }
 
-/// The largest entity the bibliographic reading takes; a book with a larger one
-/// is opened in full.
+/// The limits of the bibliographic reading. A book over one of them is not opened for that: the
+/// facts that could not be told are left out and [`KfxBibliography::over_limit`] is set.
+///
+/// The largest entity it parses.
 const MAX_BIBLIOGRAPHY_ENTITY_BYTES: usize = 1024 * 1024;
-/// The Ion values the bibliographic reading parses, over all entities together.
-/// What it keeps of them in memory grows with this count, not with their bytes.
-const MAX_BIBLIOGRAPHY_ION_VALUES: usize = 500_000;
+/// The bytes of the storylines it parses, and of the sections, over all of them together.
+const MAX_BIBLIOGRAPHY_TYPE_BYTES: usize = 16 * 1024 * 1024;
+/// The Ion values (annotation symbols among them) of one entity that is parsed and dropped.
+const MAX_BIBLIOGRAPHY_ENTITY_VALUES: usize = 200_000;
+/// The values and the bytes of the entities whose values are kept: the metadata, the document
+/// data, the resources and the navigation.
+const MAX_BIBLIOGRAPHY_KEPT_VALUES: usize = 100_000;
+const MAX_BIBLIOGRAPHY_KEPT_BYTES: usize = 4 * 1024 * 1024;
+/// The document symbol table.
+const MAX_BIBLIOGRAPHY_SYMBOL_BYTES: usize = 1024 * 1024;
+const MAX_BIBLIOGRAPHY_SYMBOL_VALUES: usize = 100_000;
+
+/// 覚える値の残り。
+struct Kept {
+    values: usize,
+    bytes: usize,
+}
+
+impl Kept {
+    /// 覚える実体を 1 つ解く。
+    fn parse(&mut self, ion: &[u8], entity: usize) -> Part<Ion> {
+        if entity > MAX_BIBLIOGRAPHY_ENTITY_BYTES || entity > self.bytes {
+            return Part::Over;
+        }
+        match parse_ion_within(ion, self.values) {
+            Part::Read((value, values)) => {
+                self.values -= values;
+                self.bytes -= entity;
+                Part::Read(value)
+            }
+            Part::Over => Part::Over,
+            Part::Open => Part::Open,
+        }
+    }
+
+    /// `wanted` の型の実体の値。解けない物と暗号化された物は飛ばす。
+    fn values(
+        &mut self,
+        source: &dyn Source,
+        index: &ContainerIndex,
+        wanted: u64,
+        drm: &mut bool,
+    ) -> Result<Part<Vec<Ion>>> {
+        let mut values = Vec::new();
+        for &(_, typ, start, end) in &index.rows {
+            if typ != wanted {
+                continue;
+            }
+            if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES {
+                return Ok(Part::Over);
+            }
+            let envelope = read_envelope(source, start, end, usize::MAX)?;
+            *drm |= envelope.drm;
+            if envelope.drm || envelope.compressed {
+                continue;
+            }
+            match self.parse(&envelope.raw[envelope.header..], end - start) {
+                Part::Read(value) => values.push(value),
+                Part::Over => return Ok(Part::Over),
+                Part::Open => {}
+            }
+        }
+        Ok(Part::Read(values))
+    }
+}
 
 /// Path and media type of a cover, and its bytes when within the limit.
 pub(crate) type KfxCover = (String, &'static str, Option<Arc<[u8]>>);
@@ -1707,7 +1840,13 @@ pub(crate) struct KfxBibliography {
     pub(crate) page_progression: Option<PageProgressionDirection>,
     pub(crate) rendition: Option<PublicationRendition>,
     pub(crate) drm: bool,
-    /// The chapters' paths and the table of contents, when asked for.
+    /// Something was left out at a limit of this reading.
+    pub(crate) over_limit: bool,
+    /// Whether the book has a cover could not be told.
+    pub(crate) cover_unknown: bool,
+    /// Whether the book is fixed layout could not be told.
+    pub(crate) layout_unknown: bool,
+    /// The chapters' paths and the table of contents, when asked for and told.
     pub(crate) contents: Option<(Vec<String>, Vec<TocEntry>)>,
 }
 
@@ -1720,7 +1859,9 @@ pub(crate) struct KfxBibliography {
 ///
 /// `None` means that these cannot say what opening the book would say, and the
 /// book is to be opened in full: a KFX-ZIP, a book without storylines (a Print
-/// Replica), parts that are compressed or over the limits.
+/// Replica), parts that are compressed or not laid out as expected, book
+/// metadata over the limits. Other parts over the limits leave out what they
+/// would tell (see [`KfxBibliography::over_limit`]).
 ///
 /// Of an encrypted book the entities that are not encrypted are read; nothing is
 /// decrypted.
@@ -1777,54 +1918,35 @@ fn read_head<R: Read + Seek>(
         return Ok(None);
     }
 
-    let mut budget = MAX_BIBLIOGRAPHY_ION_VALUES;
-    // The entities of one type, parsed; `None` if they are too much to take.
-    let values = |wanted: u64, drm: &mut bool, budget: &mut usize| -> Result<Option<Vec<Ion>>> {
-        let mut values = Vec::new();
-        let mut total = 0usize;
-        for &(_, typ, start, end) in &index.rows {
-            if typ != wanted {
-                continue;
-            }
-            total = total.saturating_add(end - start);
-            if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES
-                || total > 16 * MAX_BIBLIOGRAPHY_ENTITY_BYTES
-            {
-                return Ok(None);
-            }
-            let envelope = read_envelope(&source, start, end, usize::MAX)?;
-            *drm |= envelope.drm;
-            if envelope.drm || envelope.compressed {
-                continue;
-            }
-            let ion = &envelope.raw[envelope.header..];
-            let before = *budget;
-            match parse_ion_within(ion, budget) {
-                Some(value) => values.push(value),
-                // 解けない値は飛ばす。予算を超えた値は、全部開く道に任せる。
-                None if parse_ion(ion).is_ok() => return Ok(None),
-                None => *budget = before,
-            }
-        }
-        Ok(Some(values))
+    let mut kept = Kept {
+        values: MAX_BIBLIOGRAPHY_KEPT_VALUES,
+        bytes: MAX_BIBLIOGRAPHY_KEPT_BYTES,
     };
+    let mut over = index.symbols_over;
+    let mut layout_unknown = false;
+    let mut cover_unknown = false;
 
     let mut facts = KfxFacts::default();
-    let Some(entries) = values(T_BOOK_METADATA, &mut drm, &mut budget)? else {
+    // 題の無い答えは返せないので、書誌の実体が上限を超える本は開く。
+    let Part::Read(entries) = kept.values(&source, &index, T_BOOK_METADATA, &mut drm)? else {
         return Ok(None);
     };
     for value in &entries {
         facts.take_metadata(value);
     }
+    drop(entries);
     let has_resources = index.rows.iter().any(|row| row.1 == T_EXTERNAL_RESOURCE);
-    let Some(document) = values(T_DOCUMENT_DATA, &mut drm, &mut budget)? else {
-        return Ok(None);
-    };
-    let (mut rtl, mut vertical) = (false, false);
-    for value in &document {
-        let direction = document_direction(value);
-        rtl |= direction.0;
-        vertical |= direction.1;
+    let mut direction = None;
+    match kept.values(&source, &index, T_DOCUMENT_DATA, &mut drm)? {
+        Part::Read(document) => {
+            if !drm || !document.is_empty() {
+                direction = Some(document.iter().fold((false, false), |found, value| {
+                    let read = document_direction(value);
+                    (found.0 | read.0, found.1 | read.1)
+                }));
+            }
+        }
+        _ => over = true,
     }
 
     // The full opening also takes the mark of fixed layout from entities of
@@ -1836,10 +1958,9 @@ fn read_head<R: Read + Seek>(
                 continue;
             }
             total = total.saturating_add(end - start);
-            if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES
-                || total > 16 * MAX_BIBLIOGRAPHY_ENTITY_BYTES
-            {
-                return Ok(None);
+            if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES || total > MAX_BIBLIOGRAPHY_TYPE_BYTES {
+                (over, layout_unknown) = (true, true);
+                break;
             }
             let envelope = read_envelope(&source, start, end, usize::MAX)?;
             if envelope.drm || envelope.compressed {
@@ -1847,8 +1968,10 @@ fn read_head<R: Read + Seek>(
             }
             let ion = &envelope.raw[envelope.header..];
             if may_mark_fixed_layout(ion) {
-                if let Ok(value) = parse_ion(ion) {
-                    facts.fixed_layout |= marks_fixed_layout(&value);
+                match parse_ion_within(ion, MAX_BIBLIOGRAPHY_ENTITY_VALUES) {
+                    Part::Read((value, _)) => facts.fixed_layout |= marks_fixed_layout(&value),
+                    Part::Over => (over, layout_unknown) = (true, true),
+                    Part::Open => {}
                 }
             }
         }
@@ -1856,59 +1979,94 @@ fn read_head<R: Read + Seek>(
 
     // 目次を引けなければ本を開くので、表紙を読む前に引く。
     let mut chapters = None;
-    let contents = match navigation {
-        false => None,
-        true if drm => return Ok(None),
-        true => {
-            let Some(found) = chapters_from_parts(&source, &index, true, &mut budget)? else {
-                return Ok(None);
-            };
-            let Some(contents) = contents_from_parts(&source, &found)? else {
-                return Ok(None);
-            };
-            chapters = Some(found);
-            Some(contents)
+    let mut chapters_over = false;
+    let mut contents = None;
+    if navigation {
+        if drm {
+            return Ok(None);
         }
-    };
+        // 名前の表が無いと、章の名前が開いた本と違う。
+        if !index.symbols_over {
+            match chapters_from_parts(&source, &index, true, &mut kept)? {
+                Part::Read(found) => {
+                    match contents_from_parts(&source, &found)? {
+                        Part::Read(read) => contents = Some(read),
+                        Part::Over => over = true,
+                        Part::Open => return Ok(None),
+                    }
+                    chapters = Some(found);
+                }
+                Part::Over => (over, chapters_over) = (true, true),
+                Part::Open => return Ok(None),
+            }
+        }
+    }
 
     let mut cover = None;
     if has_resources {
-        let Some(resources) = values(T_EXTERNAL_RESOURCE, &mut drm, &mut budget)? else {
-            return Ok(None);
+        let resources = match index.symbols_over {
+            true => Part::Over,
+            false => kept.values(&source, &index, T_EXTERNAL_RESOURCE, &mut drm)?,
         };
-        if !drm && !facts.fixed_layout {
-            facts.fixed_layout = holds_pdf(&source, &index, &resources)?;
-        }
-        let ids = symbol_ids(&index.symbols);
-        let media = raw_media_rows(&index);
-        if let Some(&name) = facts.cover_name.as_deref().and_then(|name| ids.get(name)) {
-            cover = cover_of_resource(&source, &ids, &media, &resources, name, max_cover_bytes)?;
-        }
-        // Without a named cover the full opening takes the first image the
-        // chapters show, and failing that one of the resources.
-        if cover.is_none() && !drm {
-            let found = match chapters.take() {
-                Some(found) => found,
-                None => match chapters_from_parts(&source, &index, false, &mut budget)? {
-                    Some(found) => found,
-                    None => return Ok(None),
-                },
-            };
-            let Some(images) = resources_shown_as_images(&source, &ids, &media, &resources)? else {
-                return Ok(None);
-            };
-            let name = match first_shown_image(&source, &found, &images)? {
-                Some(name) => Some(name),
-                None => images.keys().copied().min(),
-            };
-            if let Some(name) = name {
-                let Some(found) =
-                    cover_of_resource(&source, &ids, &media, &resources, name, max_cover_bytes)?
-                else {
-                    return Ok(None);
-                };
-                cover = Some(found);
+        if let Part::Read(resources) = resources {
+            if !drm && !facts.fixed_layout {
+                facts.fixed_layout = holds_pdf(&source, &index, &resources)?;
             }
+            let ids = symbol_ids(&index.symbols);
+            let media = raw_media_rows(&index);
+            if let Some(&name) = facts.cover_name.as_deref().and_then(|name| ids.get(name)) {
+                cover =
+                    cover_of_resource(&source, &ids, &media, &resources, name, max_cover_bytes)?;
+            }
+            // Without a named cover the full opening takes the first image the
+            // chapters show, and failing that one of the resources.
+            if cover.is_none() && !drm {
+                let found = match chapters.take() {
+                    Some(found) => Part::Read(found),
+                    None if chapters_over => Part::Over,
+                    None => chapters_from_parts(&source, &index, false, &mut kept)?,
+                };
+                let first = match found {
+                    Part::Read(found) => {
+                        let Some(images) =
+                            resources_shown_as_images(&source, &ids, &media, &resources)?
+                        else {
+                            return Ok(None);
+                        };
+                        match first_shown_image(&source, &found, &images)? {
+                            Part::Read(name) => {
+                                Part::Read(name.or_else(|| images.keys().copied().min()))
+                            }
+                            Part::Over => Part::Over,
+                            Part::Open => Part::Open,
+                        }
+                    }
+                    Part::Over => Part::Over,
+                    Part::Open => Part::Open,
+                };
+                match first {
+                    Part::Read(Some(name)) => {
+                        let Some(found) = cover_of_resource(
+                            &source,
+                            &ids,
+                            &media,
+                            &resources,
+                            name,
+                            max_cover_bytes,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        cover = Some(found);
+                    }
+                    Part::Read(None) => {}
+                    Part::Over => (over, cover_unknown) = (true, true),
+                    Part::Open => return Ok(None),
+                }
+            }
+        } else {
+            (over, cover_unknown) = (true, true);
+            layout_unknown |= !facts.fixed_layout;
         }
     }
     // 表紙を読む途中で保護が分かった本は、目次を返さない。
@@ -1920,14 +2078,19 @@ fn read_head<R: Read + Seek>(
         title: facts.title,
         metadata: facts.metadata,
         cover,
-        vertical: (!drm || !document.is_empty()).then_some(vertical),
-        page_progression: (!drm || !document.is_empty()).then_some(if rtl || vertical {
-            PageProgressionDirection::Rtl
-        } else {
-            PageProgressionDirection::Ltr
+        vertical: direction.map(|(_, vertical)| vertical),
+        page_progression: direction.map(|(rtl, vertical)| {
+            if rtl || vertical {
+                PageProgressionDirection::Rtl
+            } else {
+                PageProgressionDirection::Ltr
+            }
         }),
         rendition: facts.fixed_layout.then(fixed_rendition),
         drm,
+        over_limit: over,
+        cover_unknown,
+        layout_unknown,
     }))
 }
 
@@ -2169,28 +2332,142 @@ struct PartChapters {
     nav_containers: HashMap<u64, Ion>,
 }
 
-/// An entity of a partial reading, parsed; `None` when the book is to be opened.
-fn part_value(
-    source: &dyn Source,
-    start: usize,
-    end: usize,
-    budget: &mut usize,
-) -> Result<Option<Ion>> {
+/// An entity of a partial reading that is dropped after use, with its values.
+fn part_value(source: &dyn Source, start: usize, end: usize) -> Result<Part<Ion>> {
+    if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES {
+        return Ok(Part::Over);
+    }
     let envelope = read_envelope(source, start, end, usize::MAX)?;
     if envelope.drm || envelope.compressed {
-        return Ok(None);
+        return Ok(Part::Open);
     }
-    Ok(parse_ion_within(&envelope.raw[envelope.header..], budget))
+    let ion = &envelope.raw[envelope.header..];
+    Ok(
+        match parse_ion_within(ion, MAX_BIBLIOGRAPHY_ENTITY_VALUES) {
+            Part::Read((value, _)) => Part::Read(value),
+            Part::Over => Part::Over,
+            Part::Open => Part::Open,
+        },
+    )
 }
 
-/// `None` when the book is to be opened to tell. The navigation is read only
-/// when `navigation` asks for it.
+/// The type of the Ion value at `at`, and where its content starts and ends; `None` when it is
+/// not a value that ends by `end`. A leading version marker is skipped.
+fn ion_head(source: &dyn Source, mut at: usize, end: usize) -> Result<Option<(u8, usize, usize)>> {
+    let mut head = source.read(at, end.min(at.saturating_add(16)))?;
+    if head.starts_with(b"\xe0\x01\x00\xea") {
+        at += 4;
+        head = source.read(at, end.min(at.saturating_add(16)))?;
+    }
+    let Some(&descriptor) = head.first() else {
+        return Ok(None);
+    };
+    let typ = descriptor >> 4;
+    let mut len = usize::from(descriptor & 0x0f);
+    let mut start = at + 1;
+    // 長さ 15 はどの型でも null。ほかに型 0 と 15 は、解く器が読まない。
+    if len != 15 && matches!(typ, 0 | 15) {
+        return Ok(None);
+    }
+    if len == 15 || typ == 1 {
+        len = 0;
+    } else if len == 14 {
+        let mut parser = IonParser::new(head.get(1..).unwrap_or_default());
+        let room = parser.bytes.len();
+        let Some(read) = parser
+            .var_uint(room)
+            .ok()
+            .and_then(|len| usize::try_from(len).ok())
+        else {
+            return Ok(None);
+        };
+        len = read;
+        start += parser.pos;
+    }
+    Ok(start
+        .checked_add(len)
+        .filter(|value_end| *value_end <= end)
+        .map(|value_end| (typ, start, value_end)))
+}
+
+/// The number at `at` in the variable length form, and where it ends.
+fn ion_number(source: &dyn Source, at: usize, end: usize) -> Result<Option<(u64, usize)>> {
+    let bytes = source.read(at, end.min(at.saturating_add(10)))?;
+    let mut parser = IonParser::new(&bytes);
+    Ok(parser
+        .var_uint(bytes.len())
+        .ok()
+        .map(|number| (number, at + parser.pos)))
+}
+
+/// The fields a storyline's name is looked for among.
+const MAX_STORYLINE_FIELDS: usize = 1000;
+
+/// The name of the storyline at `[start, end)`. Only the heads of its fields are read, so that a
+/// storyline of any size is placed among the chapters.
+fn story_name(source: &dyn Source, start: usize, end: usize) -> Result<Part<Option<u64>>> {
+    let envelope = read_envelope(source, start, end, 64)?;
+    if envelope.drm || envelope.compressed {
+        return Ok(Part::Open);
+    }
+    let Some(mut head) = ion_head(source, start + envelope.header, end)? else {
+        return Ok(Part::Open);
+    };
+    // 注釈は飛ばす。
+    for _ in 0..MAX_ION_DEPTH {
+        if head.0 != 14 {
+            break;
+        }
+        let Some((length, at)) = ion_number(source, head.1, head.2)? else {
+            return Ok(Part::Open);
+        };
+        let Some(inner) = usize::try_from(length)
+            .ok()
+            .and_then(|length| at.checked_add(length))
+        else {
+            return Ok(Part::Open);
+        };
+        let Some(next) = ion_head(source, inner, head.2)? else {
+            return Ok(Part::Open);
+        };
+        head = next;
+    }
+    match head.0 {
+        13 => {}
+        14 => return Ok(Part::Open),
+        _ => return Ok(Part::Read(None)),
+    }
+    let (mut at, struct_end) = (head.1, head.2);
+    for _ in 0..MAX_STORYLINE_FIELDS {
+        if at >= struct_end {
+            return Ok(Part::Read(None));
+        }
+        let Some((field, value_at)) = ion_number(source, at, struct_end)? else {
+            return Ok(Part::Open);
+        };
+        let Some((typ, value_start, value_end)) = ion_head(source, value_at, struct_end)? else {
+            return Ok(Part::Open);
+        };
+        if field == F_STORY_NAME {
+            if typ != 7 || value_end - value_start > 8 {
+                return Ok(Part::Read(None));
+            }
+            let name = source.read(value_start, value_end)?;
+            let name = name.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+            return Ok(Part::Read(Some(name)));
+        }
+        at = value_end;
+    }
+    Ok(Part::Open)
+}
+
+/// The navigation is read only when `navigation` asks for it.
 fn chapters_from_parts(
     source: &dyn Source,
     index: &ContainerIndex,
     navigation: bool,
-    budget: &mut usize,
-) -> Result<Option<PartChapters>> {
+    kept: &mut Kept,
+) -> Result<Part<PartChapters>> {
     let mut reading_order = Vec::new();
     let mut sections = HashMap::new();
     let mut storylines = HashMap::new();
@@ -2207,26 +2484,50 @@ fn chapters_from_parts(
             continue;
         }
         crate::cancel::check()?;
-        total = total.saturating_add(end - start);
-        if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES || total > 16 * MAX_BIBLIOGRAPHY_ENTITY_BYTES
-        {
-            return Ok(None);
-        }
-        let Some(value) = part_value(source, start, end, budget)? else {
-            return Ok(None);
-        };
-        match typ {
-            T_SECTION => take_section(&value, &mut sections),
-            T_STORYLINE => {
-                if let Some(name) = value.field(F_STORY_NAME).and_then(Ion::as_symbol) {
+        if typ == T_STORYLINE {
+            match story_name(source, start, end)? {
+                Part::Read(Some(name)) => {
                     storylines.insert(name, (start, end));
                 }
+                Part::Read(None) => {}
+                Part::Over => return Ok(Part::Over),
+                Part::Open => return Ok(Part::Open),
             }
-            T_BOOK_NAVIGATION => book_navigation = Some(value),
-            T_NAV_CONTAINER => {
+            continue;
+        }
+        if matches!(typ, T_BOOK_NAVIGATION | T_NAV_CONTAINER) {
+            if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES {
+                return Ok(Part::Over);
+            }
+            let envelope = read_envelope(source, start, end, usize::MAX)?;
+            if envelope.drm || envelope.compressed {
+                return Ok(Part::Open);
+            }
+            let value = match kept.parse(&envelope.raw[envelope.header..], end - start) {
+                Part::Read(value) => value,
+                Part::Over => return Ok(Part::Over),
+                Part::Open => return Ok(Part::Open),
+            };
+            if typ == T_NAV_CONTAINER {
                 nav_containers.insert(id, value);
+            } else {
+                book_navigation = Some(value);
             }
-            _ => take_reading_order(&value, &mut reading_order),
+            continue;
+        }
+        total = total.saturating_add(end - start);
+        if total > MAX_BIBLIOGRAPHY_TYPE_BYTES {
+            return Ok(Part::Over);
+        }
+        let value = match part_value(source, start, end)? {
+            Part::Read(value) => value,
+            Part::Over => return Ok(Part::Over),
+            Part::Open => return Ok(Part::Open),
+        };
+        if typ == T_SECTION {
+            take_section(&value, &mut sections);
+        } else {
+            take_reading_order(&value, &mut reading_order);
         }
     }
     let mut warnings = Warnings::default();
@@ -2241,9 +2542,9 @@ fn chapters_from_parts(
     .map(|(row, file)| (*row, file))
     .collect();
     if plan.is_empty() {
-        return Ok(None);
+        return Ok(Part::Open);
     }
-    Ok(Some(PartChapters {
+    Ok(Part::Read(PartChapters {
         plan,
         navigation: book_navigation,
         nav_containers,
@@ -2251,28 +2552,33 @@ fn chapters_from_parts(
 }
 
 /// Each storyline the chapters show, once, with the index of the first chapter
-/// that shows it, until `take` says to stop. `false` when one cannot be read.
+/// that shows it, until `take` says to stop.
 fn each_storyline(
     source: &dyn Source,
     chapters: &PartChapters,
     mut take: impl FnMut(usize, &Ion) -> Result<bool>,
-) -> Result<bool> {
+) -> Result<Part<()>> {
     let mut seen = HashSet::new();
+    let mut total = 0usize;
     for (chapter_index, &(row, _)) in chapters.plan.iter().enumerate() {
         if !seen.insert(row) {
             continue;
         }
         crate::cancel::check()?;
-        // 予算は、章の並びを決めるときに 1 度数えてある。
-        let mut budget = MAX_ION_NODES;
-        let Some(storyline) = part_value(source, row.0, row.1, &mut budget)? else {
-            return Ok(false);
+        total = total.saturating_add(row.1 - row.0);
+        if total > MAX_BIBLIOGRAPHY_TYPE_BYTES {
+            return Ok(Part::Over);
+        }
+        let storyline = match part_value(source, row.0, row.1)? {
+            Part::Read(storyline) => storyline,
+            Part::Over => return Ok(Part::Over),
+            Part::Open => return Ok(Part::Open),
         };
         if !take(chapter_index, &storyline)? {
             break;
         }
     }
-    Ok(true)
+    Ok(Part::Read(()))
 }
 
 /// The resources the full opening would show as images, each under its name's
@@ -2325,12 +2631,12 @@ fn first_shown_image(
     source: &dyn Source,
     chapters: &PartChapters,
     images: &HashMap<u64, String>,
-) -> Result<Option<u64>> {
+) -> Result<Part<Option<u64>>> {
     let (contents, anchors, rubies) = (HashMap::new(), HashMap::new(), HashMap::new());
     let targets = HashSet::new();
     let chapter_files: Vec<String> = chapters.plan.iter().map(|(_, file)| file.clone()).collect();
     let mut first = None;
-    each_storyline(source, chapters, |chapter_index, storyline| {
+    let read = each_storyline(source, chapters, |chapter_index, storyline| {
         let mut element_chapter = HashMap::new();
         let mut render = ChapterRender {
             contents: &contents,
@@ -2360,22 +2666,69 @@ fn first_shown_image(
         }
         Ok(true)
     })?;
-    Ok(first)
+    // 上限に当たる前に見つかった画像は、本の最初の画像。
+    Ok(match read {
+        Part::Read(()) => Part::Read(first),
+        Part::Over => Part::Over,
+        Part::Open => Part::Open,
+    })
 }
 
-/// The chapters' paths and the table of contents. The text is not read. `None`
-/// when the book is to be opened to tell.
+/// The positions the entries of the table of contents point to.
+fn toc_targets(entries: &[Ion], level: usize, targets: &mut HashSet<i64>) {
+    if level >= MAX_TOC_DEPTH {
+        return;
+    }
+    for entry in entries {
+        if let Some(id) = entry
+            .field(F_TARGET_POSITION)
+            .and_then(|pos| pos.field(F_ID))
+            .and_then(Ion::as_int)
+        {
+            targets.insert(id);
+        }
+        if let Some(children) = entry.field(F_ENTRIES).and_then(Ion::as_list) {
+            // 名前の無い項目は深さを増やさないので、深さは値の入れ子で抑える。
+            toc_targets(children, level + 1, targets);
+        }
+    }
+}
+
+/// The chapters' paths and the table of contents. The text is not read.
 fn contents_from_parts(
     source: &dyn Source,
     chapters: &PartChapters,
-) -> Result<Option<(Vec<String>, Vec<TocEntry>)>> {
+) -> Result<Part<(Vec<String>, Vec<TocEntry>)>> {
+    // 目次が指す場所の章だけを覚える。本の全部の場所は、本の長さに比例して増える。
+    let mut targets = HashSet::new();
+    let orders = chapters.navigation.as_ref().and_then(Ion::as_list);
+    for order in orders.unwrap_or_default() {
+        let containers = order.field(F_NAV_CONTAINERS).and_then(Ion::as_list);
+        for container in containers.unwrap_or_default() {
+            let container = container
+                .as_symbol()
+                .and_then(|id| chapters.nav_containers.get(&id))
+                .unwrap_or(container);
+            if let Some(entries) = container.field(F_ENTRIES).and_then(Ion::as_list) {
+                toc_targets(entries, 0, &mut targets);
+            }
+        }
+    }
     let mut element_chapter = HashMap::new();
     let read = each_storyline(source, chapters, |chapter_index, storyline| {
-        collect_element_ids(storyline, 0, chapter_index, &mut element_chapter);
+        let mut here = HashMap::new();
+        collect_element_ids(storyline, 0, chapter_index, &mut here);
+        for (id, chapter) in here {
+            if targets.contains(&id) {
+                element_chapter.entry(id).or_insert(chapter);
+            }
+        }
         Ok(true)
     })?;
-    if !read {
-        return Ok(None);
+    match read {
+        Part::Read(()) => {}
+        Part::Over => return Ok(Part::Over),
+        Part::Open => return Ok(Part::Open),
     }
     let hrefs: Vec<String> = chapters
         .plan
@@ -2391,7 +2744,11 @@ fn contents_from_parts(
         &hrefs,
         &mut toc_warnings,
     );
-    Ok(toc_warnings.0.is_empty().then_some((hrefs, toc)))
+    Ok(if toc_warnings.0.is_empty() {
+        Part::Read((hrefs, toc))
+    } else {
+        Part::Open
+    })
 }
 
 fn build_book(
@@ -5902,32 +6259,97 @@ mod tests {
         }
     }
 
-    /// Books whose parts are too much for a partial reading are opened in full,
-    /// and say what the opened book says.
+    /// ルビと飾りの付いた段落。本文は文章の部品を指す。
+    fn paragraph(id: i64) -> Vec<u8> {
+        ion_struct(&[
+            (F_ID, ion_int(id)),
+            (F_TYPE, ion_sym(SYM_TEXT)),
+            (
+                F_CONTENT,
+                ion_struct(&[(4, ion_sym(857)), (403, ion_int(id % 1000))]),
+            ),
+            (
+                F_STYLE_EVENTS,
+                ion_list(&[event(0, 4, 856), ruby_event(5, 2, Some(id % 100))]),
+            ),
+        ])
+    }
+
+    /// 段落が多いだけの長い本は、上限に当たらない。1 章に段落が偏り、その章の部品が大きさの
+    /// 上限を超える本は当たる。
     #[test]
-    fn a_book_too_much_to_read_in_part_is_opened_in_full() {
-        const SECOND: &str = "kfx/resource/rsrc2.png";
-        let shown = || vec![vec![image_item(1, 856)]];
-        let storyline = |id: u64, items: Vec<u8>| {
-            entity(
-                id,
-                T_STORYLINE,
-                ion_struct(&[(F_STORY_NAME, ion_sym(id)), (F_CONTENT_LIST, items)]),
-            )
+    fn a_long_book_is_read_in_part_within_the_limits() {
+        // 章ごとの段落の数。画像は最後の章の終わりにあるので、表紙を探すと全部の章を読む。
+        let book = |chapters: &[i64]| {
+            let mut id = 1000;
+            let mut stories: Vec<Vec<Vec<u8>>> = chapters
+                .iter()
+                .map(|&count| {
+                    id += count;
+                    (id - count..id).map(paragraph).collect()
+                })
+                .collect();
+            stories.last_mut().unwrap().push(image_item(1, 856));
+            shown_book(&stories, Vec::new())
         };
+        let read = |bytes: &[u8]| {
+            crate::OpenOptions::default()
+                .with_navigation(true)
+                .open_info_reader(std::io::Cursor::new(bytes), crate::Format::Kfx)
+                .unwrap()
+        };
+        let even = read(&book(&[5_000; 20]));
+        assert!(even.warnings().is_empty(), "{:?}", even.warnings());
+        assert_eq!(even.chapter_count(), Some(20));
+        assert_eq!(even.cover().unwrap().href(), "kfx/resource/rsrc2.png");
+        let mut skewed = vec![3_684; 19];
+        skewed.insert(0, 30_000);
+        let skewed = read(&book(&skewed));
+        assert_eq!(skewed.warnings().len(), 1);
+        assert!(!skewed.is_cover_known());
+    }
+
+    /// Books whose parts are too much for a partial reading are not opened for
+    /// that: they come with a warning, and say what could not be told as unknown.
+    #[test]
+    fn a_book_too_much_to_read_in_part_comes_with_a_warning() {
         let text = |len: usize| ion_list(&[ion_str(&"a".repeat(len))]);
-        let zeros = |count: usize| ion_list(&vec![ion_int(0); count]);
-        let large = vec![storyline(900, text(MAX_BIBLIOGRAPHY_ENTITY_BYTES))];
-        let many = (900..917)
-            .map(|id| storyline(id, text(MAX_BIBLIOGRAPHY_ENTITY_BYTES - 1024)))
-            .collect();
-        let values = (900..902)
-            .map(|id| storyline(id, zeros(MAX_BIBLIOGRAPHY_ION_VALUES / 2)))
-            .collect();
-        for (what, extra) in [("one part", large), ("all parts", many), ("values", values)] {
-            let found = cover_read(&shown_book(&shown(), extra));
-            assert_eq!(found, (SECOND.to_string(), true), "{what}");
+        // 画像より前の章が大きいと、最初の画像は分からない。
+        let large = || vec![ion_str(&"a".repeat(MAX_BIBLIOGRAPHY_ENTITY_BYTES))];
+        let values = || vec![ion_int(0); MAX_BIBLIOGRAPHY_ENTITY_VALUES];
+        for (what, first) in [("bytes", large()), ("values", values())] {
+            let bytes = shown_book(&[first, vec![image_item(1, 856)]], Vec::new());
+            let opened = crate::open_bytes(&bytes, crate::Format::Kfx).unwrap();
+            for navigation in [false, true] {
+                let info = crate::OpenOptions::default()
+                    .with_navigation(navigation)
+                    .open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx)
+                    .unwrap();
+                let warned: Vec<_> = info.warnings().iter().map(|w| w.kind).collect();
+                assert_eq!(
+                    warned,
+                    [BookWarningKind::LimitReached(crate::Limit::InfoBytes)],
+                    "{what}"
+                );
+                assert!(info.cover().is_none(), "{what}");
+                assert!(!info.is_cover_known(), "{what}");
+                assert!(info.navigation().is_none(), "{what}");
+                assert_eq!(info.chapter_count(), None, "{what}");
+                assert_eq!(info.title(), opened.title, "{what}");
+            }
         }
+        // 大きい章の前に画像があれば、表紙は分かる。
+        let bytes = shown_book(&[vec![image_item(1, 856)], large()], Vec::new());
+        let info =
+            crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx).unwrap();
+        assert_eq!(info.cover().unwrap().href(), "kfx/resource/rsrc2.png");
+        assert!(info.warnings().is_empty());
+        // 書誌の実体が大きいと、題も読めないので開く。
+        let metadata = entity(899, T_BOOK_METADATA, text(MAX_BIBLIOGRAPHY_ENTITY_BYTES));
+        let bytes = shown_book(&[vec![image_item(1, 856)]], vec![metadata]);
+        let info =
+            crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx).unwrap();
+        assert!(info.has_all_warnings() && info.cover().is_some());
     }
 
     /// A part that cannot be read, or a book without chapters, fails or opens
@@ -5975,12 +6397,8 @@ mod tests {
     /// 全部開く道へ回った後でも、取り消しは効く。
     #[test]
     fn cancelling_while_a_kfx_that_is_opened_in_full_is_read_is_an_error() {
-        let large = entity(
-            900,
-            T_STORYLINE,
-            ion_list(&[ion_str(&"a".repeat(MAX_BIBLIOGRAPHY_ENTITY_BYTES))]),
-        );
-        let bytes = shown_book(&[vec![image_item(1, 856)]], vec![large]);
+        let unreadable = entity(900, T_STORYLINE, vec![0xf0, 0xff]);
+        let bytes = shown_book(&[vec![image_item(1, 856)]], vec![unreadable]);
         let read = |at: usize| {
             let token = crate::CancelToken::new();
             let options = crate::OpenOptions::default().with_cancel_token(token);
