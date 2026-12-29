@@ -814,7 +814,7 @@ pub(super) fn cell_content_len(cell: &TableCell) -> f32 {
                 spaces = 0.0;
                 started = true;
             }
-            Item::Space(px) => {
+            Item::Space(px, _) => {
                 if started {
                     segment += px;
                     spaces += px;
@@ -874,7 +874,7 @@ pub(super) fn cell_min_content_len(cell: &TableCell, available: f32) -> (f32, f3
     });
     for chunk in words {
         for item in chunk.iter() {
-            if let Item::Space(width) = item {
+            if let Item::Space(width, _) = item {
                 space += width;
             }
             // 語を分ける所で折り返す行には、ハイフンの幅も要る。
@@ -898,7 +898,7 @@ pub(super) fn cell_min_content_len(cell: &TableCell, available: f32) -> (f32, f3
                 (run, count, space, lead) = (0.0, 0, 0.0, 0.0);
                 continue;
             }
-            if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
+            if matches!(item, Item::Indent(_) | Item::Space(..) | Item::Break(_)) {
                 after_opening &= !matches!(item, Item::Break(_));
                 continue;
             }
@@ -1745,7 +1745,7 @@ impl TablePaint<'_> {
                 .cell
                 .items
                 .iter()
-                .all(|item| matches!(item, Item::Break(_) | Item::Space(_)))
+                .all(|item| matches!(item, Item::Break(_) | Item::Space(..)))
     }
 
     fn cell_background(&self, page: &mut Page, i: usize, inline: f32, block: f32, w: f32, h: f32) {

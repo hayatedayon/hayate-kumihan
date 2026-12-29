@@ -680,7 +680,8 @@ enum Item {
     /// 行の分け手が読み、行には残らない。箱の木が入ったら外す。
     EndInset(f32),
     /// Margin space (dropped at column/row start).
-    Space(f32),
+    /// 2 つ目が真なら本の全角の空白（縦書き）で、横書きの全角の空白の字形と同じく、行の頭でも捨てない。
+    Space(f32, bool),
     /// 強制の改行。本文の位置に数える改行はその位置、ほかは `NO_BREAK_OFFSET`。
     Break(u32),
     /// Table cell boundary with the cell's own style.
@@ -774,7 +775,7 @@ impl Item {
                 }
             }
             Item::Indent(_)
-            | Item::Space(_)
+            | Item::Space(..)
             | Item::Break(_)
             | Item::CellEnd { .. }
             | Item::AlignChange(..)
@@ -884,7 +885,7 @@ impl Item {
             Item::Warichu { content, split, .. } => warichu::advance(content, *split),
             Item::Math { advance, .. } => *advance,
             Item::InlineImage { advance, .. } => *advance,
-            Item::Indent(px) | Item::Space(px) => *px,
+            Item::Indent(px) | Item::Space(px, _) => *px,
             Item::Hyphen { glyph, active } => {
                 if *active {
                     glyph.advance
@@ -1139,7 +1140,7 @@ fn split_tail_words(line: &mut Vec<Item>) {
         let marker = matches!(item, Item::Hyphen { .. });
         // 空白の所では切らないので、その前も見る。
         if !(marker
-            || matches!(item, Item::Space(_))
+            || matches!(item, Item::Space(..))
             || matches!(item, Item::Glyph(g) if g.ch == ' ')
             || item.is_unseen()
             || item.joined()
@@ -2696,7 +2697,7 @@ fn cjk_latin_boundary(a: char, b: char) -> bool {
 /// the surrounding kanji （第12章）.
 fn push_spaced(items: &mut Vec<Item>, item: Item, size: f32, vertical: bool, autospace: bool) {
     let prev = items.iter().rev().find(|i| {
-        !matches!(i, Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. }) && !i.is_unseen()
+        !matches!(i, Item::Indent(_) | Item::Space(..) | Item::Hyphen { .. }) && !i.is_unseen()
     });
     let spaced = autospace
         && !item.is_unseen()
@@ -2712,7 +2713,7 @@ fn push_spaced(items: &mut Vec<Item>, item: Item, size: f32, vertical: bool, aut
             _ => false,
         };
     if spaced {
-        items.push(Item::Space(size * 0.25));
+        items.push(Item::Space(size * 0.25, false));
     }
     items.push(item);
 }
@@ -2738,8 +2739,8 @@ fn push_upright_text(
                     g.turned = false;
                     match g.ch {
                         ' ' | '\u{3000}' if shaper.keep_blanks => items.push(blank_glyph(g, size)),
-                        ' ' => items.push(Item::Space(size * 0.3)),
-                        '\u{3000}' => items.push(Item::Space(size)),
+                        ' ' => items.push(Item::Space(size * 0.3, false)),
+                        '\u{3000}' => items.push(Item::Space(size, true)),
                         _ => items.push(Item::Glyph(g)),
                     }
                 }
@@ -2804,8 +2805,8 @@ fn push_vertical_text(
                 }
                 match g.ch {
                     ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
-                    ' ' => items.push(Item::Space(size * 0.3)),
-                    '\u{3000}' => items.push(Item::Space(size)),
+                    ' ' => items.push(Item::Space(size * 0.3, false)),
+                    '\u{3000}' => items.push(Item::Space(size, true)),
                     _ => items.push(Item::Sideways(vec![g], None)),
                 }
             }
@@ -2878,8 +2879,8 @@ fn push_vertical_text(
                         ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
                         // Keep blanks as space: ASCII space is narrow,
                         // full-width space is one cell.
-                        ' ' => items.push(Item::Space(size * 0.3)),
-                        '\u{3000}' => items.push(Item::Space(size)),
+                        ' ' => items.push(Item::Space(size * 0.3, false)),
+                        '\u{3000}' => items.push(Item::Space(size, true)),
                         _ => push_spaced(items, Item::Glyph(g), size, true, style.shape.autospace),
                     }
                 }
@@ -3358,7 +3359,7 @@ fn plain_placer(base: usize, flags: &[CharPos]) -> Option<impl FnMut(&mut Glyph)
 /// 行に何か見えるものを置く項目か（字下げ・空き・揃えの指定と、空白の字でない）。
 fn shows_something(item: &Item) -> bool {
     match item {
-        Item::Indent(_) | Item::Space(_) | Item::AlignChange(..) | Item::EndInset(_) => false,
+        Item::Indent(_) | Item::Space(..) | Item::AlignChange(..) | Item::EndInset(_) => false,
         // 分ける位置の印は、分けなければ何も描かない。
         Item::Hyphen { active: false, .. } => false,
         Item::Glyph(g) => g.ch != ' ',
@@ -4324,12 +4325,12 @@ fn join_letter_units(items: &mut [Item], from: usize) {
     let mut previous = items[..from]
         .iter()
         .rev()
-        .find(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+        .find(|i| !matches!(i, Item::Indent(_) | Item::Space(..)))
         .and_then(Item::last_glyph)
         .map(end_of);
     for item in &mut items[from..] {
         match item {
-            Item::Indent(_) | Item::Space(_) => continue,
+            Item::Indent(_) | Item::Space(..) => continue,
             // ハイフンで分ける所は、折り返せる。
             Item::Hyphen { .. } => {
                 previous = None;
@@ -4379,7 +4380,7 @@ impl ClusterRun {
         if self.checked == 0 {
             let Some(start) = line
                 .iter()
-                .position(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+                .position(|i| !matches!(i, Item::Indent(_) | Item::Space(..)))
             else {
                 return false;
             };
@@ -4405,7 +4406,7 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
     if !head.joined() && !continues {
         return false;
     }
-    let blank = |i: &Item| matches!(i, Item::Indent(_) | Item::Space(_));
+    let blank = |i: &Item| matches!(i, Item::Indent(_) | Item::Space(..));
     let Some(first) = line.iter().position(|i| !blank(i)) else {
         return false;
     };
@@ -4423,7 +4424,7 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
         // 切る所より後ろの、最初の字の項目が、直前と切れないか。
         let (joined, head_char) = match &line[k] {
             // ハイフンの前では切らない（切ると、ハイフンが次の行の頭に来る）。
-            Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. } => continue,
+            Item::Indent(_) | Item::Space(..) | Item::Hyphen { .. } => continue,
             item => (item.joined(), item.kinsoku_head_char()),
         };
         let space = matches!(&line[k], Item::Glyph(g) if g.ch == ' ');
@@ -4482,7 +4483,7 @@ fn hyphen_fits(last: &Item, before: f32, max_len: f32) -> bool {
 /// 行の末尾になる字が行末に置ける、最初の所。行の最初の字より前では切らない。親の字に重ねる
 /// 記号や分ける位置の印の前でも切らない。
 fn push_out_point(line: &[Item], prohibited: fn(char) -> bool) -> Option<usize> {
-    let blank = |i: &Item| matches!(i, Item::Indent(_) | Item::Space(_));
+    let blank = |i: &Item| matches!(i, Item::Indent(_) | Item::Space(..));
     let first = line.iter().position(|i| !blank(i))?;
     // 戻るのは行の半分まで。禁則の字が長く続くときに、行が極端に短くならないように。
     let reach = (line.len() / 2).max(PUSH_OUT_MIN_REACH);
@@ -11353,7 +11354,7 @@ fn chapter_segments(
                 let after = after.min(items.len());
                 let next = items[after..]
                     .iter_mut()
-                    .find(|item| !matches!(item, Item::Indent(_) | Item::Space(_)));
+                    .find(|item| !matches!(item, Item::Indent(_) | Item::Space(..)));
                 if let Some(glyph) = next.and_then(Item::first_glyph_mut) {
                     glyph.joined = true;
                 }
@@ -11413,7 +11414,7 @@ fn chapter_segments(
             });
             // In vertical text a no-break or ideographic space is an `Item::Space`, which has no
             // glyph to make the line count: a block of only those gets a forced break instead.
-            if !has_text && blank_text_block && items.iter().any(|i| matches!(i, Item::Space(_))) {
+            if !has_text && blank_text_block && items.iter().any(|i| matches!(i, Item::Space(..))) {
                 if let Some(last) = items.len().checked_sub(1) {
                     items.insert(last, Item::Break(NO_BREAK_OFFSET));
                 }
@@ -14193,6 +14194,8 @@ struct LineBreaker<'a> {
     last_len: usize,
     /// 直前の行が、改行でなく行の長さで折り返された。
     wrapped: bool,
+    /// 次の行の頭が、行の長さで折り返してできる。
+    after_wrap: bool,
     /// 式を収める長さ。`None` は今の行の長さ（`text-wrap` で行を狭めて試すときに指定する）。
     formula_len: Option<f32>,
     /// 回り込みの無い行の長さ。回り込みで狭い行にいるときだけ指定する。
@@ -14335,7 +14338,7 @@ fn pop_cluster(line: &mut Vec<Item>, moved: &mut Vec<Item>) {
 /// otherwise eat into the justification slack).
 fn trim_trailing_spaces(line: &mut Vec<Item>) {
     while match line.last() {
-        Some(Item::Space(_)) => true,
+        Some(Item::Space(..)) => true,
         Some(Item::Glyph(g)) => g.ch == ' ',
         _ => false,
     } {
@@ -14362,6 +14365,7 @@ impl<'a> LineBreaker<'a> {
             after_space: false,
             last_len: 0,
             wrapped: false,
+            after_wrap: false,
             align_every_line: false,
             formula_len: None,
             full_len: None,
@@ -14419,7 +14423,7 @@ impl<'a> LineBreaker<'a> {
     fn settle_line_edges(&mut self, items: &mut Vec<Item>) {
         let first = items
             .iter()
-            .position(|i| !matches!(i, Item::Indent(_) | Item::Space(_)));
+            .position(|i| !matches!(i, Item::Indent(_) | Item::Space(..)));
         if let Some(Item::Ruby { hang, .. }) = first.and_then(|i| items.get_mut(i)) {
             hang[0] = 0.0;
         }
@@ -14450,7 +14454,7 @@ impl<'a> LineBreaker<'a> {
         let width: f32 = items.iter().map(|i| i.advance()).sum::<f32>() + freed.advance();
         let meaningful = items
             .iter()
-            .filter(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+            .filter(|i| !matches!(i, Item::Indent(_) | Item::Space(..)))
             .count();
         if width > self.max_len + 0.01 && meaningful > 0 {
             // 掛けていた分を空けると行に入らない。ルビを次の行の頭に送る（掛ける側は元のまま）。
@@ -14507,7 +14511,7 @@ impl<'a> LineBreaker<'a> {
         }
         let Some(first) = line
             .iter()
-            .position(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+            .position(|i| !matches!(i, Item::Indent(_) | Item::Space(..)))
         else {
             return;
         };
@@ -14750,7 +14754,7 @@ impl<'a> LineBreaker<'a> {
     ) -> Option<(RubyAt, usize, usize, usize, usize)> {
         let first = line
             .iter()
-            .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
+            .all(|i| matches!(i, Item::Indent(_) | Item::Space(..)));
         let Item::Ruby { base, rt, hang, .. } = item else {
             return None;
         };
@@ -14838,7 +14842,7 @@ impl<'a> LineBreaker<'a> {
 
     /// 次の項目を読んだことにする。
     fn consume(&mut self) {
-        let space = matches!(self.rest().next(), Some(Item::Space(_)));
+        let space = matches!(self.rest().next(), Some(Item::Space(..)));
         self.after_space = space;
         if self.pending.pop().is_none() {
             self.pos += 1;
@@ -14865,7 +14869,7 @@ impl<'a> LineBreaker<'a> {
     fn formula_room(&self, line: &[Item], max_len: f32) -> f32 {
         let len = self.formula_len.unwrap_or(max_len);
         let leads = |i: &Item| {
-            matches!(i, Item::Indent(_) | Item::Space(_))
+            matches!(i, Item::Indent(_) | Item::Space(..))
                 || i.kinsoku_tail_char().is_some_and(end_prohibited)
         };
         if !matches!(self.rest().next(), Some(Item::Math { .. })) || !line.iter().all(leads) {
@@ -14995,7 +14999,7 @@ impl<'a> LineBreaker<'a> {
             !matches!(
                 item,
                 Item::Indent(_) | Item::EndInset(_) | Item::AlignChange(..)
-            ) && !matches!(item, Item::Space(px) if *px == 0.0)
+            ) && !matches!(item, Item::Space(px, _) if *px == 0.0)
         });
         let glyph = match head {
             Some(Item::Glyph(g)) => Some(g),
@@ -15029,6 +15033,7 @@ impl<'a> LineBreaker<'a> {
             }
         }
         let mut line = self.break_line(max_len)?;
+        self.after_wrap = !line.ends_paragraph;
         self.last_len = line.items.len();
         line.flags = Line::flags(line.inter_character(), self.line_image);
         let counted = self.line_counted;
@@ -15172,7 +15177,7 @@ impl<'a> LineBreaker<'a> {
                     // 行の途中の切り替えは、次の行から効く。
                     if line
                         .iter()
-                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(..)))
                     {
                         max_len = full_len - px - self.line_indent;
                         self.max_len = max_len;
@@ -15186,7 +15191,7 @@ impl<'a> LineBreaker<'a> {
                     if (every_line || self.align_every_line)
                         && line
                             .iter()
-                            .any(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+                            .any(|i| !matches!(i, Item::Indent(_) | Item::Space(..)))
                     {
                         trim_trailing_spaces(&mut line);
                         return Some(self.finish(line, true));
@@ -15194,7 +15199,7 @@ impl<'a> LineBreaker<'a> {
                     self.consume();
                     if line
                         .iter()
-                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(..)))
                     {
                         self.align = next;
                         self.align_every_line = every_line;
@@ -15239,7 +15244,9 @@ impl<'a> LineBreaker<'a> {
                     }
                     continue;
                 }
-                Item::Space(_) if line.is_empty() => {
+                // 縦書きの全角の空白は、段落や改行の後の頭では横書きの字形と同じく残す。折り返した
+                // 行の頭では、ほかの空きと同じく捨てる。
+                Item::Space(_, full) if line.is_empty() && (!*full || self.after_wrap) => {
                     self.consume();
                     continue;
                 }
@@ -15264,7 +15271,7 @@ impl<'a> LineBreaker<'a> {
                         && (g.marks.kept() == Kept::No || self.wrapped)
                         && line
                             .iter()
-                            .all(|i| matches!(i, Item::Indent(_) | Item::Space(_))) =>
+                            .all(|i| matches!(i, Item::Indent(_) | Item::Space(..))) =>
                 {
                     self.consume();
                     continue;
@@ -15301,7 +15308,7 @@ impl<'a> LineBreaker<'a> {
             if let Item::Math { extra, .. } = item {
                 let empty = line
                     .iter()
-                    .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
+                    .all(|i| matches!(i, Item::Indent(_) | Item::Space(..)));
                 if extra.continues && !empty {
                     trim_trailing_spaces(&mut line);
                     return Some(self.finish(line, false));
@@ -15338,7 +15345,7 @@ impl<'a> LineBreaker<'a> {
                     continue;
                 }
                 let leads = line.iter().all(|i| {
-                    matches!(i, Item::Indent(_) | Item::Space(_))
+                    matches!(i, Item::Indent(_) | Item::Space(..))
                         || i.kinsoku_tail_char().is_some_and(end_prohibited)
                 });
                 if !self.nowrap {
@@ -15383,7 +15390,7 @@ impl<'a> LineBreaker<'a> {
                 } if hang[0] > 0.0
                     && line
                         .iter()
-                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_))) =>
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(..))) =>
                 {
                     unhung = Item::Ruby {
                         base: base.clone(),
@@ -15459,12 +15466,11 @@ impl<'a> LineBreaker<'a> {
                     // ただし、生成した字などが行をほぼ埋めていて語の頭の 1 まとまりも入らない
                     // ときは、語を次の行へ送る。欄の中の、本文の最初の字と離さない印は別。
                     let room = max_len - used;
-                    if line
-                        .iter()
-                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)) || is_list_marker(i))
-                        && (!line.iter().any(is_list_marker)
-                            || glyphs.first().is_some_and(|g| g.joined)
-                            || first_cluster_width(glyphs) <= room)
+                    if line.iter().all(|i| {
+                        matches!(i, Item::Indent(_) | Item::Space(..)) || is_list_marker(i)
+                    }) && (!line.iter().any(is_list_marker)
+                        || glyphs.first().is_some_and(|g| g.joined)
+                        || first_cluster_width(glyphs) <= room)
                     {
                         if word_fit(glyphs, room) < glyphs.len() {
                             let mut word = LongWord {
@@ -15485,7 +15491,7 @@ impl<'a> LineBreaker<'a> {
             if !self.nowrap {
                 let at_start = line
                     .iter()
-                    .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
+                    .all(|i| matches!(i, Item::Indent(_) | Item::Space(..)));
                 if let Some((head, tail)) = warichu::split(item, max_len - used, at_start) {
                     line.push(head);
                     self.consume();
@@ -15508,13 +15514,13 @@ impl<'a> LineBreaker<'a> {
                 // 空きが長く続いても調べる数は増えない。次の行は頭の空きを読み飛ばすので、
                 // 同じ並びを先まで調べるのは 2 回まで。
                 let next = match item {
-                    Item::Space(_) => self
+                    Item::Space(..) => self
                         .rest()
                         .inspect(|_| {
                             #[cfg(test)]
                             SPACE_LOOKAHEAD_WORK.with(|c| c.set(c.get() + 1));
                         })
-                        .find(|i| !matches!(i, Item::Space(_)))
+                        .find(|i| !matches!(i, Item::Space(..)))
                         .unwrap_or(item),
                     _ => item,
                 };
@@ -15567,7 +15573,7 @@ impl<'a> LineBreaker<'a> {
                             } else if base[fit..].iter().any(|g| g.marks.pair_start())
                                 && line
                                     .iter()
-                                    .any(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+                                    .any(|i| !matches!(i, Item::Indent(_) | Item::Space(..)))
                             {
                                 fit = 0;
                             }
@@ -15669,7 +15675,7 @@ impl<'a> LineBreaker<'a> {
                         .filter(|&i| {
                             !matches!(
                                 line[i],
-                                Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. }
+                                Item::Indent(_) | Item::Space(..) | Item::Hyphen { .. }
                             ) && !(i > 0 && line[i].attaches_to(&line[i - 1]))
                         })
                         .count();
@@ -15744,7 +15750,7 @@ impl<'a> LineBreaker<'a> {
                     keep_joined(&mut line, &mut moved, next, max_len);
                 }
                 self.carry = moved;
-                if matches!(item, Item::Space(_)) {
+                if matches!(item, Item::Space(..)) {
                     self.consume();
                 }
                 trim_trailing_spaces(&mut line);
@@ -16003,7 +16009,7 @@ fn fitted_image(item: &Item, line: &[Item], room: f32) -> Option<Item> {
     let advance = item.advance();
     let at_head = line
         .iter()
-        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)) || is_list_marker(i));
+        .all(|i| matches!(i, Item::Indent(_) | Item::Space(..)) || is_list_marker(i));
     let enough = !line.iter().any(is_list_marker) || room >= item_font(item);
     (at_head && enough && advance > room && room > 1.0).then(|| shrink_image(item, room / advance))
 }
@@ -17816,7 +17822,7 @@ fn place_column(
                     (*color).into(),
                 )));
             }
-            Item::Indent(px) | Item::Space(px) => y += px,
+            Item::Indent(px) | Item::Space(px, _) => y += px,
             Item::Hyphen { glyph, active } => {
                 if *active {
                     ink.push(
@@ -18260,7 +18266,7 @@ fn place_row(
                     (*color).into(),
                 )));
             }
-            Item::Indent(px) | Item::Space(px) => x += px,
+            Item::Indent(px) | Item::Space(px, _) => x += px,
             Item::AlignChange(..) | Item::EndInset(_) | Item::Break(_) | Item::CellEnd { .. } => {}
         }
     }
@@ -26007,7 +26013,7 @@ mod glyph_tests {
             let mut fallback = Vec::with_capacity(n * 2);
             for i in 0..n {
                 fallback.push(word(i as u32 * 12));
-                fallback.push(Item::Space(5.0));
+                fallback.push(Item::Space(5.0, false));
             }
             let mut formula = formula_item(10_000.0);
             if let Item::Math { extra, .. } = &mut formula {

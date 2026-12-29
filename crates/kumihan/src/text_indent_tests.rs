@@ -218,7 +218,13 @@ fn the_end_keywords_do_not_hang_the_start() {
 fn only_brackets_and_quotes_hang() {
     for vertical in [false, true] {
         // 行頭の全角の空白は、字下げに使う本がある。
-        assert_eq!(starts(FIRST, "<p>\u{3000}「ああ</p>", vertical)[0], 0);
+        // 出さないので、縦書きでは空白の後の括弧が 1 字分下がった所にある。横書きは空白の字形も
+        // 数えるので、行の始まりは空白の字形の所になる。
+        let expected = i32::from(vertical);
+        assert_eq!(
+            starts(FIRST, "<p>\u{3000}「ああ</p>", vertical)[0],
+            expected
+        );
     }
     for open in ['“', '"', '\''] {
         let body = format!("<p>{open}ああ</p>");

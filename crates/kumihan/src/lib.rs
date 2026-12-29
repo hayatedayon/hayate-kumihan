@@ -623,6 +623,8 @@ mod text_float_tests;
 mod text_indent_tests;
 #[cfg(all(test, feature = "epub"))]
 mod toc_table_tests;
+#[cfg(test)]
+mod vertical_space_tests;
 mod whitespace;
 #[cfg(test)]
 mod wide_keyword_tests;

@@ -477,10 +477,10 @@ mod tests {
         // 2 行目の字が残りより広く、そのすぐ後ろに改行がある。
         let item = Item::Warichu {
             content: vec![
-                Item::Space(10.0),
-                Item::Space(100.0),
+                Item::Space(10.0, false),
+                Item::Space(100.0, false),
                 Item::Break(crate::display::NO_BREAK_OFFSET),
-                Item::Space(10.0),
+                Item::Space(10.0, false),
             ],
             split: 2,
             size: 20.0,
@@ -490,16 +490,16 @@ mod tests {
         let Item::Warichu { content, .. } = rest else {
             panic!("割注のまま残る");
         };
-        assert!(matches!(content[..], [Item::Space(_)]));
+        assert!(matches!(content[..], [Item::Space(..)]));
 
         // 残りが 2 つの改行で始まる形。
         let item = Item::Warichu {
             content: vec![
-                Item::Space(10.0),
-                Item::Space(100.0),
+                Item::Space(10.0, false),
+                Item::Space(100.0, false),
                 Item::Break(crate::display::NO_BREAK_OFFSET),
                 Item::Break(crate::display::NO_BREAK_OFFSET),
-                Item::Space(10.0),
+                Item::Space(10.0, false),
             ],
             split: 2,
             size: 20.0,
@@ -509,7 +509,7 @@ mod tests {
         let Item::Warichu { content, .. } = rest else {
             panic!("割注のまま残る");
         };
-        assert!(matches!(content[..], [Item::Space(_)]));
+        assert!(matches!(content[..], [Item::Space(..)]));
     }
 
     /// 割注の 2 行は、外の 1 行の中身になる。行の一覧・キャレット・当たり判定は、割注の字の
