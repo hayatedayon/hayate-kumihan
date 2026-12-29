@@ -2,37 +2,32 @@
 //! book: HTML or plain text is laid out as one page, and the picture is cut to
 //! what the page holds.
 //!
-//! Only the font given on the command line is used, so the pictures are the
-//! same on every machine.
+//! With `--font`, only that font is used, so the pictures are the same on
+//! every machine; without it the fonts of the system are used.
 //!
 //! ```text
-//! cargo run -p hayate-kumihan-render-tiny-skia --example html_card -- font.ttf [output-dir]
+//! cargo run -p hayate-kumihan-render-tiny-skia --example html_card -- [--font font.ttf] [--out output-dir]
 //! ```
 
+pub mod sample;
+
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use hayate_kumihan::{Engine, LayoutSettings, Page, PageLayout};
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Renderer};
+use sample::Args;
 
 /// Pixels for one CSS px.
 const SCALE: f32 = 2.0;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args_os().skip(1);
-    let font = args
-        .next()
-        .ok_or("usage: html_card font.ttf [output-dir]")?;
-    let output = args
-        .next()
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-
-    let mut engine = Engine::builder().system_fonts(false).build();
-    let loaded = engine.load_user_font_bytes(&std::fs::read(font)?)?;
-    let family = loaded.families.first().ok_or("the font names no family")?;
-
-    let mut settings = LayoutSettings::default();
-    settings.font_family.clone_from(family);
+pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
+    if args.book.is_some() {
+        return Err("usage: html_card [--font font.ttf] [--out output-dir]".into());
+    }
+    let (engine, mut settings) = args.engine()?;
+    std::fs::create_dir_all(&args.out)?;
+    let output = &args.out;
     // The default is the margin of a book page; a card draws its own edges.
     settings.margin = Some(0.0);
     let mut renderer = Renderer::new();
@@ -61,6 +56,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let clamped = clamp_lines(&engine, text, &settings, 2)?;
     save(&mut renderer, &clamped.page, &output.join("clamped.png"))?;
     Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    run(&Args::from_env()?)
 }
 
 /// Lay out plain text in at most `max` lines. A longer text is cut and ends in

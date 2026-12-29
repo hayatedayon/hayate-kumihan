@@ -73,6 +73,7 @@ fn examples_run_with_the_test_font() {
     example!(selection, ["selected.png"]);
     example!(fixed_layout, ["spread.png", "spread-typeset.png"]);
     example!(extract_text, [] as [&str; 0]);
+    example!(html_card, ["card.png", "caption.png", "clamped.png"]);
     example!(library_scan, ["sample.epub.cover.png"]);
     std::fs::remove_dir_all(&out).unwrap();
 }
