@@ -1726,6 +1726,10 @@ impl Shaper<'_> {
         if style.size_adjust.is_from_font() {
             return self.shape_run_from_font(text, size, vertical, style, base_offset);
         }
+        // 取り消された呼び出しの結果は捨てるので、字体をほどく前にやめる。
+        if self.own.has_lazy() && self.shared.is_some_and(super::RunShared::cancelled) {
+            return Vec::new();
+        }
         // 範囲の字が 1 つも無ければ、面を引かないのでほどかない。
         let draws_with_family = || {
             style.unicode_ranges.is_empty()

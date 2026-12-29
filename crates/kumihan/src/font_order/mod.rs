@@ -137,7 +137,8 @@ struct MatchKey {
 impl MatchKey {
     fn new(request: &Request<'_>, face: &FaceInfo, db: &Database, axes: &mut AxisCache) -> Self {
         // 後でほどく本の面は、データベースの太さが宣言の値で、求める太さは字体の値から決める。
-        // 内部の名前の面は 1 つなので、太さで外さない。
+        // 内部の名前の面は 1 つなので、太さで外さない。傾きと `weight`・`range` は宣言の値のままで、
+        // 面が 1 つなので結果に効かない。
         let weight_diff = if crate::fonts::is_read_late(face) {
             0
         } else {

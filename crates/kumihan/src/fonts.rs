@@ -524,15 +524,18 @@ pub(crate) const BOOK_FAMILY_PREFIX: &str = "\u{1}kumihan-book-";
 /// 利用者に見せる一覧には出ない（本ごとの名前は 16 桁の 16 進数なので、これとは重ならない）。
 pub(crate) const BOOK_FAMILY_MARKER: &str = "\u{1}kumihan-book-any";
 
+/// 後でほどく面だけが 3 つ目の家族名として持つ印。
+const BOOK_LATE_MARKER: &str = "\u{1}kumihan-book-late";
+
 /// 初めて読むときにほどく本の面か（[`Fonts::add_lazy_book_font`]）。そういう面のデータベースの太さと
-/// 傾きは宣言の値なので、字体の値は中身から読む（`FontSystem::traits`）。PostScript 名を内部の
-/// 家族名にした面で見分ける。
+/// 傾きは宣言の値なので、字体の値は中身から読む（`FontSystem::traits`）。字体の中の名前に依らないよう、
+/// 登録のときに付ける印の家族名で見分ける（すぐほどく面の家族名は、登録のときに置き換える）。
 pub(crate) fn is_read_late(face: &fontdb::FaceInfo) -> bool {
     is_book_face(face)
         && face
             .families
-            .first()
-            .is_some_and(|(name, _)| *name == face.post_script_name)
+            .iter()
+            .any(|(name, _)| name == BOOK_LATE_MARKER)
 }
 
 /// `FontSystem` を作る（主の `FontSystem`、作業者、字体を外したあとの作り直しのすべてがここを通る）。
@@ -2748,6 +2751,7 @@ impl Fonts {
             families: vec![
                 (internal.clone(), english),
                 (BOOK_FAMILY_MARKER.to_string(), english),
+                (BOOK_LATE_MARKER.to_string(), english),
             ],
             post_script_name: internal.clone(),
             style: if italic {

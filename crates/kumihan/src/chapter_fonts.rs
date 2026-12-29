@@ -609,6 +609,28 @@ mod tests {
     }
 
     #[test]
+    fn the_orders_kept_are_the_ones_used_last() {
+        let table = FontTable::new(Vec::new());
+        let order = |n: usize| -> Arc<[Declaration]> { vec![n as Declaration].into() };
+        let made = std::cell::Cell::new(0);
+        let take = |n: usize| {
+            table.for_order(&order(n), || {
+                made.set(made.get() + 1);
+                None
+            });
+        };
+        (0..MAX_KEPT_ORDERS).for_each(take);
+        // 0 を使ってから 1 つ足すと、捨てるのは 1。
+        take(0);
+        take(MAX_KEPT_ORDERS);
+        assert_eq!(made.get(), MAX_KEPT_ORDERS + 1);
+        take(0);
+        assert_eq!(made.get(), MAX_KEPT_ORDERS + 1);
+        take(1);
+        assert_eq!(made.get(), MAX_KEPT_ORDERS + 2);
+    }
+
+    #[test]
     fn a_list_is_made_per_chapter_only_when_faces_compete() {
         let regular = alias("a", 400, 400, "r");
         assert!(!contested(&[
