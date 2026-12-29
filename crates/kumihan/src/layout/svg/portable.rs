@@ -28,11 +28,8 @@ const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const FONT_MAGIC: [&[u8; 4]; 6] = [b"wOFF", b"wOF2", b"OTTO", &[0, 1, 0, 0], b"true", b"ttcf"];
 
 impl SvgImage {
-    /// 書き直した文書と、入れなかった画像があるか。文書が長さの上限を超えるなら `None`。
-    pub(crate) fn self_contained(
-        &self,
-        cancel: &CancelToken,
-    ) -> crate::Result<Option<(Vec<u8>, bool)>> {
+    /// 書き直した文書と、入れなかった画像があるか。
+    pub(crate) fn self_contained(&self, cancel: &CancelToken) -> crate::Result<(Vec<u8>, bool)> {
         stop_if_cancelled(cancel)?;
         #[cfg(test)]
         crate::book::fault::check("self_contained_svg");
@@ -50,7 +47,10 @@ impl SvgImage {
             left_out: false,
         };
         writer.document(root, cancel)?;
-        Ok((!writer.too_long()).then(|| (writer.out.into_bytes(), writer.left_out)))
+        if writer.too_long() {
+            return Err(crate::Error::limit_exceeded("self-contained SVG size"));
+        }
+        Ok((writer.out.into_bytes(), writer.left_out))
     }
 }
 
@@ -72,7 +72,7 @@ struct Writer<'i> {
     /// 根に名前空間が無いので、名前空間の無い要素を SVG の要素として読むか。
     plain_root: bool,
     out: String,
-    /// 画像を指す参照を、入れられたかに依らず数えた数。
+    /// 中身の見つかった画像の参照の数。入れられなかった物も数える。
     pictures: usize,
     embedded_bytes: usize,
     /// `out` のうち、入れた画像の `data:` の長さ。
@@ -227,14 +227,6 @@ impl Writer<'_> {
     /// 画像の参照を、描画器が描く中身の `data:` にする。描画器が描かないものと、上限を超える
     /// ものは `None`。
     fn picture(&mut self, href: &str) -> Option<String> {
-        // 入れられない参照も数える。同じ画像を何度も解き直さないように、ここで打ち切る。
-        if self.pictures >= MAX_SVG_BOOK_IMAGES {
-            self.left_out = true;
-            return None;
-        }
-        self.pictures += 1;
-        #[cfg(test)]
-        super::PICTURES_READ.with(|read| read.set(read.get() + 1));
         let url = normalized(href);
         let bytes: Cow<'_, [u8]> = if starts_with_ignore_case(&url, "data:") {
             Cow::Owned(crate::data_url::decode(&url)?)
@@ -244,6 +236,15 @@ impl Writer<'_> {
             let found = self.image.book_images.iter().find(|(n, _)| *n == name)?;
             Cow::Borrowed(&found.1[..])
         };
+        // 画像として入れられなくても数える。同じ中身を何度も解き直さないように、解く前に打ち切る。
+        // ここより前は名前を引くのと `data:` を解くだけで、合わせて文書の大きさに比例する。
+        if self.pictures >= MAX_SVG_BOOK_IMAGES {
+            self.left_out = true;
+            return None;
+        }
+        self.pictures += 1;
+        #[cfg(test)]
+        super::PICTURES_READ.with(|read| read.set(read.get() + 1));
         usable_raster(&bytes)?;
         // 写真の向きは、描画器と同じく向けた PNG にして入れる。
         let id = ImageId::of_bytes(&bytes);
@@ -447,22 +448,29 @@ impl Css<'_> {
         out
     }
 
-    /// `url(` の後ろから `)` の後ろまで読み、指す先を返す。
-    fn url(&mut self) -> String {
+    /// `url(` の後ろから `)` の後ろまで読み、指す先を返す。引用符の形で、文字列の後ろに
+    /// 空白と注記のほかの物があるか、`)` が無ければ `None`。
+    fn url(&mut self) -> Option<String> {
         self.skip_space();
         let mut target = String::new();
         if let Some(quote @ ('"' | '\'')) = self.peek() {
             self.next();
             target = self.string(quote);
-            while let Some(c) = self.next() {
-                match c {
-                    ')' => break,
-                    '"' | '\'' => {
-                        self.string(c);
+            let mut alone = true;
+            loop {
+                self.skip_space_and_comments();
+                match self.next() {
+                    Some(')') => break,
+                    Some(c) => {
+                        alone = false;
+                        if matches!(c, '"' | '\'') {
+                            self.string(c);
+                        }
                     }
-                    _ => {}
+                    None => return None,
                 }
             }
+            alone.then_some(target)
         } else {
             while let Some(c) = self.next() {
                 match c {
@@ -471,8 +479,8 @@ impl Css<'_> {
                     c => target.push(c),
                 }
             }
+            Some(target)
         }
-        target
     }
 
     fn skip_space_and_comments(&mut self) {
@@ -497,7 +505,9 @@ impl Css<'_> {
         }
         if name.eq_ignore_ascii_case("url")
             && self.eat("(")
-            && [SVG_NAMESPACE, XLINK, XHTML].contains(&self.url().as_str())
+            && self
+                .url()
+                .is_some_and(|url| [SVG_NAMESPACE, XLINK, XHTML].contains(&url.as_str()))
         {
             return;
         }
@@ -564,9 +574,11 @@ fn close_css(css: &str) -> Cow<'_, str> {
                 } else if !reader.eat("(") {
                     None
                 } else if name == "url" {
-                    let target = reader.url();
-                    let url = normalized(&target);
-                    (!url.starts_with('#') && !is_safe_data(&url)).then_some(NOWHERE)
+                    let safe = reader.url().is_some_and(|target| {
+                        let url = normalized(&target);
+                        url.starts_with('#') || is_safe_data(&url)
+                    });
+                    (!safe).then_some(NOWHERE)
                 } else if matches!(
                     name.as_str(),
                     "image-set"

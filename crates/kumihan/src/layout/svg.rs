@@ -42,7 +42,7 @@ impl SvgImage {
     pub(crate) fn self_contained(
         &self,
         _cancel: &crate::CancelToken,
-    ) -> crate::Result<Option<(Vec<u8>, bool)>> {
+    ) -> crate::Result<(Vec<u8>, bool)> {
         match self.0 {}
     }
 

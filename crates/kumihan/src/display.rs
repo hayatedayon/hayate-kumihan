@@ -4736,10 +4736,7 @@ impl ImageHandle {
 
     /// An SVG as one document that reads nothing outside itself: the images of
     /// the book it shows are inside as `data:` URLs. The document is written
-    /// each time this is called.
-    ///
-    /// `None` for an image that is not an SVG, and for an SVG whose document
-    /// would be longer than 32 MiB not counting the images put in.
+    /// each time this is called. `None` for an image that is not an SVG.
     ///
     /// The document is written from the tree of the SVG, so it differs from
     /// [`encoded`](Self::encoded) in its text. Only SVG elements are kept,
@@ -4750,8 +4747,9 @@ impl ImageHandle {
     /// (the namespace names of `@namespace` stay). This is not a sanitizer
     /// for showing the SVG of a book you do not trust as a page of your own.
     ///
-    /// Only the first 16 image references are tried, those that fail included,
-    /// and at most 64 MiB of image files are put in;
+    /// Only the first 16 references to an image that is found (in the book or
+    /// in a `data:` URL) are tried, those that turn out not to be a raster
+    /// image included, and at most 64 MiB of image files are put in;
     /// [`SelfContainedSvg::left_out`] tells whether any image is missing.
     ///
     /// Text is left as text, to be set in the fonts of whoever draws it.
@@ -4760,7 +4758,9 @@ impl ImageHandle {
     ///
     /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) once `cancel` is
     /// cancelled, [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
-    /// if the SVG cannot be read again, and
+    /// if the SVG cannot be read again,
+    /// [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded) if the
+    /// document would be longer than 32 MiB not counting the images put in, and
     /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) if writing it
     /// panics.
     pub fn self_contained_svg(
@@ -4769,12 +4769,11 @@ impl ImageHandle {
     ) -> crate::Result<Option<SelfContainedSvg>> {
         match &self.inner.data {
             ImageData::Svg(svg, _) => crate::book::guard(|| {
-                Ok(svg
-                    .self_contained(cancel)?
-                    .map(|(bytes, left_out)| SelfContainedSvg {
-                        bytes: bytes.into(),
-                        left_out,
-                    }))
+                let (bytes, left_out) = svg.self_contained(cancel)?;
+                Ok(Some(SelfContainedSvg {
+                    bytes: bytes.into(),
+                    left_out,
+                }))
             }),
             ImageData::Encoded(..) | ImageData::Decoded(_) => Ok(None),
         }
