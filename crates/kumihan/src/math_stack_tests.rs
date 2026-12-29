@@ -168,3 +168,50 @@ fn a_stack_over_the_limits_is_set_as_text() {
         assert_eq!(math_limit_notices(&body), notices, "{source}");
     }
 }
+
+/// 行の左端の記号は、その桁を広げずに左へはみ出す。はみ出しは式の幅に入る。
+#[test]
+fn a_leading_operator_does_not_widen_its_column() {
+    let digits = |row: &str| {
+        let at = placed(&format!("<mstack><mn>2868</mn>{row}</mstack>"));
+        (
+            right_of(&at, '6') - right_of(&at, '2'),
+            right_of(&at, '8') - right_of(&at, '2'),
+        )
+    };
+    assert_eq!(
+        digits("<msrow><mo>\u{2192}</mo><mn>11</mn></msrow>"),
+        digits("<msrow><mn>11</mn></msrow>")
+    );
+    let pages = lay_as_published(
+        book(&format!(
+            "<p>x{}</p>",
+            math("<mstack><mn>1</mn><msrow><mo>\u{2192}</mo><mn>2</mn></msrow><msline/></mstack>")
+        )),
+        None,
+    );
+    let at = glyphs(&pages);
+    let cell = |c: char| at.iter().find(|g| g.source_char() == c).unwrap().cell();
+    let symbol = cell('\u{2192}');
+    assert!(
+        symbol.x >= cell('x').x + cell('x').width - 0.01,
+        "{symbol:?}"
+    );
+    let line = pages
+        .iter()
+        .flat_map(|p| p.items())
+        .find_map(|i| match i {
+            DisplayItem::Rect(r) => Some(r.rect()),
+            _ => None,
+        })
+        .unwrap();
+    assert!((line.x - symbol.x).abs() < 0.01, "{line:?} {symbol:?}");
+}
+
+#[test]
+fn a_long_quotient_of_several_rows_keeps_the_divisor_beside_the_dividend() {
+    let at = placed(
+        "<mlongdiv><mn>3</mn><msgroup><mn>11</mn><mn>22</mn></msgroup><mn>99</mn></mlongdiv>",
+    );
+    assert_eq!(lines(&at), ["11", "22", "3)99"]);
+}

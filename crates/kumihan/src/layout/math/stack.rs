@@ -50,8 +50,10 @@ enum Row<T> {
 struct Head<T> {
     division: Division,
     divisor: T,
-    /// 右に置く形のときだけ。左上の形の商は、1 行目に積む。
+    /// 右に置く形のときだけ。左上の形の商は、先頭の行に積む。
     quotient: Option<T>,
+    /// 左上の形の、被除数の行の番号（商の行の数）。
+    dividend: usize,
 }
 
 #[derive(Debug)]
@@ -119,6 +121,7 @@ pub(super) fn read(elem: &MathElem) -> MathNode {
         division: head.division,
         divisor: Box::new(math_node(head.divisor)),
         quotient: head.quotient.map(|q| Box::new(math_node(q))),
+        dividend: head.dividend,
     });
     MathNode::Stack(Box::new(Stack { rows, head }))
 }
@@ -156,6 +159,7 @@ fn plan(elem: &MathElem) -> Option<Plan<'_>> {
                 division,
                 divisor,
                 quotient: (division == Division::StackedRight).then_some(quotient),
+                dividend: reader.rows.len(),
             });
             rest = others;
         }
@@ -324,8 +328,14 @@ struct Set {
     /// 箱と、左端の桁、使う桁の数。
     cells: Vec<(MathBox, i32, i32)>,
     line: Option<(i32, i32, f32)>,
+    /// 左端の要素が記号の行の、その桁。
+    symbol: Option<i32>,
     ascent: f32,
     descent: f32,
+}
+
+fn is_operator(node: &MathNode) -> bool {
+    matches!(node, MathNode::Token { op: Some(_), .. })
 }
 
 /// 字の数だけの字形が並ぶ箱は、1 字ずつに分ける。
@@ -356,7 +366,7 @@ impl Typesetter<'_, '_> {
         let head = stack.head.as_ref().map(|head| {
             let divisor = self.layout(&head.divisor, cx);
             let quotient = head.quotient.as_ref().map(|q| self.layout(q, cx));
-            (head.division, divisor, quotient)
+            (head.division, divisor, quotient, head.dividend)
         });
         let rule = (size * self.metrics.rule).max(1.0);
         let gap = size * ROW_GAP;
@@ -365,11 +375,17 @@ impl Typesetter<'_, '_> {
             let mut done = Set {
                 cells: Vec::new(),
                 line: None,
+                symbol: None,
                 ascent: 0.0,
                 descent: 0.0,
             };
             match row {
                 Row::Cells(cells) => {
+                    done.symbol = cells
+                        .iter()
+                        .max_by_key(|cell| cell.1)
+                        .filter(|cell| is_operator(&cell.0))
+                        .map(|cell| cell.1);
                     for (node, column, chars) in cells {
                         let bx = self.layout(node, cx);
                         split(bx, *column, *chars, &mut done.cells);
@@ -415,6 +431,10 @@ impl Typesetter<'_, '_> {
         let mut widths = vec![0.0f32; count];
         for row in &set {
             for (bx, column, chars) in &row.cells {
+                // 行の左端の記号は、桁を広げずに左へはみ出させる。
+                if row.symbol == Some(*column) {
+                    continue;
+                }
                 let each = bx.width / *chars as f32;
                 for c in 0..*chars {
                     let width = &mut widths[at(column - c)];
@@ -432,7 +452,19 @@ impl Typesetter<'_, '_> {
             x += *width;
         }
         lefts.push(x);
-        let total = x;
+        // 記号が式の左端を超える分だけ、全体を右へ寄せる。
+        let mut over = 0.0f32;
+        for row in &set {
+            for (cell, column, _) in &row.cells {
+                if row.symbol == Some(*column) {
+                    over = over.max(cell.width - lefts[at(*column) + 1]);
+                }
+            }
+        }
+        for left in &mut lefts {
+            *left += over;
+        }
+        let total = x + over;
 
         let mut bx = MathBox::empty();
         let mut y = 0.0f32;
@@ -446,7 +478,10 @@ impl Typesetter<'_, '_> {
             bands.push((baseline, y, baseline + row.descent));
             if let Some((position, length, thick)) = row.line {
                 let (from, to) = if length > 0 {
-                    (lefts[at(position + length - 1)], lefts[at(position) + 1])
+                    // 左端の桁まで届く線は、はみ出した記号の下まで引く。
+                    let left = at(position + length - 1);
+                    let from = if left == 0 { 0.0 } else { lefts[left] };
+                    (from, lefts[at(position) + 1])
                 } else if position == 0 {
                     // 長さの無い線は、小数の桁まで引く。
                     (0.0, total)
@@ -466,14 +501,13 @@ impl Typesetter<'_, '_> {
         let mut width = total;
         let mut height = y;
         match head {
-            Some((Division::LeftTop, divisor, _)) => {
+            Some((Division::LeftTop, divisor, _, dividend)) => {
                 // 商の行の下の行が被除数。無ければ商の行に並べる。
-                let row = bands.len().min(2).saturating_sub(1);
-                let (baseline, top, _) =
-                    bands
-                        .get(row)
-                        .copied()
-                        .unwrap_or((divisor.ascent, 0.0, 0.0));
+                let (baseline, top, _) = bands.get(dividend).or(bands.last()).copied().unwrap_or((
+                    divisor.ascent,
+                    0.0,
+                    0.0,
+                ));
                 let paren = self.decoration(')', size, cx);
                 let paren_width = paren.as_ref().map_or(0.0, |g| g.advance);
                 let shift = divisor.width + paren_width;
@@ -493,7 +527,7 @@ impl Typesetter<'_, '_> {
                 width = shift + total;
                 bx.absorb(divisor, 0.0, baseline);
             }
-            Some((Division::StackedRight, divisor, quotient)) => {
+            Some((Division::StackedRight, divisor, quotient, _)) => {
                 let baseline = bands.first().map_or(divisor.ascent, |b| b.0);
                 let bar = total + gap;
                 let left = bar + rule + gap;
