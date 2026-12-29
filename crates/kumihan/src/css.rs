@@ -2013,6 +2013,8 @@ pub struct ComputedStyle {
     pub border_image_slice: [f32; 4],
     /// `border-image-repeat` keyword.
     pub border_image_repeat: BorderImageRepeat,
+    /// `border-image-width`・`border-image-outset`。どちらも書かない要素は `None`。
+    pub(crate) border_image_box: Option<Box<BorderImageBox>>,
     pub filter: Vec<FilterFn>,
     pub backdrop_filter: Vec<FilterFn>,
     pub mix_blend_mode: Option<BlendKeyword>,
@@ -2262,6 +2264,7 @@ impl Default for ComputedStyle {
             border_image_source: None,
             border_image_slice: INITIAL_BORDER_IMAGE_SLICE,
             border_image_repeat: BorderImageRepeat::Stretch,
+            border_image_box: None,
             filter: Vec::new(),
             backdrop_filter: Vec::new(),
             mix_blend_mode: None,
@@ -4611,6 +4614,7 @@ impl ComputedStyle {
         self.border_colors = [Some(CLEAR); 4];
         self.border_image_gradient = None;
         self.border_image_source = None;
+        self.border_image_box = None;
         self.outline_color = Some(CLEAR);
         if let Some((width, _)) = self.column_rule {
             self.column_rule = Some((width, Some(CLEAR)));
@@ -7067,23 +7071,40 @@ fn apply_border_decor_declaration(
                 style.border_image_source = None;
                 style.border_image_slice = INITIAL_BORDER_IMAGE_SLICE;
                 style.border_image_repeat = BorderImageRepeat::Stretch;
+                style.border_image_box = None;
             }
             if let Some(gradient) = parse_gradient(v, em, ctx) {
                 style.border_image_gradient = Some(Box::new(gradient));
             } else {
                 style.border_image_source = extract_url(v);
             }
-            // Shorthand may carry slice / repeat after
-            // the source: `url(x) 30% round`.
-            for token in split_value_tokens(v) {
+            // Shorthand may carry slice / width / outset / repeat after
+            // the source: `url(x) 30% / 10px / 2px round`.
+            // 0 は切り幅、1 は幅、2 は外への出。
+            let mut part = 0usize;
+            let mut lengths: [Vec<String>; 2] = Default::default();
+            for token in split_value_tokens(&spaced_slashes(v)) {
                 let t = ascii_lower(&token);
-                if matches!(&*t, "stretch" | "repeat" | "round" | "space") {
+                if t == "/" {
+                    part += 1;
+                } else if matches!(&*t, "stretch" | "repeat" | "round" | "space") {
                     style.border_image_repeat = BorderImageRepeat::parse(&t);
+                } else if let Some(written) = part.checked_sub(1) {
+                    if let Some(values) = lengths.get_mut(written) {
+                        values.push(t.into_owned());
+                    }
                 } else if let Some(pct) = t.strip_suffix('%') {
                     if let Ok(n) = pct.parse::<f32>() {
                         style.border_image_slice = [n / 100.0; 4];
                     }
                 }
+            }
+            let [widths, outsets] = lengths;
+            if let Some(widths) = parse_border_image_sides(&widths, em, ctx, true) {
+                style.border_image_box.get_or_insert_default().width = Some(widths);
+            }
+            if let Some(outsets) = parse_border_image_sides(&outsets, em, ctx, false) {
+                style.border_image_box.get_or_insert_default().outset = Some(outsets);
             }
         }
         "border-image-slice" => {
@@ -7104,6 +7125,21 @@ fn apply_border_decor_declaration(
                     3 => [vals[0], vals[1], vals[2], vals[1]],
                     _ => [vals[0], vals[1], vals[2], vals[3]],
                 };
+            }
+        }
+        "border-image-width" | "border-image-outset" => {
+            let width = _prop == "border-image-width";
+            let tokens: Vec<String> = v
+                .split_whitespace()
+                .map(|t| ascii_lower(t).into_owned())
+                .collect();
+            if let Some(sides) = parse_border_image_sides(&tokens, em, ctx, width) {
+                let area = style.border_image_box.get_or_insert_default();
+                if width {
+                    area.width = Some(sides);
+                } else {
+                    area.outset = Some(sides);
+                }
             }
         }
         "border-image-repeat" => {
@@ -10448,6 +10484,57 @@ fn marker_type_name(name: &str) -> String {
 }
 
 /// `border-image-slice` の初期値（各辺の 3 分の 1）。
+/// `border-image-width`・`border-image-outset` の 1 辺。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BorderImageSide {
+    /// 枠の幅の何倍か。
+    Widths(f32),
+    /// px。
+    Px(f32),
+    /// 枠を置く箱の幅か高さに対する割合（`50%` なら 50）。幅だけ。
+    Percent(f32),
+    /// 画像の切り幅のまま。幅だけ。
+    Auto,
+}
+
+/// 枠の画像を置く所。辺は上・右・下・左の順で、書かない欄は `None`。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct BorderImageBox {
+    pub(crate) width: Option<[BorderImageSide; 4]>,
+    pub(crate) outset: Option<[BorderImageSide; 4]>,
+}
+
+/// 1〜4 個の値を 4 辺にする。読めない値か負の値があれば `None`。`%` と `auto` は幅だけが持つ。
+fn parse_border_image_sides(
+    tokens: &[String],
+    em: f32,
+    ctx: &ResolveContext,
+    width: bool,
+) -> Option<[BorderImageSide; 4]> {
+    let side = |t: &String| {
+        let number = |n: &str| n.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        if let Some(n) = number(t) {
+            Some(BorderImageSide::Widths(n))
+        } else if width && t == "auto" {
+            Some(BorderImageSide::Auto)
+        } else if let Some(pct) = t.strip_suffix('%') {
+            number(pct).filter(|_| width).map(BorderImageSide::Percent)
+        } else {
+            parse_length(t, em, ctx)
+                .filter(|px| px.is_finite() && *px >= 0.0)
+                .map(BorderImageSide::Px)
+        }
+    };
+    let sides = tokens.iter().map(side).collect::<Option<Vec<_>>>()?;
+    Some(match sides[..] {
+        [a] => [a; 4],
+        [a, b] => [a, b, a, b],
+        [a, b, c] => [a, b, c, b],
+        [a, b, c, d] => [a, b, c, d],
+        _ => return None,
+    })
+}
+
 const INITIAL_BORDER_IMAGE_SLICE: [f32; 4] = [0.333, 0.333, 0.333, 0.333];
 
 /// `font-stretch` の名前の値（%）。
@@ -10849,6 +10936,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "outline-style",
     "outline-offset",
     "border-image",
+    "border-image-width",
+    "border-image-outset",
     "filter",
     "backdrop-filter",
     "mix-blend-mode",

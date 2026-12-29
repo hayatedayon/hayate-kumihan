@@ -85,3 +85,42 @@ fn each_layer_has_its_own_place_and_tiling() {
         [[0, 0, 255], [0, 0, 255], [255, 0, 0], [255, 255, 255]]
     );
 }
+
+#[test]
+fn a_border_picture_takes_its_own_width_and_outset() {
+    let items = |declarations: &str| {
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let mut settings = LayoutSettings::default();
+        settings.font_family = engine
+            .load_user_font_bytes(include_bytes!(
+                "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+            ))
+            .expect("test font")
+            .families
+            .remove(0);
+        let css = format!("border:4px solid;border-image-source:url({RED});{declarations}");
+        let book = BookBuilder::new()
+            .chapter_html(
+                "chap1.xhtml",
+                format!("<html><body><div style=\"{css}\"><p>\u{672c}</p></div></body></html>"),
+            )
+            .build()
+            .unwrap();
+        let mut session = engine.session(book).unwrap();
+        let page = session.layout(&settings).unwrap().pages.remove(0);
+        let pictures: Vec<_> = page.images().map(|image| image.rect()).collect();
+        let left = pictures.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+        let top = pictures.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+        let corner = pictures[0];
+        (left, top, corner.width, corner.height)
+    };
+    // Without them the picture lies on the border itself.
+    let (left, top, width, height) = items("");
+    assert_eq!((width, height), (4.0, 4.0));
+    let wide = items("border-image-width:3 10px");
+    assert_eq!(wide, (left, top, 10.0, 12.0));
+    let out = items("border-image-outset:2px 2");
+    assert_eq!(out, (left - 8.0, top - 2.0, 4.0, 4.0));
+    let short = items(&format!("border-image:url({RED}) 30% / 6px / 1px"));
+    assert_eq!(short, (left - 1.0, top - 1.0, 6.0, 6.0));
+}

@@ -19,13 +19,13 @@ use crate::chapter_fonts::FontTable;
 use crate::color::Color;
 use crate::css::{
     unpack_indent, AlignItems, BackgroundPicture, BackgroundRepeat, BackgroundSize, BlendKeyword,
-    BorderImageRepeat, BoxAlign, BoxPosition, BoxSizing, CaptionSide, Clear, ComputedStyle,
-    DecorationStyle, Display, EdgeRules, ElementWritingMode, EmptyCells, FlexDirection, Float,
-    FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent, LineBreak,
-    LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext,
-    RubyMerge, RubyOverhang, SizeAdjust, StyleSheet, TableLayout, TextAlign, TextAutospace,
-    TextOrientation, TextOverflow, TextSpacingTrim, TextWrap, TrackSize, TransformFn,
-    AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
+    BorderImageRepeat, BorderImageSide, BoxAlign, BoxPosition, BoxSizing, CaptionSide, Clear,
+    ComputedStyle, DecorationStyle, Display, EdgeRules, ElementWritingMode, EmptyCells,
+    FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent,
+    LineBreak, LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity, Position,
+    ResolveContext, RubyMerge, RubyOverhang, SizeAdjust, StyleSheet, TableLayout, TextAlign,
+    TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim, TextWrap, TrackSize,
+    TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
 };
 use crate::display::BASELINE_RATIO;
 use crate::display::{
@@ -5305,6 +5305,62 @@ fn style_has_box(style: &ComputedStyle) -> bool {
         || style.height.is_some()
 }
 
+/// 枠の画像を置く矩形と、その中の枠の幅（上・右・下・左）。`image` は画像の大きさ。
+fn border_image_area(
+    style: &ComputedStyle,
+    (x, y, w, h): (f32, f32, f32, f32),
+    image: (f32, f32),
+) -> (Rect, [f32; 4]) {
+    let written = style.border_image_box.as_deref();
+    // 枠の倍数は、引いた枠の幅を掛ける。
+    let length = |side: BorderImageSide, at: usize, base: f32, natural: f32| {
+        match side {
+            BorderImageSide::Widths(n) => n * style.border_widths[at],
+            BorderImageSide::Px(px) => px,
+            BorderImageSide::Percent(pct) => base * pct / 100.0,
+            BorderImageSide::Auto => natural,
+        }
+        // 箱より大きく広げた値は、ページの外を描かせるだけになる。
+        .clamp(0.0, w.max(h))
+    };
+    let outset: [f32; 4] = written.and_then(|b| b.outset).map_or([0.0; 4], |sides| {
+        std::array::from_fn(|at| length(sides[at], at, 0.0, 0.0))
+    });
+    let area = Rect {
+        x: x - outset[3],
+        y: y - outset[0],
+        width: w + outset[1] + outset[3],
+        height: h + outset[0] + outset[2],
+    };
+    let mut widths: [f32; 4] = match written.and_then(|b| b.width) {
+        Some(sides) => std::array::from_fn(|at| {
+            let (base, image) = if at % 2 == 0 {
+                (area.height, image.1)
+            } else {
+                (area.width, image.0)
+            };
+            length(sides[at], at, base, style.border_image_slice[at] * image)
+        }),
+        // 幅を書かなければ枠の幅。枠も無い辺は、箱の 3 分の 1（32px まで）。
+        None => std::array::from_fn(|at| {
+            let side = if at % 2 == 0 { h } else { w };
+            if style.border_widths[at] > 0.0 {
+                style.border_widths[at]
+            } else {
+                (side / 3.0).min(32.0)
+            }
+        }),
+    };
+    if written.is_some_and(|b| b.width.is_some()) {
+        // 向かい合う辺が重なるときは、4 辺を同じ割合で縮める。
+        let fit = |room: f32, two: f32| if two > room { room / two } else { 1.0 };
+        let scale =
+            fit(area.width, widths[1] + widths[3]).min(fit(area.height, widths[0] + widths[2]));
+        widths = widths.map(|v| v * scale);
+    }
+    (area, widths)
+}
+
 /// 背景の 1 層で、箱に敷き詰める画像の上限。
 const MAX_BACKGROUND_TILES: usize = 4096;
 
@@ -5572,34 +5628,23 @@ fn paint_box(
     // widths, or a third of the smaller box side when no
     // border width is declared.
     if let Some(img) = border_image {
-        let bw = [
-            if style.border_widths[0] > 0.0 {
-                style.border_widths[0]
-            } else {
-                (h / 3.0).min(32.0)
-            },
-            if style.border_widths[1] > 0.0 {
-                style.border_widths[1]
-            } else {
-                (w / 3.0).min(32.0)
-            },
-            if style.border_widths[2] > 0.0 {
-                style.border_widths[2]
-            } else {
-                (h / 3.0).min(32.0)
-            },
-            if style.border_widths[3] > 0.0 {
-                style.border_widths[3]
-            } else {
-                (w / 3.0).min(32.0)
-            },
-        ];
         let (iw, ih) = (img.width() as f32, img.height() as f32);
         let sl = style.border_image_slice;
+        let (area, bw) = border_image_area(style, (x, y, w, h), (iw, ih));
         let src_x = [0.0, sl[3] * iw, iw - sl[1] * iw, iw];
         let src_y = [0.0, sl[0] * ih, ih - sl[2] * ih, ih];
-        let dst_x = [x, x + bw[3], x + w - bw[1], x + w];
-        let dst_y = [y, y + bw[0], y + h - bw[2], y + h];
+        let dst_x = [
+            area.x,
+            area.x + bw[3],
+            area.x + area.width - bw[1],
+            area.x + area.width,
+        ];
+        let dst_y = [
+            area.y,
+            area.y + bw[0],
+            area.y + area.height - bw[2],
+            area.y + area.height,
+        ];
         for row in 0..3 {
             for col in 0..3 {
                 if row == 1 && col == 1 {
