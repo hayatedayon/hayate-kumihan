@@ -23,7 +23,8 @@ use hayate_kumihan::{
     SearchOptions, SpeechOptions, SsmlOptions, TextRange, TocItem,
 };
 
-/// このスレッドで確保したバイト数を数える割り当て器。
+/// このスレッドで確保したバイト数を数える割り当て器。呼んだスレッドだけを数えるので、
+/// 組版に使う別のスレッドの確保は見ていない。
 struct Counting;
 
 thread_local! {
@@ -132,11 +133,12 @@ fn arguments(signature: &str) -> &str {
     signature
 }
 
-/// 公開 API の一覧にある、位置・範囲・番号を受け取る口の名前。
-fn entry_points() -> BTreeSet<String> {
+/// 公開 API の一覧にある口の名前。1 つ目は位置・範囲・番号を受け取る口、2 つ目は全部の口。
+fn entry_points() -> (BTreeSet<String>, BTreeSet<String>) {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/public-api.txt");
     let list = std::fs::read_to_string(path).expect("docs/public-api.txt");
     let mut found = BTreeSet::new();
+    let mut all = BTreeSet::new();
     let mut owner = String::new();
     for line in list.lines() {
         if line.starts_with("# hayate-kumihan-render") {
@@ -145,6 +147,7 @@ fn entry_points() -> BTreeSet<String> {
         let last = |path: &str| path.rsplit("::").next().unwrap_or(path).to_string();
         if let Some(method) = line.strip_prefix("    .") {
             if let Some((name, signature)) = method.split_once(":fn") {
+                all.insert(format!("{owner}.{name}"));
                 if takes_a_position(&owner, arguments(signature)) {
                     found.insert(format!("{owner}.{name}"));
                 }
@@ -153,6 +156,7 @@ fn entry_points() -> BTreeSet<String> {
             let mut parts = line.splitn(3, " | ");
             let name = last(parts.next().unwrap_or(""));
             if parts.next() == Some("function") {
+                all.insert(name.clone());
                 let signature = parts.next().unwrap_or("");
                 if takes_a_position("", arguments(signature)) {
                     found.insert(name.clone());
@@ -161,7 +165,7 @@ fn entry_points() -> BTreeSet<String> {
             owner = name;
         }
     }
-    found
+    (found, all)
 }
 
 fn two_chapters() -> Vec<u8> {
@@ -709,7 +713,16 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         }
     }
 
-    let wanted = entry_points();
+    let (wanted, all) = entry_points();
+    // 一覧の書き方が変わって拾えなくなると、呼び忘れに気づけない。
+    assert!(
+        wanted.len() >= 60,
+        "read only {} entry points",
+        wanted.len()
+    );
+    // 消えた口や書き間違いの名前を、呼んだことにしない。
+    let unknown: Vec<_> = seen.difference(&all).collect();
+    assert!(unknown.is_empty(), "not in the API list: {unknown:#?}");
     let missing: Vec<_> = wanted.difference(&seen).collect();
     assert!(missing.is_empty(), "not called here: {missing:#?}");
 }
