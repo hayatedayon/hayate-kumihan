@@ -187,7 +187,9 @@ impl<'a> Glyph<'a> {
     /// [`Glyph::paint_transform`] and [`Glyph::paint_bounds`] follow. The page
     /// is not changed, and neither are the [effects](Glyph::effects): a clip
     /// given in page coordinates ([`ClipPath::PageRect`](crate::ClipPath)) is
-    /// for the renderer to move.
+    /// for the renderer to move. Rectangles and images are moved with
+    /// [`RectPlacement::with_rect`] and [`ImagePlacement::with_rect`] on a
+    /// copy.
     #[must_use]
     pub fn translated(self, dx: f32, dy: f32) -> Self {
         Self {

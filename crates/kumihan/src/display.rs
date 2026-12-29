@@ -3519,6 +3519,9 @@ impl PaintMarks {
 
 /// The line drawn along the outline of a glyph (`-webkit-text-stroke`). Half
 /// of the width lies outside the outline; the joins are round.
+/// [`Fonts::glyph_stroke_image`](crate::Fonts::glyph_stroke_image) draws it.
+/// A renderer that strokes the outline itself puts the outline on the page
+/// first and strokes it there: the width is not in the outline's ems.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct TextStroke {
@@ -4781,7 +4784,13 @@ impl Transform {
     }
 }
 
-/// One `box-shadow` / `text-shadow` layer.
+/// One `box-shadow` / `text-shadow` layer. Lengths are in page units.
+///
+/// The shadow of a glyph is cast by its shape, the fill and the line, as if
+/// both were opaque: a see-through or transparent text colour does not make
+/// the shadow fainter. It is drawn under the item (an [`inset`](Shadow::inset)
+/// one over it). The `drop-shadow()` of a filter is different: it is cast by
+/// the picture as it was drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(
     clippy::exhaustive_structs,
@@ -4792,7 +4801,8 @@ pub struct Shadow {
     pub dx: f32,
     /// Vertical offset of the shadow.
     pub dy: f32,
-    /// Blur radius.
+    /// Blur radius, as in CSS: the standard deviation of the blur is half of
+    /// it.
     pub blur: f32,
     /// Spread radius (positive grows the shadow).
     pub spread: f32,

@@ -117,6 +117,10 @@ impl fmt::Debug for FontId {
 
 /// Flags that change how a glyph is drawn.
 ///
+/// What [`Fonts::glyph_image`], [`Fonts::glyph_outline`] and
+/// [`Fonts::glyph_paint`] give has the flags and the weight of the glyph in it
+/// already: a renderer that draws from them does not slant or embolden.
+///
 /// `bits()` can be stored and compared (`FAKE_ITALIC` is 1,
 /// `DISABLE_HINTING` is 2, `PIXEL_FONT` is 4).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
