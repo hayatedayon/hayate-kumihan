@@ -607,6 +607,8 @@ impl PaginationCache {
     /// when the readings of a `ruby` with several `rt` began to be set pair by pair
     /// (`ruby-merge`), and white space between the parts of a `ruby` stopped
     /// counting as one of its bases,
+    /// when a long reading over one character began to start in the middle of a line,
+    /// when the split reading of one character stopped leaving one letter on a line,
     /// when the side of a reading began to come from the style of the reading, and a
     /// reading over nothing but a `br` began to be shown,
     /// when the height of a line began to count how far the base of a ruby is raised

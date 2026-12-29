@@ -344,13 +344,16 @@ fn a_long_reading_over_one_of_several_characters_continues() {
             // 読みだけの行に置く幅の無い字は、描かない。
             let drawn = base.chars().count() + reading.chars().count();
             assert_eq!(cells.len(), drawn, "{label}");
-            // 1 つの親文字の読みと次の親文字の読みは、同じ行に混ざらない。
-            let line = |c: &Cell| (c.page, c.line);
-            let of = |ch| cells.iter().filter(move |c| c.reading && c.ch == ch);
-            assert!(
-                of('よ').all(|a| of('ら').all(|b| line(a) != line(b))),
-                "{label}"
-            );
+            // まとめた読みは、1 つの親文字の分と次の親文字の分が同じ行に混ざらない。組ごとに置く
+            // 読みは 1 字ずつのルビなので、次の組が行の途中から始まれば同じ行に並ぶ。
+            if !body.contains("</rt>字<rt>") {
+                let line = |c: &Cell| (c.page, c.line);
+                let of = |ch| cells.iter().filter(move |c| c.reading && c.ch == ch);
+                assert!(
+                    of('よ').all(|a| of('ら').all(|b| line(a) != line(b))),
+                    "{label}"
+                );
+            }
         }
     }
 }
@@ -704,5 +707,97 @@ fn a_remainder_does_not_hang_a_reading_past_the_line() {
             let cells = placed(&body, vertical, "長いルビが続く");
             assert_eq!(text_of(&cells, false), format!("{}後。", "字".repeat(base)));
         }
+    }
+}
+
+/// 行（縦組みは列）の順の、読みの字数と、親の字 `鐘` があるか。
+fn reading_lines(body: &str, vertical: bool) -> Vec<(usize, bool)> {
+    let cells = placed(body, vertical, "行の途中");
+    let mut lines: Vec<((usize, i32), usize, bool)> = Vec::new();
+    for c in cells.iter().filter(|c| c.ch == 'よ' || c.ch == '鐘') {
+        // 親の字と読みは、行をまたぐ向きの位置が違うので、読みの順にまとめる。
+        let key = (c.page, c.line);
+        if c.reading {
+            match lines.iter_mut().find(|l| l.0 == key) {
+                Some(line) => line.1 += 1,
+                None => lines.push((key, 1, false)),
+            }
+        }
+    }
+    let base = cells.iter().find(|c| c.ch == '鐘').unwrap();
+    // 読みは親の字の上（縦組みは右）に付くので、その側でいちばん近い行。
+    let near = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.0 .0 == base.page)
+        .map(|(i, l)| {
+            let side = l.0 .1 - base.line;
+            (i, if vertical { side } else { -side })
+        })
+        .filter(|&(_, d)| d >= 0)
+        .min_by_key(|&(_, d)| d);
+    if let Some((at, _)) = near {
+        lines[at].2 = true;
+    }
+    lines.into_iter().map(|l| (l.1, l.2)).collect()
+}
+
+/// 1 行は親の字 20 字（読み 40 字）。`filler` 字の後ろに、読み `reading` 字の 1 字のルビ。
+fn after(filler: usize, base: &str, reading: usize) -> String {
+    format!(
+        "<p>{}<ruby>{base}<rt>{}</rt></ruby>後</p>",
+        "山".repeat(filler),
+        "よ".repeat(reading)
+    )
+}
+
+#[test]
+fn a_reading_longer_than_a_line_starts_mid_line_past_four_characters() {
+    for vertical in [false, true] {
+        let lines = |filler, reading| reading_lines(&after(filler, "鐘", reading), vertical);
+        // 残り 5 字分: その行から分ける。
+        assert_eq!(lines(15, 100)[0], (10, true), "{vertical}");
+        // 残りがちょうど 4 字分: 次の行へ送る。
+        assert_eq!(lines(16, 100)[0], (40, true), "{vertical}");
+    }
+}
+
+#[test]
+fn a_reading_that_fits_a_line_starts_mid_line_only_past_half_a_line() {
+    for vertical in [false, true] {
+        let lines = |filler| reading_lines(&after(filler, "鐘", 30), vertical);
+        // 残り 11 字分は行の半分を超える。
+        assert_eq!(lines(9), [(22, true), (8, false)], "{vertical}");
+        // 残りがちょうど半分なら、分けずに次の行へ送る。
+        assert_eq!(lines(10), [(30, true)], "{vertical}");
+    }
+}
+
+#[test]
+fn a_split_reading_leaves_no_single_character_alone() {
+    for vertical in [false, true] {
+        let lines = |filler, reading| {
+            reading_lines(&after(filler, "鐘", reading), vertical)
+                .iter()
+                .map(|l| l.0)
+                .collect::<Vec<_>>()
+        };
+        // 行の頭から、行の途中から、続きの行のどれでも、1 字だけは残さない。
+        assert_eq!(lines(0, 41), [39, 2], "{vertical}");
+        assert_eq!(lines(9, 23), [21, 2], "{vertical}");
+        assert_eq!(lines(15, 51), [10, 39, 2], "{vertical}");
+    }
+}
+
+/// 親の字が 2 字以上のルビは、親の字を分ける今の形のまま。
+#[test]
+fn a_ruby_over_two_characters_is_not_affected_by_the_single_character_rule() {
+    for vertical in [false, true] {
+        let cells = placed(&after(15, "鐘楼", 100), vertical, "2 字");
+        let base: Vec<_> = cells
+            .iter()
+            .filter(|c| !c.reading && (c.ch == '鐘' || c.ch == '楼'))
+            .collect();
+        assert_eq!(base.len(), 2, "{vertical}");
     }
 }

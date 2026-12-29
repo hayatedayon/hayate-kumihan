@@ -4174,6 +4174,18 @@ fn cut_reading(
             }
         }
         if reading && width + cluster > room {
+            // 後ろの行に読みが 1 字だけ残るなら、前の行からもう 1 まとまり送る。
+            // 親の字が 2 字以上のルビは、親の字の分け目が先に決まるので、そのまま。
+            if base.len() == 1 && drawn_count(&rt[rt_end..end]) == 1 {
+                let mut last = rt_end - 1;
+                while last > at.rt_at && in_cluster(rt, last) {
+                    last -= 1;
+                }
+                let moved = drawn_count(&rt[last..rt_end]);
+                if rt_count - at.rt_count >= moved + 2 {
+                    (rt_end, rt_count) = (last, rt_count - moved);
+                }
+            }
             return RubyCut::At {
                 len,
                 rt_end,
@@ -4197,6 +4209,11 @@ fn cut_reading(
         fits: span <= room && width <= room,
         owed: 0,
     }
+}
+
+/// 前進幅のある字形の数。
+fn drawn_count(glyphs: &[Glyph]) -> usize {
+    glyphs.iter().filter(|g| g.advance > 0.0).count()
 }
 
 /// ルビを親の字のまとまりごとに分けたときの、いちばん広い幅。
@@ -12196,7 +12213,7 @@ impl<'a> LineBreaker<'a> {
         let Item::Ruby { base, rt, hang, .. } = item else {
             return None;
         };
-        if !first || base.len() + rt.len() < 2 {
+        if base.len() + rt.len() < 2 || (!first && !self.splits_mid_line(item, room)) {
             return None;
         }
         let at = RubyAt {
@@ -12213,9 +12230,30 @@ impl<'a> LineBreaker<'a> {
                 rt_count,
                 owed,
                 ..
-            } => Some((at, len, rt_end, rt_count, owed)),
-            RubyCut::Whole => None,
+                // 行の途中から分けるときは、どちらの行にも読みが 2 字以上。
+            } if first || (rt_count >= 2 && drawn_count(&rt[rt_end..]) >= 2) => {
+                Some((at, len, rt_end, rt_count, owed))
+            }
+            _ => None,
         }
+    }
+
+    /// 行の残り `room` に入らないルビを、次の行へ送らずにこの行から分けるか。親の字が 1 字で
+    /// 読みの方が長いルビだけで、残りが親の字の 4 字分を超えるとき。送れば次の行に分けずに
+    /// 収まるなら、残りが行の半分も超えるときだけ分ける。
+    fn splits_mid_line(&self, item: &Item, room: f32) -> bool {
+        let Item::Ruby { base, rt, .. } = item else {
+            return false;
+        };
+        let [only] = base.as_slice() else {
+            return false;
+        };
+        let reading: f32 = rt.iter().map(|g| g.advance).sum();
+        // 次の行は、この行の字下げが無い長さと見る。
+        let next = self.max_len + self.line_indent;
+        reading > only.advance
+            && room > 4.0 * only.font_size
+            && (item.advance() > next || room > self.max_len / 2.0)
     }
 
     /// 次の項目のルビを取り出し、この行の分だけ置く。
