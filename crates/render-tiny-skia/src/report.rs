@@ -129,8 +129,8 @@ impl RenderOptions {
     /// [`MAX_EFFECT_BUDGET`](Self::MAX_EFFECT_BUDGET) is taken as that, and
     /// `0` drops every effect.
     ///
-    /// The budget also bounds the memory of the layers of groups of items: a
-    /// page's take some 4 to 16 bytes for each pixel of it.
+    /// The budget also bounds the memory of the layers of groups of items:
+    /// those of one page take at most about 16 bytes for each pixel of it.
     ///
     /// The unit is layer pixels times passes, as
     /// [the renderer counts them](crate::Renderer#limits-on-effects). An item

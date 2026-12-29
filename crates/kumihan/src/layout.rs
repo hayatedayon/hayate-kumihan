@@ -1304,6 +1304,7 @@ fn stack_boxes(page: &mut Page, boxes: &[PlacedBox]) {
     let boxes = &parts[..];
     let mut order: Vec<&PlacedBox> = boxes.iter().collect();
     order.sort_by(|a, b| a.stack.cmp(&b.stack));
+    debug_assert!(!page.has_layers(), "moving items would tear layers apart");
     let mut old: Vec<Option<DisplayItem>> = std::mem::take(&mut page.items)
         .into_iter()
         .map(Some)
@@ -5765,6 +5766,7 @@ const PAPER_FLOW: f32 = 1_000_000.0;
 fn open_svg_pictures(pages: &mut [Page], opened: &[(crate::ImageId, Vec<SvgPicture>)]) {
     let mut decoded: HashMap<*const Vec<u8>, Option<ImageHandle>> = HashMap::new();
     for page in pages.iter_mut().filter(|_| !opened.is_empty()) {
+        debug_assert!(!page.has_layers(), "new items would be outside layers");
         let items = std::mem::take(&mut page.items);
         for item in items {
             let DisplayItem::Image(placed) = &item else {
@@ -6554,6 +6556,7 @@ fn paint_as_positioned(page: &mut Page, from: PlacedFrom, z_index: i32) {
 /// その字を指すリンクの範囲もずらす。
 fn insert_behind(page: &mut Page, from: PlacedFrom, rects: Vec<DisplayItem>) {
     let added = item_number(rects.len());
+    debug_assert!(!page.has_layers(), "the ranges of layers are not moved");
     page.items.splice(from.items..from.items, rects);
     for link in &mut page.links[from.links..] {
         link.glyphs.start += added;
@@ -15602,6 +15605,7 @@ fn keep_within_ceilings(
         if keep == 0 {
             let first = &mut pages[0];
             let (items, lines) = first.fitting(item_ceiling);
+            debug_assert!(!first.has_layers(), "the ranges of layers are not cut");
             first.items.truncate(items);
             first.lines.truncate(lines);
             // 落とした字のリンクは、矩形を残さない。

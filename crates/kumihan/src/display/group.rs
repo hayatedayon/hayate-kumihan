@@ -224,6 +224,34 @@ pub(super) fn inserted(groups: &mut Groups, at: usize) {
     }
 }
 
+/// どのまとまりにも入らない項目を、番号 `at` の項目の下に差し込む前に呼び、差し込む番号を返す。
+/// その項目がまとまりの中にあれば、いちばん外のまとまりの前になる。
+pub(super) fn inserted_outside(groups: &mut Groups, at: usize) -> usize {
+    let Some(table) = groups else {
+        return at;
+    };
+    let here = u32::try_from(at).unwrap_or(u32::MAX);
+    let start = table
+        .iter()
+        .filter(|g| g.items.contains(&here))
+        .map(|g| g.items.start)
+        .min()
+        .unwrap_or(here);
+    for group in table.iter_mut() {
+        if group.items.start >= start {
+            group.items = group.items.start + 1..group.items.end + 1;
+        }
+    }
+    start as usize
+}
+
+/// 先頭に項目を 1 つ足す前に呼ぶ。その項目はどのまとまりにも入らない。
+pub(super) fn shift_all(groups: &mut Groups) {
+    for group in groups.iter_mut().flat_map(|table| table.iter_mut()) {
+        group.items = group.items.start + 1..group.items.end + 1;
+    }
+}
+
 /// `other` のまとまりを、項目を `offset` 個持つページの後ろに足す。
 pub(super) fn append(groups: &mut Groups, other: Groups, offset: usize) {
     let Some(other) = other else {
@@ -245,6 +273,8 @@ pub(super) fn place(groups: &mut Groups, from: usize, scale: f32, dx: f32, dy: f
     };
     for group in table.iter_mut() {
         if (group.items.start as usize) < from {
+            // ずらす所をまたぐまとまりは、枠をどちらに合わせるか決まらない。
+            debug_assert!(group.items.end as usize <= from);
             continue;
         }
         let f = group.frame;
@@ -421,5 +451,39 @@ mod tests {
         assert!(ranges.contains(&(1..4)), "{ranges:?}");
         assert!(ranges.contains(&(1..3)), "{ranges:?}");
         assert!(ranges.contains(&(0..1)), "{ranges:?}");
+    }
+
+    #[test]
+    fn an_item_laid_under_the_page_stays_out_of_its_groups() {
+        let mut groups = None;
+        let frame = Rect::new(0.0, 0.0, 1.0, 1.0);
+        add(&mut groups, 2, 0..2, frame, None, GroupEffects::default()).unwrap();
+        shift_all(&mut groups);
+        let ranges: Vec<_> = groups
+            .iter()
+            .flat_map(|t| t.iter())
+            .map(|g| g.items.clone())
+            .collect();
+        assert_eq!(ranges.first(), Some(&(1..3)));
+        assert_eq!(ranges.len(), 1);
+    }
+
+    #[test]
+    fn an_item_put_outside_goes_before_the_outermost_group() {
+        let mut groups = None;
+        let frame = Rect::new(0.0, 0.0, 1.0, 1.0);
+        for range in [1..4, 2..3] {
+            add(&mut groups, 5, range, frame, None, GroupEffects::default()).unwrap();
+        }
+        assert_eq!(inserted_outside(&mut groups, 2), 1);
+        let starts: Vec<_> = groups
+            .iter()
+            .flat_map(|t| t.iter())
+            .map(|g| g.items.start)
+            .collect();
+        assert_eq!(starts, [2, 3]);
+        // 末尾と、まとまりの外の番号はそのまま。
+        assert_eq!(inserted_outside(&mut groups, 6), 6);
+        assert_eq!(inserted_outside(&mut groups, 0), 0);
     }
 }

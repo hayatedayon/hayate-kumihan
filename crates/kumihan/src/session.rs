@@ -736,7 +736,7 @@ fn clip_to_paper(page: &mut Page, paper: Rect) {
     const SLACK: f32 = 0.5;
     let right = paper.x + paper.width;
     let bottom = paper.y + paper.height;
-    page.items.retain_mut(|item| {
+    page.retain_items_mut(|item| {
         let r = drawn_area(item);
         // 全部が紙の外に描かれる項目は、見えないので落とす（選択と検索の矩形もこの項目から作る）。
         if !(r.x < right && r.y < bottom && r.x + r.width > paper.x && r.y + r.height > paper.y) {
@@ -2161,8 +2161,7 @@ impl BookSession {
                         first.ligatures = None;
                         page.append_spread_page(first);
                     } else {
-                        page.items.extend(first.items);
-                        page.links.extend(first.links);
+                        page.append_items(first);
                     }
                 }
                 continue;
@@ -2210,7 +2209,7 @@ impl BookSession {
             ground.z_index = i32::MIN / 2;
             clip_to_paper(&mut first, paper);
             // 地もこのページの物なので、ページの項目の先頭に置いてから合わせる。
-            first.items.insert(0, DisplayItem::Rect(ground));
+            first.lay_under(DisplayItem::Rect(ground));
             // 合成したページの向きは、最初の字のページの向き。字の向きは行の箱が持つ。
             if done == 0 {
                 page.vertical = first.vertical;

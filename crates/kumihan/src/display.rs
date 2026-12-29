@@ -1078,16 +1078,38 @@ impl Page {
             self.items.retain(keep);
             return;
         }
+        self.retain_items_mut(|item| keep(item));
+    }
+
+    /// 項目を順に直し、`keep` が偽を返した物を消して、まとまりの番号を詰める。
+    pub(crate) fn retain_items_mut(&mut self, mut keep: impl FnMut(&mut DisplayItem) -> bool) {
+        if self.groups.is_none() {
+            self.items.retain_mut(keep);
+            return;
+        }
         let mut kept = Vec::with_capacity(self.items.len() + 1);
         kept.push(0u32);
         let mut count = 0u32;
-        self.items.retain(|item| {
+        self.items.retain_mut(|item| {
             let keeps = keep(item);
             count += u32::from(keeps);
             kept.push(count);
             keeps
         });
         group::renumber(&mut self.groups, &kept);
+    }
+
+    /// `other` の項目とまとまりとリンクだけを、後ろに足す（行と合字の表は足さない）。
+    pub(crate) fn append_items(&mut self, other: Page) {
+        group::append(&mut self.groups, other.groups, self.items.len());
+        self.items.extend(other.items);
+        self.links.extend(other.links);
+    }
+
+    /// `item` をすべての項目の下に敷く。どのまとまりにも入らない。
+    pub(crate) fn lay_under(&mut self, item: DisplayItem) {
+        group::shift_all(&mut self.groups);
+        self.items.insert(0, item);
     }
 
     /// Put the items `range` (counted one by one, each glyph as one) in a
@@ -2632,18 +2654,28 @@ impl Page {
                 }
                 found.map(|(index, _)| index)
             };
-            let index = covering(range)
-                .or_else(|| range.and_then(|_| covering(None)))
-                .or_else(|| {
-                    self.items
-                        .iter()
-                        .position(|item| matches!(item, DisplayItem::Glyph(_)))
-                })
-                .unwrap_or(self.items.len());
-            if let Some(DisplayItem::Glyph(glyph)) = self.items.get(index) {
+            let covered = covering(range).or_else(|| range.and_then(|_| covering(None)));
+            // 覆う字が無ければ、最初の字の下に敷く。
+            let glyph = covered.or_else(|| {
+                self.items
+                    .iter()
+                    .position(|item| matches!(item, DisplayItem::Glyph(_)))
+            });
+            if let Some(DisplayItem::Glyph(glyph)) = glyph.and_then(|i| self.items.get(i)) {
                 rect.z_index = glyph.z_index;
             }
-            group::inserted(&mut self.groups, index);
+            // 覆う字の下に敷く矩形は、その字と同じまとまりに入る。覆う字の無い矩形は、
+            // どのまとまりにも入れない。
+            let index = match covered {
+                Some(index) => {
+                    group::inserted(&mut self.groups, index);
+                    index
+                }
+                None => {
+                    let index = glyph.unwrap_or(self.items.len());
+                    group::inserted_outside(&mut self.groups, index)
+                }
+            };
             self.items.insert(index, DisplayItem::Rect(rect));
         }
     }
@@ -2691,6 +2723,8 @@ impl Page {
     /// The links are ordered the same way, the topmost last. The engine
     /// calls this once on every page it hands out, after the page is composed.
     pub(crate) fn sort_by_paint_order(&mut self) {
+        // 組版がまとまりを出すようになったら、まとまりを 1 つの物として並べる。
+        debug_assert!(self.groups.is_none(), "sorting would tear layers apart");
         if !self
             .items
             .windows(2)
