@@ -1010,6 +1010,11 @@ pub struct OpenOptions {
     /// go past it is not used, and the book says so in
     /// [`Book::warnings`]. An EPUB counts its fonts in the order of its
     /// manifest, every other format in the order of their names.
+    ///
+    /// The fonts a book's CSS names are counted a second time, by the size they
+    /// expand to as their headers state it, in the order they are registered.
+    /// Their total may reach twice the lowered cap, or 256 MiB where this is
+    /// not lowered.
     pub max_total_font_bytes: Option<u64>,
     /// The largest cover image [`open_info`](OpenOptions::open_info) reads, at
     /// most 16 MiB, which is what `None` (the default) keeps. A larger cover is
