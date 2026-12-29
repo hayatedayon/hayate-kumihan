@@ -61,6 +61,18 @@ pub(crate) fn image_url(value: &str) -> Option<String> {
     }
 }
 
+/// 値の中の `image-set()` に、勾配の関数があるか。閉じていない物は、後ろの全部を中と数える。
+pub(super) fn holds_gradient(value: &str) -> bool {
+    value
+        .match_indices('(')
+        .filter(|&(at, _)| opens_image_set(&value.as_bytes()[..at]))
+        .any(|(at, _)| {
+            let inner = &value[at + 1..];
+            let end = find_at_top(inner, ')').unwrap_or(inner.len());
+            inner[..end].to_ascii_lowercase().contains("gradient(")
+        })
+}
+
 /// 値に、書き方の誤った `image-set()` があるか。閉じていない物は数えない。
 pub(super) fn has_invalid_image_set(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -168,11 +180,15 @@ fn candidate(option: &str) -> Result<Option<(String, f64)>, Invalid> {
             + 2;
         (Some(super::unquote_pub(&option[..end])), &option[end..])
     } else {
-        // 勾配などの、描けないが画像ではある関数は飛ばす。
+        // 勾配などの、描けないが画像ではある関数は飛ばす。前置きの付いた名前も同じ。
         let (name, body) = option.split_once('(').ok_or(Invalid)?;
         let name = name.to_ascii_lowercase();
-        if !(name.ends_with("gradient")
-            || matches!(&*name, "cross-fade" | "element" | "image" | "paint"))
+        let plain = name
+            .strip_prefix("-webkit-")
+            .or_else(|| name.strip_prefix("-moz-"))
+            .unwrap_or(&name);
+        if !(plain.ends_with("gradient")
+            || matches!(plain, "cross-fade" | "element" | "image" | "paint" | "src"))
         {
             return Err(Invalid);
         }
@@ -193,8 +209,11 @@ fn candidate(option: &str) -> Result<Option<(String, f64)>, Invalid> {
             rest = &body[end + 1..];
             continue;
         }
-        // `calc()` の解像度は計算しない。その候補を飛ばす。
-        if let Some(body) = after_ignoring_case(rest, "calc(") {
+        // `calc()` などの式の解像度は計算しない。その候補を飛ばす。
+        if let Some(body) = ["calc(", "min(", "max(", "clamp("]
+            .iter()
+            .find_map(|head| after_ignoring_case(rest, head))
+        {
             let end = find_at_top(body, ')').ok_or(Invalid)?;
             usable = false;
             rest = &body[end + 1..];

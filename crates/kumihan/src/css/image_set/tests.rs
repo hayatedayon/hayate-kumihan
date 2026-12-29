@@ -96,6 +96,9 @@ fn a_misspelled_image_set_is_invalid_as_a_whole() {
         "image-set('a.png' 1x, 'b.png' calc(2x), linear-gradient(red, blue) 2x)",
         "\"image-set('a.png' 0x)\"",
         "url(a.png) image-set('b.png' 2x)",
+        "image-set(src('a.png') 1x, 'b.png' 2x)",
+        "image-set(-webkit-cross-fade(url(a.png), url(b.png), 50%) 1x, -moz-element(#e) 2x)",
+        "image-set('a.png' min(1x, 2x), 'b.png' max(1x, 2x), 'c.png' clamp(1x, 2x, 3x))",
     ] {
         assert!(!has_invalid_image_set(value), "{value}");
     }
@@ -231,6 +234,13 @@ fn a_gradient_in_an_image_set_is_not_drawn() {
         assert_eq!(images, [8], "{property}");
         assert!(!gradient, "{property}");
     }
+    // 一括指定で、層の頭でない所に書いても同じ。
+    let (images, gradient) = drawn(
+        body,
+        &format!(".b {{ {box_}; background: no-repeat {set} }}"),
+    );
+    assert_eq!(images, [8]);
+    assert!(!gradient);
     let (_, gradient) = drawn(
         body,
         &format!(".b {{ {box_}; background: {set}, linear-gradient(red, blue) }}"),
@@ -250,4 +260,12 @@ fn a_misspelled_image_set_leaves_the_declaration_before_it() {
         ),
     );
     assert_eq!(images, [8]);
+}
+
+#[test]
+fn a_declaration_with_a_variable_is_left_for_where_it_is_applied() {
+    for value in ["image-set(var(--a) 1x)", "image-set(VAR(--a) 1x)"] {
+        let decls = crate::css::parse_decls(&format!("background-image: {value}"));
+        assert_eq!(decls.len(), 1, "{value}");
+    }
 }

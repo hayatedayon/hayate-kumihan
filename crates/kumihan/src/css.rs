@@ -7470,7 +7470,7 @@ fn parse_decls(body: &str) -> Vec<(String, String, bool)> {
         // 所で読む。
         let invalid = !prop.starts_with("--")
             && value.contains('(')
-            && !value.contains("var(")
+            && !ascii_lower(&value).contains("var(")
             && image_set::has_invalid_image_set(&value);
         if !prop.is_empty() && !invalid {
             decls.push((prop, value, important));
@@ -11345,15 +11345,11 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
     if !ascii_lower(v).contains("image-set(") {
         return Some(found);
     }
-    // `image-set()` の層の勾配は候補なので、描かない。
-    split_top_level(v, ',').iter().find_map(|layer| {
-        let layer = layer.trim_start();
-        let lower = ascii_lower(layer);
-        if lower.starts_with("image-set(") || lower.starts_with("-webkit-image-set(") {
-            return None;
-        }
-        parse_layer_gradient(layer, em, ctx)
-    })
+    // `image-set()` の中の勾配は候補なので、その層では描かない。
+    split_top_level(v, ',')
+        .iter()
+        .filter(|layer| !image_set::holds_gradient(layer))
+        .find_map(|layer| parse_layer_gradient(layer.trim_start(), em, ctx))
 }
 
 fn parse_layer_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
