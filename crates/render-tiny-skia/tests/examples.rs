@@ -7,8 +7,14 @@
 mod book_info;
 #[path = "../examples/export_svg.rs"]
 mod export_svg;
+#[path = "../examples/extract_text.rs"]
+mod extract_text;
+#[path = "../examples/fixed_layout.rs"]
+mod fixed_layout;
 #[path = "../examples/html_card.rs"]
 mod html_card;
+#[path = "../examples/library_scan.rs"]
+mod library_scan;
 #[path = "../examples/navigate.rs"]
 mod navigate;
 #[path = "../examples/read_aloud.rs"]
@@ -19,6 +25,8 @@ mod reading_app;
 mod render_page;
 #[path = "../examples/search_and_select.rs"]
 mod search_and_select;
+#[path = "../examples/selection.rs"]
+mod selection;
 
 use std::path::PathBuf;
 
@@ -62,6 +70,10 @@ fn examples_run_with_the_test_font() {
     example!(navigate, ["toc.png"]);
     example!(book_info, ["cover.png"]);
     example!(read_aloud, ["aloud-1.png"]);
+    example!(selection, ["selected.png"]);
+    example!(fixed_layout, ["spread.png", "spread-typeset.png"]);
+    example!(extract_text, [] as [&str; 0]);
+    example!(library_scan, ["sample.epub.cover.png"]);
     std::fs::remove_dir_all(&out).unwrap();
 }
 

@@ -4,8 +4,7 @@
 
 pub mod sample;
 
-use hayate_kumihan::display::LinkTarget;
-use hayate_kumihan::notes;
+use hayate_kumihan::{notes, LinkAction};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use sample::{Args, Result};
 
@@ -28,14 +27,15 @@ pub fn run(args: &Args) -> Result<()> {
     }
 
     // ページの上のリンク。画面を触った点からは `Page::link_at_point` で引く。
+    // `link_action` は、注を開く・飛ぶ・外へ出る、のどれにするかまで決めて返す。
     for link in pages.iter().flat_map(|page| page.links()) {
-        match link.target() {
-            LinkTarget::Internal { href, .. } => {
-                let position = session.book().link_position(link.target())?;
-                let page = position.and_then(|at| at.position.page_in(&pages));
-                println!("link {href} -> page {:?}", page.map(|p| p + 1));
+        match session.book().link_action(link.target())? {
+            LinkAction::Note(note) => println!("show a note: {}", note.text),
+            LinkAction::Jump(at) => {
+                let page = at.position.page_in(&pages);
+                println!("jump -> page {:?}", page.map(|p| p + 1));
             }
-            LinkTarget::External { href } => println!("link {href}"),
+            LinkAction::External(href) => println!("open {href}"),
             _ => {}
         }
     }

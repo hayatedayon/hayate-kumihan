@@ -83,8 +83,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `LayoutSettings` の長さはどの画面でも CSS の px のままで、画素の多い画面では、この倍率だけを上げて、設定の長さには掛けません。
 
 使い方ごとの見本は `crates/render-tiny-skia/examples/` に置いてあり、たとえば `cargo run -p hayate-kumihan-render-tiny-skia --example render_page` で実行できます。
-見本のプログラムは 7 つで、横組みと縦組みの描画は `render_page`、ページ送りと読んでいる位置の保存は `reading_app`、検索と範囲の選択は `search_and_select`、目次・リンク・注は `navigate`、書誌と表紙は `book_info`、読み上げは `read_aloud`、SVG への書き出しは `export_svg` です。
-どの見本も引数が無ければ自分で組み立てた短い本を使い、`--` の後に EPUB などの本のファイルを指定するとその本で動きます。
+見本のプログラムのうち本を読むものは 11 あり、横組みと縦組みの描画は `render_page`、ページ送りと読んでいる位置の保存は `reading_app`、検索と範囲の選択は `search_and_select`、画面の点から語や文を選ぶ操作は `selection`、目次・リンク・注は `navigate`、書誌と表紙は `book_info`、フォルダの本をまとめて調べる処理は `library_scan`、本の文字の取り出しは `extract_text`、固定レイアウトの本の表示は `fixed_layout`、読み上げは `read_aloud`、SVG への書き出しは `export_svg` です。
+これらは引数が無ければ自分で組み立てた短い本を使い、`--` の後に EPUB などの本のファイル（`library_scan` は本のあるフォルダ）を指定するとその本で動きます。
+本を使わず HTML や文字列を 1 枚の絵にする見本は `html_card` で、`--` の後に字体のファイルを指定します。
 
 既定の設定は、ページが 600×800、字の大きさが 21、余白の指定はありません。指定が無い辺は本の `@page` の余白で組み、本にも無ければ 45 にします。`LayoutSettings::margin` や辺ごとの欄で指定した余白は、`@page` より優先します。`page` プロパティと名前付きの `@page`、`:first` で指定した余白にも対応します。`:left` と `:right` は、`LayoutSettings::first_page_side` で章の 1 ページ目の側を指定したときに効きます。見開きの綴じ側だけを広げるときは、左右の余白を広げて組み、`Page::translate` で外側へ寄せます。
 `LayoutSettings` は欄への代入のほか `with_*` の関数をつないで組み立てられ、範囲の外の値が実際にいくつで使われるかは `normalized` で分かります。

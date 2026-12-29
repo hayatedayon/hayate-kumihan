@@ -56,7 +56,8 @@ impl Canvas {
                 Item::Rect(rect) => canvas.fill(rect.rect(), rect.color()),
                 Item::Image(image) => {
                     let to = image.rect();
-                    let source = image.image().decode()?;
+                    // Pictures far larger than the page are decoded smaller.
+                    let source = image.image().decode_scaled(width as u32, height as u32)?;
                     // The crop is in pixels of the image, and the pixels decoded
                     // can be fewer (a heavy SVG).
                     let fx = source.width() as f32 / image.image().width() as f32;

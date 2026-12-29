@@ -63,6 +63,14 @@ pub fn run(args: &Args) -> Result<()> {
     let position = session.book().resolve_cfi(&saved)?;
     let pages = chapter_pages(&mut session, &larger, position.chapter_index)?;
     let index = position.page_in(&pages).ok_or("no page")?;
+    // 画面の下に出すページ番号。渡したページの並びの中での数。
+    if let Some(progress) = position.page_progress_in(&pages) {
+        println!(
+            "page {} of {} in this chapter",
+            progress.chapter_page_index + 1,
+            progress.chapter_total_pages
+        );
+    }
     args.save(&mut renderer, &pages[index], "larger.png")?;
     Ok(())
 }
