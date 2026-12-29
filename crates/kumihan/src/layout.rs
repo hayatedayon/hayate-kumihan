@@ -13636,6 +13636,11 @@ fn chapter_segments(
                                 #[cfg(all(feature = "svg", feature = "epub"))]
                                 let markup = anchored.clone().unwrap_or(markup);
                                 let mut texts = Vec::new();
+                                // 字の矩形は、`a` のある `svg` だけで集める。
+                                #[cfg(all(feature = "svg", feature = "epub"))]
+                                let wants_texts = anchored.is_some();
+                                #[cfg(not(all(feature = "svg", feature = "epub")))]
+                                let wants_texts = false;
                                 let handle = decode_inline_svg(
                                     markup,
                                     fonts,
@@ -13650,7 +13655,7 @@ fn chapter_segments(
                                         base: elems.base.as_deref(),
                                     },
                                     run.shared.paper.then_some(&mut pictures),
-                                    Some(&mut texts),
+                                    wants_texts.then_some(&mut texts),
                                 );
                                 #[cfg(all(feature = "svg", feature = "epub"))]
                                 if let Some(text) = anchored
