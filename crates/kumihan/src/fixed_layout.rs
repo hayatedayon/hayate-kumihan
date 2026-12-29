@@ -1207,6 +1207,56 @@ mod tests {
         assert_eq!(session.anchor_parses(), 1);
     }
 
+    /// 絵のページの口は、どの確かめの所でも取り消しに応じ、リンク先の章は読まない。
+    #[test]
+    #[cfg(all(feature = "epub", feature = "svg"))]
+    fn a_call_for_a_page_with_a_picture_can_be_cancelled() {
+        use crate::cancel::tests::cancelling_at;
+        let links: String = (0..5)
+            .map(|i| format!("<a href=\"c{i}.xhtml#a\"><rect width=\"10\" height=\"10\"/></a>"))
+            .collect();
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 140\">{links}</svg>"
+        );
+        let session = || {
+            let mut book = BookParts {
+                chapters: (0..5)
+                    .map(|i| chapter(&format!("c{i}.xhtml"), "<p id=\"a\">章</p>"))
+                    .collect(),
+                fixed_layout: true,
+                fixed_layout_pages: vec![fixed_page(0, None, Some(("p.svg", 100, 140)))],
+                ..BookParts::default()
+            };
+            book.insert_image("p.svg".to_string(), svg.clone().into_bytes());
+            let engine = crate::Engine::builder().system_fonts(false).build();
+            engine.session(book.into_book()).unwrap()
+        };
+        let run = |at: usize| {
+            let mut session = session();
+            let token = crate::CancelToken::new();
+            let (result, looks) = cancelling_at(at, || {
+                let control = crate::LayoutControl::new().cancel_token(&token);
+                session.fixed_layout_page_typeset_with(
+                    0,
+                    &crate::LayoutSettings::default(),
+                    control,
+                )
+            });
+            (
+                result.map(|_| ()).map_err(|e| e.kind()),
+                looks,
+                session.anchor_parses(),
+            )
+        };
+        let (whole, looks, parses) = run(usize::MAX);
+        assert_eq!((whole, parses), (Ok(()), 0));
+        assert!(looks > 0, "the call never looks at the token");
+        for at in 1..=looks {
+            let (stopped, _, _) = run(at);
+            assert_eq!(stopped, Err(crate::ErrorKind::Cancelled), "{at}");
+        }
+    }
+
     /// SVG のページ画像では、リンクの矩形は、描いた絵の中で図形の色がある所と重なる。
     #[test]
     #[cfg(all(feature = "epub", feature = "svg"))]

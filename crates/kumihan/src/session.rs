@@ -1972,13 +1972,17 @@ impl BookSession {
     ) -> Result<LaidPage> {
         control.check()?;
         let book = self.book.clone();
-        let (mut page, reads) = spread_page(
-            &book,
-            spread,
-            (viewport_width, viewport_height),
-            true,
-            settings.color_scheme,
-        )?;
+        // 絵の上のリンクを拾う段でも、取り消しを見る。
+        let (mut page, reads) = {
+            let _watch = crate::cancel::watch(control.token());
+            spread_page(
+                &book,
+                spread,
+                (viewport_width, viewport_height),
+                true,
+                settings.color_scheme,
+            )?
+        };
         let mut warnings = sheet_warnings(page.chapter_index, reads)?;
         let texts: Vec<_> = spread
             .placements
