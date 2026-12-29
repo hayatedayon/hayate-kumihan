@@ -6,8 +6,8 @@ mod common;
 mod items;
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::GlyphRole, formats::Format, search::search_book, speech::SpeechOptions, Book, Engine,
-    LayoutSettings, OpenOptions, SearchOptions,
+    display::GlyphRole, formats::Format, speech::SpeechOptions, Book, Engine, LayoutSettings,
+    OpenOptions, SearchOptions,
 };
 use items::flat;
 
@@ -165,7 +165,7 @@ fn two_readings_in_a_row_keep_their_order() {
         "漢字"
     );
     assert_eq!(
-        search_book(&book, "漢字", &SearchOptions::default())
+        book.search("漢字", &SearchOptions::default())
             .unwrap()
             .hits
             .len(),

@@ -206,6 +206,8 @@ Book | struct | {  ..private }
     .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
     .overlay_total_duration_ms:fn(self: &Self) -> u64
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
+    .search:fn(self: &Self, query: &str, options: &SearchOptions) -> Result<SearchResults>
+    .search_each:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
     .ssml:fn(self: &Self, options: &SsmlOptions) -> Result<Ssml>
     .ssml_with:fn(self: &Self, options: &SsmlOptions, cancel: &CancelToken) -> Result<Ssml>
@@ -291,14 +293,14 @@ BookSession | struct | {  ..private }
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
     .fonts:fn(self: &Self) -> &Fonts
     .layout:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Layout>
-    .search:fn(self: &mut Self, settings: &LayoutSettings, query: &str, options: &SearchOptions) -> Result<SearchResults>
-    .search_each:fn(self: &mut Self, settings: &LayoutSettings, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
+    .search:fn(self: &mut Self, query: &str, settings: &LayoutSettings, options: &SearchOptions) -> Result<SearchResults>
+    .search_each:fn(self: &mut Self, query: &str, settings: &LayoutSettings, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
     .speech_segments:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &SpeechOptions) -> Result<SpeechSegments>
     .chapter_ssml:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml>
     .ssml:fn(self: &mut Self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml>
     .ssml_with:fn(self: &mut Self, settings: &LayoutSettings, options: &SsmlOptions, control: LayoutControl<'_>) -> Result<Ssml>
-    .sentence_range_at:fn(self: &mut Self, settings: &LayoutSettings, position: BookPosition) -> Result<Option<ChapterRange>>
-    .word_range_at:fn(self: &mut Self, settings: &LayoutSettings, position: BookPosition) -> Result<Option<ChapterRange>>
+    .sentence_range_at:fn(self: &mut Self, position: BookPosition, settings: &LayoutSettings) -> Result<Option<ChapterRange>>
+    .word_range_at:fn(self: &mut Self, position: BookPosition, settings: &LayoutSettings) -> Result<Option<ChapterRange>>
     .accessibility_tree:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, options: &A11yOptions) -> Result<A11yTree>
     .layout_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
     .paginate:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Paginated>
@@ -1401,6 +1403,8 @@ book::Book | struct | {  ..private }
     .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
     .overlay_total_duration_ms:fn(self: &Self) -> u64
     .dictionary_context:fn(self: &Self, selection: ChapterRange, context_chars: usize) -> Result<Option<DictionaryContext>>
+    .search:fn(self: &Self, query: &str, options: &SearchOptions) -> Result<SearchResults>
+    .search_each:fn(self: &Self, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
     .sentence_range_at:fn(self: &Self, position: BookPosition) -> Result<Option<ChapterRange>>
     .ssml:fn(self: &Self, options: &SsmlOptions) -> Result<Ssml>
     .ssml_with:fn(self: &Self, options: &SsmlOptions, cancel: &CancelToken) -> Result<Ssml>
@@ -2185,8 +2189,6 @@ search::SearchSummary | struct [non_exhaustive] | { hits: usize, unread: Vec<Unr
 search::UnreadChapter | struct [non_exhaustive] | { chapter_index: usize, error: Error }
     traits: Clone, Debug, Eq, PartialEq
     auto: Send, Sync, Unpin
-search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<SearchResults>
-search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<SearchSummary>
 speech | mod | 
 speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq

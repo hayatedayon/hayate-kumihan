@@ -795,7 +795,6 @@ use {
         chapter_plain_text, parse_chapter, Block, ElemRef, Inline, InlineContext, ParsedChapter,
         SemanticEntry,
     },
-    search::{search_book, search_book_each},
     text_decode::decode_text_bytes,
 };
 
@@ -3441,27 +3440,28 @@ mod tests {
             "<html><body><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>を書いた。             次の行 へ続く。</p></body></html>",
         );
         assert_eq!(
-            search_book(&book, "かんじ", &SearchOptions::default())
+            book.search("かんじ", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits
                 .len(),
             0
         );
-        let hits = search_book(&book, "漢字", &SearchOptions::default())
+        let hits = book
+            .search("漢字", &SearchOptions::default())
             .unwrap_or_default()
             .hits;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].position().char_offset, CharOffset::new(2));
         // Query whitespace matches a whitespace run in the text.
         assert_eq!(
-            search_book(&book, "行 へ", &SearchOptions::default())
+            book.search("行 へ", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits
                 .len(),
             1
         );
         assert_eq!(
-            search_book(&book, "  ", &SearchOptions::default())
+            book.search("  ", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits
                 .len(),
@@ -3770,29 +3770,31 @@ mod tests {
     fn search_streams_and_stops_early() {
         let book = book_with("<html><body><p>海と海と海。</p></body></html>");
         let mut seen = Vec::new();
-        let delivered = search_book_each(&book, "海", &SearchOptions::default(), &mut |hit| {
-            seen.push(hit.position().char_offset);
-            seen.len() < 2
-        })
-        .unwrap();
+        let delivered = book
+            .search_each("海", &SearchOptions::default(), &mut |hit| {
+                seen.push(hit.position().char_offset);
+                seen.len() < 2
+            })
+            .unwrap();
         assert_eq!(delivered.hits, 2);
         assert_eq!(seen, vec![CharOffset::new(0), CharOffset::new(2)]);
         let opts = SearchOptions {
             max_hits: 1,
             ..Default::default()
         };
-        assert_eq!(search_book(&book, "海", &opts).unwrap().hits.len(), 1);
+        assert_eq!(book.search("海", &opts).unwrap().hits.len(), 1);
         let opts = SearchOptions {
             chapter_start: 1,
             ..Default::default()
         };
-        assert_eq!(search_book(&book, "海", &opts).unwrap().hits.len(), 0);
+        assert_eq!(book.search("海", &opts).unwrap().hits.len(), 0);
     }
 
     #[test]
     fn search_skips_soft_hyphens_and_the_hit_covers_them() {
         let book = book_with("<html><body><p>a regu\u{ad}lar\u{ad}ly set page</p></body></html>");
-        let hits = search_book(&book, "regularly", &SearchOptions::default())
+        let hits = book
+            .search("regularly", &SearchOptions::default())
             .unwrap()
             .hits;
         assert_eq!(hits.len(), 1);
@@ -3800,19 +3802,19 @@ mod tests {
         assert_eq!(hits[0].position().char_offset.get(), 2);
         assert_eq!(hits[0].range.len(), 11);
         // 語の端の soft hyphen は範囲に入れない。
-        let hits = search_book(&book, "regu", &SearchOptions::default())
-            .unwrap()
-            .hits;
+        let hits = book.search("regu", &SearchOptions::default()).unwrap().hits;
         assert_eq!(
             (hits[0].position().char_offset.get(), hits[0].range.len()),
             (2, 4)
         );
         // 写した文に soft hyphen が入っていても当たる。soft hyphen だけでは何も当たらない。
-        let hits = search_book(&book, "regu\u{ad}larly", &SearchOptions::default())
+        let hits = book
+            .search("regu\u{ad}larly", &SearchOptions::default())
             .unwrap()
             .hits;
         assert_eq!(hits.len(), 1);
-        assert!(search_book(&book, "\u{ad}", &SearchOptions::default())
+        assert!(book
+            .search("\u{ad}", &SearchOptions::default())
             .unwrap()
             .hits
             .is_empty());
@@ -3822,10 +3824,11 @@ mod tests {
         };
         #[cfg(feature = "regex")]
         {
-            let hits = search_book(&book, "reg\\w+y", &regex).unwrap().hits;
+            let hits = book.search("reg\\w+y", &regex).unwrap().hits;
             assert_eq!((hits.len(), hits[0].range.len()), (1, 11));
             // 式に書いた soft hyphen は、除いた後の本文には当たらない。
-            assert!(search_book(&book, "regu\u{ad}lar", &regex)
+            assert!(book
+                .search("regu\u{ad}lar", &regex)
                 .unwrap()
                 .hits
                 .is_empty());
@@ -3841,14 +3844,14 @@ mod tests {
         );
         // Default: case/width sensitive.
         assert_eq!(
-            search_book(&book, "abc", &SearchOptions::default())
+            book.search("abc", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits
                 .len(),
             1
         );
         assert_eq!(
-            search_book(&book, "ABC", &SearchOptions::default())
+            book.search("ABC", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits
                 .len(),
@@ -3859,15 +3862,15 @@ mod tests {
             case_sensitive: false,
             ..Default::default()
         };
-        assert_eq!(search_book(&book, "ABC", &opts).unwrap().hits.len(), 1);
+        assert_eq!(book.search("ABC", &opts).unwrap().hits.len(), 1);
         // Width normalization: both directions, kana dakuten.
         let opts = SearchOptions {
             normalize_width: true,
             ..Default::default()
         };
-        assert_eq!(search_book(&book, "ABC", &opts).unwrap().hits.len(), 1);
-        assert_eq!(search_book(&book, "ガンバル", &opts).unwrap().hits.len(), 2);
-        assert_eq!(search_book(&book, "ｶﾞﾝﾊﾞﾙ", &opts).unwrap().hits.len(), 2);
+        assert_eq!(book.search("ABC", &opts).unwrap().hits.len(), 1);
+        assert_eq!(book.search("ガンバル", &opts).unwrap().hits.len(), 2);
+        assert_eq!(book.search("ｶﾞﾝﾊﾞﾙ", &opts).unwrap().hits.len(), 2);
         // Both: fullwidth uppercase found by lowercase query.
         let opts = SearchOptions {
             case_sensitive: false,
@@ -3875,7 +3878,7 @@ mod tests {
             regex: false,
             ..Default::default()
         };
-        let hits = search_book(&book, "abc", &opts).unwrap().hits;
+        let hits = book.search("abc", &opts).unwrap().hits;
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].position().char_offset, CharOffset::new(0));
         assert_eq!(hits[0].range.len(), 3);
@@ -3892,16 +3895,16 @@ mod tests {
             regex: true,
             ..Default::default()
         };
-        let hits = search_book(&book, "第[0-9]+章", &opts).unwrap().hits;
+        let hits = book.search("第[0-9]+章", &opts).unwrap().hits;
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[1].range.len(), 4);
         // Invalid regex is an error, not a panic or empty result.
-        let error = search_book(&book, "(", &opts).unwrap_err();
+        let error = book.search("(", &opts).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidRegex);
         // 元の誤りは source に残る。
         assert!(std::error::Error::source(&error).is_some());
         // Empty regex matches are skipped.
-        assert_eq!(search_book(&book, "x*", &opts).unwrap().hits.len(), 0);
+        assert_eq!(book.search("x*", &opts).unwrap().hits.len(), 0);
     }
 
     #[cfg(not(feature = "regex"))]
@@ -3914,7 +3917,7 @@ mod tests {
             regex: true,
             ..Default::default()
         };
-        match search_book(&book, "第[0-9]+章", &opts) {
+        match book.search("第[0-9]+章", &opts) {
             Err(error) => {
                 assert_eq!(error.kind(), ErrorKind::InvalidRegex);
                 assert!(error.to_string().contains("`regex`"));
@@ -4361,9 +4364,7 @@ mod layout_tests {
                 .find(|g| g.ch == '後')
                 .unwrap();
             assert_eq!(after.char_offset, 5, "vertical={vertical}");
-            let hits = search_book(&book, "後の", &SearchOptions::default())
-                .unwrap()
-                .hits;
+            let hits = book.search("後の", &SearchOptions::default()).unwrap().hits;
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].position().char_offset, CharOffset::new(5));
             assert_eq!(
@@ -5876,9 +5877,7 @@ mod layout_tests {
         let at = BookPosition::new(0, CharOffset::new(offset));
         let cfi = book.cfi_for_position(at).unwrap().unwrap();
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), at);
-        let hits = crate::search::search_book(&book, "終章", &Default::default())
-            .unwrap()
-            .hits;
+        let hits = book.search("終章", &Default::default()).unwrap().hits;
         assert_eq!(hits.last().unwrap().position(), at);
         let pages = Engine::new()
             .session(book.clone())
@@ -5981,7 +5980,8 @@ mod layout_tests {
             vec!["<html><body><p>海が見えた。海が見えた。</p></body></html>"],
             true,
         );
-        let hits = search_book(&book, "海が見えた", &SearchOptions::default())
+        let hits = book
+            .search("海が見えた", &SearchOptions::default())
             .unwrap_or_default()
             .hits;
         assert_eq!(hits.len(), 2);
@@ -7833,7 +7833,8 @@ mod fuzz_tests {
                 .unwrap()
                 .pages;
             assert!(!pages.is_empty());
-            let _ = search_book(&book, "漢字", &SearchOptions::default())
+            let _ = book
+                .search("漢字", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits;
         }
@@ -8234,7 +8235,7 @@ mod security_tests {
         }
         .into_book();
         assert_eq!(
-            search_book(&book, "あ", &SearchOptions::default())
+            book.search("あ", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits
                 .len(),
@@ -8286,12 +8287,13 @@ mod linear_tests {
         assert!(!notes.is_empty());
         assert!(notes.iter().all(|p| p.chapter_index == 1));
         // Search covers the main flow only.
-        assert!(search_book(&book, "注釈", &SearchOptions::default())
+        assert!(book
+            .search("注釈", &SearchOptions::default())
             .unwrap_or_default()
             .hits
             .is_empty());
         assert_eq!(
-            search_book(&book, "本文", &SearchOptions::default())
+            book.search("本文", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits
                 .len(),
@@ -8427,20 +8429,21 @@ mod linear_tests {
             non_linear: NonLinear::InFlow,
             ..SearchOptions::default()
         };
-        assert!(search_book(&book, "注釈", &SearchOptions::default())
+        assert!(book
+            .search("注釈", &SearchOptions::default())
             .unwrap_or_default()
             .hits
             .is_empty());
-        let hits = search_book(&book, "注釈", &in_flow).unwrap().hits;
+        let hits = book.search("注釈", &in_flow).unwrap().hits;
         assert_eq!(hits.len(), 60);
         assert!(hits.iter().all(|h| h.position().chapter_index == 1));
         // Hits come in spine order across the whole book.
-        let all = search_book(&book, "です", &in_flow).unwrap().hits;
+        let all = book.search("です", &in_flow).unwrap().hits;
         let chapters: Vec<usize> = all.iter().map(|h| h.position().chapter_index).collect();
         assert!(chapters.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(all.len(), 240);
         assert_eq!(
-            search_book(&book, "です", &SearchOptions::default())
+            book.search("です", &SearchOptions::default())
                 .unwrap_or_default()
                 .hits
                 .len(),
@@ -8452,7 +8455,7 @@ mod linear_tests {
             chapter_end: Some(2),
             ..in_flow
         };
-        assert_eq!(search_book(&book, "です", &window).unwrap().hits.len(), 60);
+        assert_eq!(book.search("です", &window).unwrap().hits.len(), 60);
     }
 
     #[test]
@@ -9556,8 +9559,8 @@ mod coverage_tests {
         let _ = handle.plain_text();
         let _ = html::parse_blocks(&chapter.xhtml, &chapter.href);
         let _ = html::parse_chapter(&chapter.xhtml, &chapter.href);
-        let _ = search_book(&book, "本文", &options);
-        let _ = search_book(&book, "本.", &regex);
+        let _ = book.search("本文", &options);
+        let _ = book.search("本.", &regex);
         {
             assert!(footnotes(&book).is_err());
             assert!(note_references(&book).is_err());
@@ -9651,7 +9654,7 @@ mod coverage_tests {
             ("html/read.rs", "parse_chapter"),
             ("book.rs", "image_info"),
             ("book.rs", "image_infos"),
-            ("search.rs", "search_book"),
+            ("search.rs", "search"),
             ("notes.rs", "footnotes"),
             ("notes.rs", "note_references"),
             ("notes.rs", "footnote_for_href"),

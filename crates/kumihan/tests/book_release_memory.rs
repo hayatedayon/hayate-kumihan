@@ -77,7 +77,7 @@ fn releasing_memory_of_a_book_gives_back_what_it_read_and_keeps_the_results() {
     let want = format!("{:?}", session.layout(&settings).unwrap().pages);
     // 検索は、章の本文と隠れた字の範囲を覚える。
     let found = session
-        .search(&settings, "本文", &SearchOptions::default())
+        .search("本文", &settings, &SearchOptions::default())
         .unwrap();
     assert!(!found.hits.is_empty());
 
@@ -98,7 +98,7 @@ fn releasing_memory_of_a_book_gives_back_what_it_read_and_keeps_the_results() {
         want
     );
     let again = session
-        .search(&settings, "本文", &SearchOptions::default())
+        .search("本文", &settings, &SearchOptions::default())
         .unwrap();
     assert_eq!(format!("{again:?}"), format!("{found:?}"));
 }

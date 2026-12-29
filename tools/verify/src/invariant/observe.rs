@@ -6,7 +6,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use hayate_kumihan::display::{GlyphRole, Page};
-use hayate_kumihan::search::search_book;
 use hayate_kumihan::{Book, CharOffset, Engine, Format, OpenOptions};
 
 use super::Source;
@@ -230,7 +229,8 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     let mut search = Vec::new();
     let mut search_loose = Vec::new();
     for query in &queries {
-        let hits = search_book(&book, query, &Default::default())
+        let hits = book
+            .search(query, &Default::default())
             .map_err(|e| format!("検索: {e:?}"))?
             .hits;
         // 前後の文は字数で切るので、空白の数が変わると端がずれる。当たった章の並びだけを比べる。

@@ -251,9 +251,7 @@ fn ranges_of(book: &Book) -> String {
         assert!(ruby.range.range().end().get() <= len, "{ruby:?}");
         out += &format!("{ruby:?}\n");
     }
-    let hits = crate::search::search_book(book, "かな", &Default::default())
-        .unwrap()
-        .hits;
+    let hits = book.search("かな", &Default::default()).unwrap().hits;
     out += &format!("{hits:?}\n");
     for segment in book
         .chapter(0)

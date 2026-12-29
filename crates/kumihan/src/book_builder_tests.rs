@@ -328,9 +328,7 @@ fn positions_search_and_speech_work_on_a_built_book() {
         .toc_entry(TocItem::new("言葉", "b.xhtml#t"))
         .build()
         .unwrap();
-    let hits = crate::search_book(&book, "言葉", &Default::default())
-        .unwrap()
-        .hits;
+    let hits = book.search("言葉", &Default::default()).unwrap().hits;
     assert_eq!(hits.len(), 1);
     let found = hits[0].range;
     assert_eq!(found.chapter_index(), 1);
@@ -779,8 +777,8 @@ fn every_reader_of_a_chapter_reports_a_chapter_it_cannot_read() {
     let whole = book.ssml(&Default::default()).unwrap_err();
     assert_eq!(whole.chapter_index(), Some(0));
     assert_eq!(whole.kind(), crate::ErrorKind::Io);
-    assert!(session.sentence_range_at(&settings, start).is_err());
-    assert!(session.word_range_at(&settings, start).is_err());
+    assert!(session.sentence_range_at(start, &settings).is_err());
+    assert!(session.word_range_at(start, &settings).is_err());
 }
 
 #[test]
@@ -797,9 +795,7 @@ fn a_chapter_whose_reading_panics_is_not_remembered_as_empty() {
     fault::disarm();
     assert!(text.is_err(), "{text:?}");
     assert!(words.is_err(), "{words:?}");
-    let hits = crate::search::search_book(&book, "朝", &Default::default())
-        .unwrap()
-        .hits;
+    let hits = book.search("朝", &Default::default()).unwrap().hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(&*chapter.plain_text().unwrap(), "朝の空。");
 }
@@ -909,9 +905,9 @@ fn a_search_lists_the_chapters_it_cannot_read() {
     };
     let _armed = arm("fault-search.xhtml", Part::Xhtml, crate::ErrorKind::Io);
     for found in [
-        crate::search::search_book(&book, "鳥", &options).unwrap(),
-        crate::search::search_book(&book, "鳥", &readings).unwrap(),
-        session.search(&settings, "鳥", &options).unwrap(),
+        book.search("鳥", &options).unwrap(),
+        book.search("鳥", &readings).unwrap(),
+        session.search("鳥", &settings, &options).unwrap(),
     ] {
         let hits: Vec<usize> = found
             .hits
@@ -925,7 +921,7 @@ fn a_search_lists_the_chapters_it_cannot_read() {
         assert_eq!(found.unread[0].error.chapter_index(), Some(1));
         assert!(!found.stopped);
     }
-    let summary = crate::search::search_book_each(&book, "鳥", &options, &mut |_| true).unwrap();
+    let summary = book.search_each("鳥", &options, &mut |_| true).unwrap();
     assert_eq!(
         (summary.hits, summary.unread.len(), summary.stopped),
         (2, 1, false)
@@ -944,11 +940,11 @@ fn a_search_does_not_show_hidden_text_it_cannot_tell() {
         ..Default::default()
     };
     let armed = arm("fault-style.xhtml", Part::Css, crate::ErrorKind::Io);
-    let found = session.search(&settings, "鳥", &options).unwrap();
+    let found = session.search("鳥", &settings, &options).unwrap();
     assert_eq!(found.hits.len(), 2);
     assert_eq!(found.unread[0].chapter_index, 1);
     drop(armed);
-    let found = session.search(&settings, "鳥", &options).unwrap();
+    let found = session.search("鳥", &settings, &options).unwrap();
     assert_eq!((found.hits.len(), found.unread.len()), (3, 0));
 }
 
@@ -956,16 +952,12 @@ fn a_search_does_not_show_hidden_text_it_cannot_tell() {
 fn a_search_says_when_it_stopped_early() {
     let book = three_chapters("b.xhtml");
     let mut options = crate::search::SearchOptions::default();
-    assert!(
-        !crate::search::search_book(&book, "鳥", &options)
-            .unwrap()
-            .stopped
-    );
+    assert!(!book.search("鳥", &options).unwrap().stopped);
     options.max_hits = 2;
-    let found = crate::search::search_book(&book, "鳥", &options).unwrap();
+    let found = book.search("鳥", &options).unwrap();
     assert_eq!((found.hits.len(), found.stopped), (2, true));
     options.max_hits = 0;
-    let summary = crate::search::search_book_each(&book, "鳥", &options, &mut |_| false).unwrap();
+    let summary = book.search_each("鳥", &options, &mut |_| false).unwrap();
     assert_eq!((summary.hits, summary.stopped), (1, true));
 }
 
@@ -974,19 +966,19 @@ fn a_panic_of_the_hit_function_reaches_the_caller() {
     let book = three_chapters("b.xhtml");
     let options = crate::search::SearchOptions::default();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::search::search_book_each(&book, "鳥", &options, &mut |_| panic!("from the host"))
+        book.search_each("鳥", &options, &mut |_| panic!("from the host"))
     }));
     assert!(unwound.is_err());
     let engine = Engine::builder().system_fonts(false).build();
     let mut session = engine.session(book).unwrap();
     let settings = LayoutSettings::default();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        session.search_each(&settings, "鳥", &options, &mut |_| panic!("from the host"))
+        session.search_each("鳥", &settings, &options, &mut |_| panic!("from the host"))
     }));
     assert!(unwound.is_err());
     assert_eq!(
         session
-            .search(&settings, "鳥", &options)
+            .search("鳥", &settings, &options)
             .unwrap()
             .hits
             .len(),
@@ -1009,7 +1001,7 @@ fn a_search_of_a_book_that_cannot_be_read_stays_small() {
             arm(&href, Part::Xhtml, crate::ErrorKind::Io)
         })
         .collect();
-    let found = crate::search::search_book(&book, "鳥", &Default::default()).unwrap();
+    let found = book.search("鳥", &Default::default()).unwrap();
     assert!(found.hits.is_empty());
     assert_eq!(found.unread.len(), 50);
     let chapters: Vec<usize> = found.unread.iter().map(|u| u.chapter_index).collect();
@@ -1028,12 +1020,13 @@ fn a_chapter_that_fails_after_a_hit_keeps_that_hit_and_is_listed() {
         .unwrap();
     let options = crate::search::SearchOptions::default();
     let mut seen = 0;
-    let summary = crate::search::search_book_each(&book, "鳥", &options, &mut |_| {
-        seen += 1;
-        fault::arm("hit");
-        true
-    })
-    .unwrap();
+    let summary = book
+        .search_each("鳥", &options, &mut |_| {
+            seen += 1;
+            fault::arm("hit");
+            true
+        })
+        .unwrap();
     fault::disarm();
     assert_eq!((seen, summary.hits), (1, 1));
     assert_eq!(summary.unread[0].chapter_index, 0);
@@ -1047,7 +1040,7 @@ fn a_search_that_panics_before_the_chapters_is_an_error() {
     let options = crate::search::SearchOptions::default();
     fault::arm("query");
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::search::search_book_each(&book, "鳥", &options, &mut |_| true)
+        book.search_each("鳥", &options, &mut |_| true)
     }));
     fault::disarm();
     let kind = failed.unwrap().unwrap_err().kind();

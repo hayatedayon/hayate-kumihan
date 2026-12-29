@@ -939,9 +939,8 @@ fn what_a_transform_moves_off_the_paper_is_clipped() {
 #[test]
 fn a_position_on_a_text_page_goes_round_trip() {
     use hayate_kumihan::{
-        fixed_layout::fixed_layout_spreads,
-        search::{search_book, SearchOptions},
-        BookPosition, ChapterRange, CharOffset, TextRange,
+        fixed_layout::fixed_layout_spreads, search::SearchOptions, BookPosition, ChapterRange,
+        CharOffset, TextRange,
     };
     let data = pages_book("", &[("<p>あいうえお</p>", ""), ("<p>かきくけこ</p>", "")]);
     let mut engine = Engine::builder()
@@ -987,7 +986,9 @@ fn a_position_on_a_text_page_goes_round_trip() {
         );
         let cfi = session.book().cfi_for_position(at).unwrap().expect("a CFI");
         assert_eq!(session.book().resolve_cfi(&cfi).unwrap(), at);
-        let hits = search_book(session.book(), word, &SearchOptions::default())
+        let hits = session
+            .book()
+            .search(word, &SearchOptions::default())
             .unwrap()
             .hits;
         assert_eq!(hits[0].position(), at);

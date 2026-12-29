@@ -16,7 +16,7 @@ pub fn run(args: &Args) -> Result<()> {
     let (engine, settings) = args.engine()?;
     let mut session = engine.session(args.open()?)?;
     let hits = session
-        .search(&settings, QUERY, &SearchOptions::default())?
+        .search(QUERY, &settings, &SearchOptions::default())?
         .hits;
     println!("{} hits", hits.len());
     for hit in hits.iter().take(3) {

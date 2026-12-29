@@ -58,8 +58,8 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = book.word_range_at(at).unwrap();
             let _ = book.sentence_range_at(at).unwrap();
             let _ = book.chapter(chapter).map(|c| c.word_ranges().unwrap());
-            let _ = session.word_range_at(&settings, at);
-            let _ = session.sentence_range_at(&settings, at);
+            let _ = session.word_range_at(at, &settings);
+            let _ = session.sentence_range_at(at, &settings);
             let _ = book.cfi_for_position(at);
             let _ = chapter_cfi.cfi_for(CharOffset::new(offset));
             let _ = chapter_cfi.cfi_with_text(CharOffset::new(offset), offset);

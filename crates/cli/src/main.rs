@@ -12,7 +12,6 @@
 //! high as the default, with the same page breaks.
 
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
-use hayate_kumihan::search::search_book;
 use hayate_kumihan::{
     Color, Engine, Highlight, LayoutSettings, SearchOptions, UnreadChapter, WritingMode,
 };
@@ -90,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut highlights: Vec<Highlight> = Vec::new();
     if let Some(pos) = args.iter().position(|a| a == "--highlight") {
         if let Some(query) = args.get(pos + 1) {
-            let found = match search_book(&book, query, &SearchOptions::default()) {
+            let found = match book.search(query, &SearchOptions::default()) {
                 Ok(found) => found,
                 Err(error) => {
                     eprintln!("search failed: {error}");
@@ -176,7 +175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             options.case_sensitive = !args.iter().any(|a| a == "--search-ignore-case");
             options.normalize_width = args.iter().any(|a| a == "--search-normalize-width");
             options.regex = args.iter().any(|a| a == "--search-regex");
-            match search_book(&book, query, &options) {
+            match book.search(query, &options) {
                 Ok(found) => {
                     report_unread(&found.unread);
                     for hit in found.hits {

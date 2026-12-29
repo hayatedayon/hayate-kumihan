@@ -955,7 +955,7 @@ impl BookSession {
         self.layout_with(settings, LayoutControl::new())
     }
 
-    /// Like [`search_book`](crate::search_book), for the text as `settings`
+    /// Like [`Book::search`], for the text as `settings`
     /// shows it: each hit says whether it is in hidden text
     /// ([`SearchHit::visibility`]), and [`SearchOptions::skip_hidden`] leaves those
     /// hits out. The styles are those of the book, the chapter and
@@ -974,26 +974,26 @@ impl BookSession {
     /// until those settings change.
     ///
     /// The query and the options are refused as
-    /// [`search_book`](crate::search_book) refuses them, except that
+    /// [`Book::search`] refuses them, except that
     /// [`SearchOptions::skip_hidden`] is followed here.
     pub fn search(
         &mut self,
-        settings: &LayoutSettings,
         query: &str,
+        settings: &LayoutSettings,
         options: &SearchOptions,
     ) -> Result<crate::search::SearchResults> {
         book::guard(|| {
-            crate::search::collect_hits(|on_hit| self.search_each(settings, query, options, on_hit))
+            crate::search::collect_hits(|on_hit| self.search_each(query, settings, options, on_hit))
         })
     }
 
     /// [`BookSession::search`] that hands each hit to `on_hit` as it is found,
-    /// like [`search_book_each`](crate::search_book_each), with the same word on
+    /// like [`Book::search_each`], with the same word on
     /// chapters that cannot be read.
     pub fn search_each(
         &mut self,
-        settings: &LayoutSettings,
         query: &str,
+        settings: &LayoutSettings,
         options: &SearchOptions,
         on_hit: &mut dyn FnMut(SearchHit) -> bool,
     ) -> Result<crate::search::SearchSummary> {
@@ -1091,8 +1091,8 @@ impl BookSession {
     /// text ends no sentence and begins none.
     pub fn sentence_range_at(
         &mut self,
-        settings: &LayoutSettings,
         position: BookPosition,
+        settings: &LayoutSettings,
     ) -> Result<Option<ChapterRange>> {
         book::guard(|| {
             let hidden = self.hidden_at(settings, position)?;
@@ -1105,8 +1105,8 @@ impl BookSession {
     /// taken as the last shown character before it.
     pub fn word_range_at(
         &mut self,
-        settings: &LayoutSettings,
         position: BookPosition,
+        settings: &LayoutSettings,
     ) -> Result<Option<ChapterRange>> {
         book::guard(|| {
             let hidden = self.hidden_at(settings, position)?;
@@ -6720,7 +6720,7 @@ mod tests {
 #[cfg(test)]
 mod hidden_text_tests {
     use super::*;
-    use crate::search::{search_book, HitVisibility};
+    use crate::search::HitVisibility;
     use crate::{CharOffset, WritingMode};
 
     fn book(style: &str, body: &str) -> Book {
@@ -6767,7 +6767,7 @@ mod hidden_text_tests {
         options: &SearchOptions,
     ) -> Vec<(usize, bool)> {
         session
-            .search(settings, query, options)
+            .search(query, settings, options)
             .unwrap()
             .hits
             .iter()
@@ -6804,7 +6804,7 @@ mod hidden_text_tests {
             [false, true, false, true, true, false]
         );
         // 本だけを受ける検索は印を付けず、当たりは変わらない。
-        let plain = search_book(session.book(), "猫", &options).unwrap().hits;
+        let plain = session.book().search("猫", &options).unwrap().hits;
         assert_eq!(plain.len(), hits.len());
         assert!(plain
             .iter()
@@ -6818,7 +6818,7 @@ mod hidden_text_tests {
         let shown = found(&mut session, &settings, "猫", &skip);
         assert_eq!(shown, [hits[0], hits[2], hits[5]]);
         // 本だけの検索は黙って全部返さない。
-        let error = search_book(session.book(), "猫", &skip).unwrap_err();
+        let error = session.book().search("猫", &skip).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 
@@ -6836,9 +6836,9 @@ mod hidden_text_tests {
         assert_eq!(spoken.len(), 1);
         for at in [0, 2, 5, 7] {
             let position = BookPosition::new(0, CharOffset::new(at));
-            let sentence = session.sentence_range_at(&settings, position).unwrap();
+            let sentence = session.sentence_range_at(position, &settings).unwrap();
             assert_eq!(sentence, Some(spoken[0].range), "{at}");
-            let word = session.word_range_at(&settings, position).unwrap().unwrap();
+            let word = session.word_range_at(position, &settings).unwrap().unwrap();
             assert_eq!(
                 (word.range().start().get(), word.range().end().get()),
                 (0, 7),
@@ -6847,15 +6847,15 @@ mod hidden_text_tests {
         }
         // Past the end is the last character that is shown.
         let past = BookPosition::new(0, CharOffset::new(99));
-        let sentence = session.sentence_range_at(&settings, past).unwrap();
+        let sentence = session.sentence_range_at(past, &settings).unwrap();
         assert_eq!(sentence, Some(spoken[0].range));
         assert!(session
-            .word_range_at(&settings, past)
+            .word_range_at(past, &settings)
             .unwrap()
             .is_some_and(|word| word.range().end().get() == 7));
         // In hidden text after the last sentence there is no sentence.
         let tail = BookPosition::new(0, CharOffset::new(9));
-        assert_eq!(session.sentence_range_at(&settings, tail).unwrap(), None);
+        assert_eq!(session.sentence_range_at(tail, &settings).unwrap(), None);
         // A book alone reads the hidden text.
         let alone = session
             .book()
@@ -6863,8 +6863,8 @@ mod hidden_text_tests {
             .unwrap();
         assert_ne!(alone, Some(spoken[0].range));
         let other = BookPosition::new(1, CharOffset::new(0));
-        assert_eq!(session.sentence_range_at(&settings, other).unwrap(), None);
-        assert_eq!(session.word_range_at(&settings, other).unwrap(), None);
+        assert_eq!(session.sentence_range_at(other, &settings).unwrap(), None);
+        assert_eq!(session.word_range_at(other, &settings).unwrap(), None);
     }
 
     #[test]
@@ -7002,9 +7002,9 @@ mod hidden_text_tests {
             (long.as_str(), regex.clone(), ErrorKind::InvalidInput),
             ("(", regex, ErrorKind::InvalidRegex),
         ] {
-            let from_book = search_book(session.book(), query, &options).unwrap_err();
+            let from_book = session.book().search(query, &options).unwrap_err();
             let from_session = session
-                .search(&LayoutSettings::default(), query, &options)
+                .search(query, &LayoutSettings::default(), &options)
                 .unwrap_err();
             assert_eq!(from_book.kind(), kind);
             assert_eq!(from_session.kind(), kind);
@@ -7156,7 +7156,7 @@ mod hidden_text_tests {
                 ..SearchOptions::default()
             };
             for (query, count) in [("猫", 0), ("犬", 0), ("鳥", 1)] {
-                let hits = session.search(&settings, query, &skip).unwrap().hits;
+                let hits = session.search(query, &settings, &skip).unwrap().hits;
                 assert_eq!(hits.len(), count, "{writing_mode:?} {query}");
             }
             let spoken: Vec<String> = session

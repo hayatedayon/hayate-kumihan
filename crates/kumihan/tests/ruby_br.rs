@@ -7,8 +7,8 @@ mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::GlyphRole, formats::Format, search::search_book, Book, Engine, Glyph, LayoutSettings,
-    OpenOptions, Page, SearchOptions,
+    display::GlyphRole, formats::Format, Book, Engine, Glyph, LayoutSettings, OpenOptions, Page,
+    SearchOptions,
 };
 
 const FONT: &str = concat!(
@@ -127,9 +127,7 @@ fn the_text_of_the_chapter_has_the_break_where_it_is_written() {
         "前漢\n字後"
     );
 
-    let hits = search_book(&book, "字後", &SearchOptions::default())
-        .unwrap()
-        .hits;
+    let hits = book.search("字後", &SearchOptions::default()).unwrap().hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].range.range().start().get(), 3);
     let readings = book.chapter(0).unwrap().ruby_readings().unwrap();
