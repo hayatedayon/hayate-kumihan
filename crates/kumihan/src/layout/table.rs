@@ -1477,8 +1477,8 @@ pub(super) fn emit_table(
         || spec.columns.iter().any(|c| {
             c.background.is_some() || c.group.as_ref().is_some_and(|g| g.background.is_some())
         });
-    // セル `i` の中の行（字の並び）の置き方を、始めから順に作る。
-    let rows_of = |i: usize| {
+    // 分けるセル `i` の中の行（字の並び）の置き方。
+    let rows_of = |i: usize| -> Vec<RowAt> {
         let mut at_line = 0usize;
         // ここまでの行の厚みと、足した分。
         let (mut before, mut added) = (0.0, 0.0);
@@ -1487,7 +1487,7 @@ pub(super) fn emit_table(
         fit_rows(&wrapped[i], step_of)
             .into_iter()
             .zip(&wrapped[i])
-            .map(move |((_, fit), line)| {
+            .map(|((_, fit), line)| {
                 #[cfg(test)]
                 LINE_WORK.set(LINE_WORK.get() + 1);
                 let step = step_of(line);
@@ -1512,38 +1512,36 @@ pub(super) fn emit_table(
                 }
                 row
             })
+            .collect()
     };
-    // セル `i` の行 `lines` を置く。`top` は先頭の行の始めで、`skip` はその行より前の長さ。
-    let place_lines = |page: &mut Page,
-                       i: usize,
-                       lines: &mut dyn Iterator<Item = (&Line, RowAt)>,
-                       top: f32,
-                       skip: f32| {
-        let pc = &placed[i];
-        let (pad_start, pad_end, _, _) = insets(i);
-        let inline = col_pos[pc.col];
-        let length = (span_w(pc) - (pad_start + pad_end)).max(10.0);
-        for (line, row) in lines {
-            #[cfg(test)]
-            LINE_WORK.set(LINE_WORK.get() + 1);
-            let at = top + row.at + row.added - skip;
-            let step = row.step;
-            if vertical {
-                let x_center = geo.width - geo.right - at - step * 0.5;
-                emit_column(page, line, x_center, inline + pad_start, step, length);
-            } else {
-                emit_row(
-                    page,
-                    line,
-                    geo.top + at,
-                    paint.across(inline + pad_start, length),
-                    step,
-                    row.fit,
-                    (length - end_inset(line)).max(10.0),
-                );
+    // 分けるセル `i` の行 `lines` を置く。`top` は先頭の行の始めで、`skip` はその行より前の長さ。
+    let place_lines =
+        |page: &mut Page, i: usize, lines: &[Line], rows: &[RowAt], top: f32, skip: f32| {
+            let pc = &placed[i];
+            let (pad_start, pad_end, _, _) = insets(i);
+            let inline = col_pos[pc.col];
+            let length = (span_w(pc) - (pad_start + pad_end)).max(10.0);
+            for (line, row) in lines.iter().zip(rows) {
+                #[cfg(test)]
+                LINE_WORK.set(LINE_WORK.get() + 1);
+                let at = top + row.at + row.added - skip;
+                let step = row.step;
+                if vertical {
+                    let x_center = geo.width - geo.right - at - step * 0.5;
+                    emit_column(page, line, x_center, inline + pad_start, step, length);
+                } else {
+                    emit_row(
+                        page,
+                        line,
+                        geo.top + at,
+                        paint.across(inline + pad_start, length),
+                        step,
+                        row.fit,
+                        (length - end_inset(line)).max(10.0),
+                    );
+                }
             }
-        }
-    };
+        };
     // 欠片の先頭の行の始め。`lead` は行を積む向きの今の位置から空ける長さ。
     let start_of = |cursor: f32, lead: f32| {
         // 行を積む向きの紙の上の位置を整数にする。
@@ -1565,7 +1563,7 @@ pub(super) fn emit_table(
     };
     // ページを分けた行の、ここより前は置き終えた。
     let mut next_row = 0;
-    for r in 0..n {
+    'rows: for r in 0..n {
         if shared.cancelled() {
             break;
         }
@@ -1645,7 +1643,7 @@ pub(super) fn emit_table(
         let cells = &row_index.cells[r];
         // 分けるセルの行の置き方は、欠片をまたいで使うので 1 度だけ作る。
         let cell_rows: Vec<Vec<RowAt>> = match split {
-            true => cells.iter().map(|&i| rows_of(i).collect()).collect(),
+            true => cells.iter().map(|&i| rows_of(i)).collect(),
             false => Vec::new(),
         };
         // 行の始めの、中身の始めからの長さ。末尾は中身の長さ。
@@ -1663,14 +1661,27 @@ pub(super) fn emit_table(
             .collect();
         let mut from = vec![0usize; offsets.len()];
         let mut continued = false;
+        // ページの字の範囲に残すセルは、中身がいちばん長いセル（同じ長さなら後のセル）。どのページにも
+        // 範囲が付くようにする。
+        let kept = (0..offsets.len())
+            .max_by(|&a, &b| {
+                offsets[a]
+                    .last()
+                    .unwrap()
+                    .total_cmp(offsets[b].last().unwrap())
+            })
+            .unwrap_or(0);
+        // ほかのセルの、前の欠片までの字の範囲の終わり。
+        let mut moved_to: Vec<Option<u32>> = vec![None; offsets.len()];
         if split {
             loop {
                 if shared.cancelled() {
-                    return true;
+                    break 'rows;
                 }
                 let first = fragment.rows.is_empty();
+                // 切れ目にはすき間も空けない。
                 let lead = if continued {
-                    space_b
+                    0.0
                 } else if first && r > 0 {
                     gap(r)
                 } else {
@@ -1701,7 +1712,7 @@ pub(super) fn emit_table(
                 // 入らなければ、セルごとに入る行まで置く。
                 let mut to = from.clone();
                 for k in 0..cells.len() {
-                    let room = block_len + 0.5 - start - space_b - pad(k).0;
+                    let room = block_len + 0.5 - start - pad(k).0;
                     let count = offsets[k].len() - 1;
                     while to[k] < count && offsets[k][to[k] + 1] - offsets[k][from[k]] <= room {
                         to[k] += 1;
@@ -1779,18 +1790,21 @@ pub(super) fn emit_table(
                     place_lines(
                         &mut paged.page,
                         i,
-                        &mut wrapped[i][from[k]..to[k]]
-                            .iter()
-                            .zip(cell_rows[k][from[k]..to[k]].iter().copied()),
+                        &wrapped[i][from[k]..to[k]],
+                        &cell_rows[k][from[k]..to[k]],
                         start + pad(k).0,
                         offsets[k][from[k]],
                     );
-                    // 同じページに後のセルの字も置くので、ページの字の範囲が本文の順に並ぶように、
-                    // 後のセルを除く欠片の字は、移した字として欠片ごとに控える。
-                    if (continued || !done) && k + 1 < cells.len() {
-                        if let Some(range) = text_range(&paged.page.items[placed_from..]) {
+                    // 同じページにほかのセルの字も置くので、ページの字の範囲が本文の順に並ぶように、
+                    // 残すセルのほかの欠片の字は、移した字として欠片ごとに控える。欠片の間の、字に
+                    // ならない位置も引けるように、前の欠片の終わりから続ける。
+                    if (continued || !done) && k != kept {
+                        if let Some((start, end)) = text_range(&paged.page.items[placed_from..]) {
                             let chapter = paged.page.chapter_index;
-                            paged.moved_text.push((chapter, range.0, range.1));
+                            let start = moved_to[k].map_or(start, |at| at.min(start));
+                            moved_to[k] = Some(end);
+                            paged.moved_text.push((chapter, start, end));
+                            paged.piece_starts.insert((chapter, start));
                         }
                     }
                     if !hidden {
@@ -1864,13 +1878,49 @@ pub(super) fn emit_table(
             if !hidden {
                 paint.cell_background(&mut paged.page, i, (inline, start, w, h), (false, false));
             }
-            place_lines(
-                &mut paged.page,
-                i,
-                &mut wrapped[i].iter().zip(rows_of(i)),
-                start + pad_before + shift,
-                0.0,
-            );
+            let pc_lines = &wrapped[i];
+            let (pad_start, pad_end, _, _) = insets(i);
+            let length = (w - (pad_start + pad_end)).max(10.0);
+            // 横組みは、背の高い式と画像の行の下を空ける。
+            let fits = fit_rows(pc_lines, step_of);
+            // ここまでの行の厚みと、足した分。
+            let (mut before, mut added) = (0.0, 0.0);
+            // 送りより厚い画像の行が、多く取った分の合計。
+            let mut taller = 0.0;
+            for (k, (line, (_, fit))) in pc_lines.iter().zip(fits).enumerate() {
+                let step = step_of(line);
+                // 流し込みの行の位置は番号から掛けて出す（足し込むと端数が変わる）。
+                let at = if shared.paper {
+                    before
+                } else {
+                    k as f32 * advance + taller
+                };
+                before += step;
+                taller += step - advance;
+                let at = start + pad_before + shift + at + added;
+                if vertical {
+                    let x_center = geo.width - geo.right - at - step * 0.5;
+                    emit_column(
+                        &mut paged.page,
+                        line,
+                        x_center,
+                        inline + pad_start,
+                        step,
+                        length,
+                    );
+                } else {
+                    emit_row(
+                        &mut paged.page,
+                        line,
+                        geo.top + at,
+                        paint.across(inline + pad_start, length),
+                        step,
+                        fit,
+                        (length - end_inset(line)).max(10.0),
+                    );
+                    added += fit.extra;
+                }
+            }
             if !hidden {
                 paint.cell_border(&mut paged.page, i, (inline, start, w, h), (false, false));
             }
@@ -2156,7 +2206,11 @@ impl TablePaint<'_> {
         let (first, start, last, stop) = (head.top, head.start, tail.bottom, tail.end);
         let cols = self.widths.len();
         let after_band = if cut.1 { 0.0 } else { self.hband[last + 1] };
-        let after_gap = self.space_b + after_band;
+        let after_gap = if cut.1 {
+            0.0
+        } else {
+            self.space_b + after_band
+        };
         let starts = first == 0 && !cut.0;
         *cursor = stop + after_gap;
         if end {
@@ -2171,7 +2225,8 @@ impl TablePaint<'_> {
             + self.frame[END];
         let top_frame = if starts { self.frame[BEFORE] } else { 0.0 };
         let before_band = if cut.0 { 0.0 } else { self.hband[first] };
-        let block0 = start - self.space_b - before_band - top_frame;
+        let before_gap = if cut.0 { 0.0 } else { self.space_b };
+        let block0 = start - before_gap - before_band - top_frame;
         let block1 = *cursor;
         let table_box = self.rect(inline0, block0, inline1 - inline0, block1 - block0);
         let (mut behind, below) = self.wrapper_box(

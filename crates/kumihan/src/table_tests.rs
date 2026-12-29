@@ -2571,3 +2571,172 @@ fn a_short_indented_line_in_a_bare_one_cell_table_does_not_wrap() {
         assert_eq!(line.len(), 1, "{vertical} {line:?}");
     }
 }
+
+fn one_chapter(css: &str, body: &str, vertical: bool) -> crate::Book {
+    BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
+            linear: true,
+            ..Default::default()
+        }],
+        css: css.to_string(),
+        vertical,
+        ..Default::default()
+    }
+    .into_book()
+}
+
+/// 全部の字の位置が、その字のあるページを引き、しおりがそのページに戻る。どのページにも字の範囲が
+/// 付く。
+fn positions_lead_to_their_pages(css: &str, body: &str, vertical: bool) {
+    use crate::cache::PaginationCache;
+    let book = one_chapter(css, body, vertical);
+    let mut session = Engine::new().session(book).unwrap();
+    let layout = session.layout(&small_settings()).unwrap();
+    let pagination = layout.pagination();
+    assert!(layout.pages.len() > 3, "{body}");
+    for (index, page) in layout.pages.iter().enumerate() {
+        assert!(page.char_start < page.char_end, "{index}: {body}");
+        for item in &page.items {
+            let DisplayItem::Glyph(g) = item else {
+                continue;
+            };
+            let at = crate::BookPosition::new(0, crate::CharOffset::new(g.char_offset as usize));
+            assert_eq!(pagination.page_for_position(at), Some(index), "{}", g.ch);
+            assert_eq!(at.page_in(&layout.pages), Some(index), "{}", g.ch);
+        }
+    }
+    let cache = PaginationCache::from_pagination(&pagination).unwrap();
+    let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
+    resume_positions_lead_back(&layout.pages, &pagination, &restored, body);
+}
+
+#[test]
+fn positions_lead_back_when_the_cells_of_a_split_row_differ_in_length() {
+    let long = long_text("長");
+    let short = "短い文。";
+    let css = "td { border: 1px solid }";
+    for vertical in [false, true] {
+        for body in [
+            format!("<table><tr><td>{long}</td><td>{short}</td></tr></table>"),
+            format!("<table><tr><td>{short}</td><td>{long}</td></tr></table>"),
+            format!(
+                "<table><thead><tr><td>{long}</td><td>{short}</td></tr></thead>\
+                 <tbody><tr><td>{short}</td><td>{short}</td></tr></tbody>\
+                 <tfoot><tr><td>{short}</td><td>{long}</td></tr></tfoot></table>"
+            ),
+        ] {
+            positions_lead_to_their_pages(css, &body, vertical);
+        }
+    }
+}
+
+/// 欠片の間の、字にならない位置（行末の空白）も、前か後ろの字のページを引く。
+#[test]
+fn a_position_between_the_pieces_of_a_split_cell_stays_near_its_text() {
+    let words = "several plain words fill this line of the cell ".repeat(60);
+    let body = format!("<table><tr><td>{words}</td><td>{words}</td></tr></table>");
+    let book = one_chapter("td { border: 1px solid }", &body, false);
+    let mut session = Engine::new().session(book).unwrap();
+    let layout = session.layout(&small_settings()).unwrap();
+    let pagination = layout.pagination();
+    assert!(layout.pages.len() > 3);
+    let mut places: Vec<(u32, usize)> = layout
+        .pages
+        .iter()
+        .enumerate()
+        .flat_map(|(index, page)| {
+            page.items.iter().filter_map(move |item| match item {
+                DisplayItem::Glyph(g) => Some((g.char_offset, index)),
+                _ => None,
+            })
+        })
+        .collect();
+    places.sort_unstable();
+    for pair in places.windows(2) {
+        for offset in pair[0].0 + 1..pair[1].0 {
+            let at = crate::BookPosition::new(0, crate::CharOffset::new(offset as usize));
+            let found = pagination.page_for_position(at).unwrap();
+            assert!(
+                found == pair[0].1 || found == pair[1].1,
+                "{offset}: {found} {pair:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tall_row_inside_a_nested_table_or_a_column_block_stays_on_the_page() {
+    let long = long_text("中");
+    let inner = format!("<table><tr><td>{long}</td></tr></table>");
+    for (css, body) in [
+        (
+            "td { border: 1px solid }",
+            format!("<table><tr><td>{inner}</td></tr></table>"),
+        ),
+        (
+            "td { border: 1px solid } div { column-count: 2 }",
+            format!("<div>{inner}</div>"),
+        ),
+    ] {
+        let out = pages(css, &body, false, 400.0);
+        assert!(out.len() > 3, "{}", out.len());
+        let glyphs = glyphs_of(&out);
+        assert_eq!(
+            glyphs.iter().map(Vec::len).sum::<usize>(),
+            long.chars().count()
+        );
+        for &(c, x, y) in glyphs.iter().flatten() {
+            assert!(
+                (0..600).contains(&x) && (0..400).contains(&y),
+                "{c} {x} {y}"
+            );
+        }
+    }
+}
+
+/// 固定レイアウトの本は、紙の版面の 1 枚に組むので、高い行を分けず、全部の字を 1 枚に置く。
+#[test]
+fn a_tall_row_of_a_fixed_layout_book_is_not_split() {
+    use crate::book::FixedLayoutPage;
+    let long = long_text("固");
+    let book = BookParts {
+        fixed_layout: true,
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body><table><tr><td>{long}</td></tr></table></body></html>")
+                .into(),
+            linear: true,
+            ..Default::default()
+        }],
+        fixed_layout_pages: vec![FixedLayoutPage {
+            has_more_than_image: false,
+            reflowable: false,
+            stretched: Default::default(),
+            spine_index: 0,
+            chapter_index: Some(0),
+            href: "OEBPS/c.xhtml".to_string(),
+            idref: None,
+            linear: true,
+            width: Some(600),
+            height: Some(400),
+            image: None,
+            page_spread: None,
+            text_map: None,
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let page = Engine::new()
+        .session(book)
+        .unwrap()
+        .fixed_layout_single_page_typeset(0, 600.0, 400.0, &small_settings())
+        .unwrap()
+        .unwrap()
+        .page;
+    // 紙に収まる字だけが出る。分けていれば、次のページの字はこの紙に無い。
+    let glyphs = glyphs_of(std::slice::from_ref(&page));
+    assert!(!glyphs[0].is_empty());
+    assert!(glyphs[0].iter().all(|g| (0..400).contains(&g.2)));
+}

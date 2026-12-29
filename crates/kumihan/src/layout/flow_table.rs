@@ -66,7 +66,7 @@ pub(super) fn only_cell(
 ) -> Option<OnlyCell> {
     let mut found = None;
     let mut fixed_width = false;
-    let mut blocks = Vec::new();
+    let mut seen = 0;
     // 直前に調べた要素と、セルの中かどうか。続く字は同じ要素が多い。
     let mut last: Option<(ElemId, bool)> = None;
     for block in std::iter::once(first).chain(rest) {
@@ -86,6 +86,7 @@ pub(super) fn only_cell(
         if !inside {
             break;
         }
+        seen += 1;
         // 内側の表の塊は、自分のセルの終わりも題も持たない。
         if inner != Some(table) {
             fixed_width = true;
@@ -93,9 +94,6 @@ pub(super) fn only_cell(
         }
         if tag_role(&block.tag) == Some(TableRole::Caption) {
             return None;
-        }
-        if blocks.last() != Some(&block.elem) {
-            blocks.push(block.elem);
         }
         for inline in &block.inlines {
             let at = match inline {
@@ -134,10 +132,23 @@ pub(super) fn only_cell(
             }
         }
     }
-    found.map(|cell| OnlyCell {
-        cell,
-        fixed_width,
-        blocks,
+    found.map(|cell| {
+        // 塊の要素の並びは、使う表だけ作る。
+        let mut blocks = Vec::new();
+        if fixed_width {
+            blocks.extend(
+                std::iter::once(first)
+                    .chain(rest)
+                    .take(seen)
+                    .map(|b| b.elem),
+            );
+            blocks.dedup();
+        }
+        OnlyCell {
+            cell,
+            fixed_width,
+            blocks,
+        }
     })
 }
 

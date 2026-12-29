@@ -18541,6 +18541,9 @@ struct Pager {
     image_marks: Vec<(usize, usize)>,
     /// 表の行の並べ替えで、書いた順と違う所へ置く字の範囲（章、始め、終わり）。
     moved_text: Vec<(usize, u32, u32)>,
+    /// `moved_text` のうち、分けた行の欠片の範囲の始まり（章、位置）。欠片は 1 ページの物なので、
+    /// 字にならない位置も含めて、そのページの範囲にする。
+    piece_starts: std::collections::HashSet<(usize, u32)>,
     frames: PageFrames,
     /// `page_name` の区間の余白と本文の大きさ。
     geo: PageGeometry,
@@ -21480,6 +21483,7 @@ fn layout_chapters_inner(
         blank_pages: Vec::new(),
         image_marks: Vec::new(),
         moved_text: Vec::new(),
+        piece_starts: Default::default(),
         frames,
         geo,
         text_w: geo.content_width(),
@@ -21581,7 +21585,8 @@ fn layout_chapters_inner(
     //
     // 表の先頭と末尾へ移した行の字（`moved_text`）は、ページの範囲に入れない。入れると、先に書いた
     // `tfoot` を置いた後のページが前のページより前に始まる。
-    // 範囲は行の集まりごとで重ならないので、章と始まりの順に並べて、字ごとに二分探索する。
+    // 範囲は行の集まりと分けた行の欠片ごとで、入れ子になる所は `disjoint_ranges` が切るので、
+    // 章と始まりの順に並べて、字ごとに二分探索する。
     // 下の題も同じく移した字。
     paged
         .moved_text
@@ -21594,7 +21599,7 @@ fn layout_chapters_inner(
             index,
             &mut previous_end,
             &paged.image_marks,
-            &paged.moved_text,
+            (&paged.moved_text, &paged.piece_starts),
             run.shared.joins_pages(),
         );
     }
@@ -21793,12 +21798,18 @@ fn disjoint_ranges(mut ranges: Vec<(usize, u32, u32)>) -> Vec<(usize, u32, u32)>
     apart
 }
 
+/// 移した字の範囲と、そのうち分けた行の欠片の始まり。
+type MovedRanges<'a> = (
+    &'a [(usize, u32, u32)],
+    &'a std::collections::HashSet<(usize, u32)>,
+);
+
 fn set_char_range(
     page: &mut Page,
     index: usize,
     previous_end: &mut Option<(usize, usize)>,
     image_marks: &[(usize, usize)],
-    moved_text: &[(usize, u32, u32)],
+    (moved_text, piece_starts): MovedRanges<'_>,
     joins_pages: bool,
 ) {
     let mut range: Option<(usize, usize)> = None;
@@ -21824,7 +21835,11 @@ fn set_char_range(
                     // 同じ集まりの字はおおかた続くので、直前だけを見て足し、後で寄せる。
                     match moved.last_mut().filter(|m| m.0 == group) {
                         Some(m) => (m.1, m.2) = (m.1.min(start), m.2.max(end)),
-                        None => moved.push((group, start, end)),
+                        None => {
+                            let lo = moved_text[group].1;
+                            let piece = piece_starts.contains(&(page.chapter_index, lo));
+                            moved.push((group, if piece { lo as usize } else { start }, end));
+                        }
                     }
                     continue;
                 }
