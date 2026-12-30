@@ -12,8 +12,6 @@ use crate::whitespace::{Carry, Next, PlainMask};
 use super::position::{Cell, Direction, PageText, Placement, Straight};
 use super::Matrix;
 
-/// 画像がページの箱を覆う割合が、これ以上なら「ほぼ全体」とする。
-const COVERS_PAGE: f64 = 0.95;
 /// 前の字の終わりから次の字の始まりまでが、字の大きさのこの割合を超えて
 /// 離れる所で続きを切る。続きは字の終わりしか持たないので、空きを失わないため。
 const GAP: f64 = 0.25;
@@ -22,31 +20,6 @@ const GAP: f64 = 0.25;
 fn mask_line(line: &str) -> PlainMask {
     let mut carry = Carry::LINE_START;
     mask_text(line, &mut carry, Next::LineEnd.into())
-}
-
-/// 画像を置いた矩形が、ページの箱のどれだけを覆うか。
-fn coverage(placement: &Matrix, page_box: (f64, f64, f64, f64)) -> f64 {
-    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
-        .map(|(u, v)| super::matrix_apply(placement, u, v));
-    let low_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-    let high_x = corners
-        .iter()
-        .map(|c| c.0)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let low_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-    let high_y = corners
-        .iter()
-        .map(|c| c.1)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let (x0, y0, x1, y1) = page_box;
-    let width = (high_x.min(x1) - low_x.max(x0)).max(0.0);
-    let height = (high_y.min(y1) - low_y.max(y0)).max(0.0);
-    let area = (x1 - x0) * (y1 - y0);
-    if area > 0.0 {
-        width * height / area
-    } else {
-        0.0
-    }
 }
 
 fn unit(value: f64) -> u16 {
@@ -251,7 +224,6 @@ pub(super) fn build(
     text: &PageText,
     lines: &[String],
     image: &Matrix,
-    page_box: (f64, f64, f64, f64),
 ) -> Option<PageTextMap> {
     let placement = Placement::new(image)?;
     let map = (text.lines.len() == lines.len())
@@ -262,7 +234,6 @@ pub(super) fn build(
             runs: builder.runs.as_slice().into(),
             edges: builder.edges.as_slice().into(),
             edge_starts: builder.edge_starts.as_slice().into(),
-            covers_page: coverage(image, page_box) >= COVERS_PAGE,
         });
     builder.lines.clear();
     builder.runs.clear();

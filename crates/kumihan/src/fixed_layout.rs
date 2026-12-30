@@ -13,16 +13,16 @@ use crate::book::{Book, FixedLayoutPage, PageProgressionDirection, PageSpreadSid
 use crate::css::{ComputedStyle, ObjectFit, ResolveContext, StyleSheet};
 use crate::display::{
     DisplayItem, ImageHandle, ImageMeta, ImagePlacement, ImageRendering, LinkArea, LinkTarget,
-    Page, Rect,
+    Page, Rect, SpreadPage,
 };
 use crate::error::Result;
 use crate::html::{parse_chapter_to_report, Inline};
 use crate::layout::image_handle;
-use crate::location::CharOffset;
+use crate::location::{CharOffset, TextRange};
 use crate::reading::PagePlacement;
 use crate::session::{image_warnings, resource_warning};
-use crate::LayoutWarning;
 use crate::Size;
+use crate::{LayoutWarning, LayoutWarningKind};
 
 // ---------------------------------------------------------------- fixed layout spreads
 
@@ -299,6 +299,18 @@ pub(crate) fn sheet_warnings(chapter_index: usize, reads: ReadNotes) -> Result<V
         warnings.push(resource_warning(chapter_index));
     }
     warnings.extend(image_warnings(chapter_index, &reads.unreadable_images));
+    warnings.extend(
+        reads
+            .unmatched_text
+            .into_iter()
+            .map(|chapter| LayoutWarning {
+                kind: LayoutWarningKind::ResourceFailed,
+                chapter_index: Some(chapter),
+                message: format!(
+                    "chapter {chapter}: the text positions do not match the text and are not used"
+                ),
+            }),
+    );
     Ok(warnings)
 }
 
@@ -415,6 +427,8 @@ pub(crate) fn spread_page(
             .filter_map(|p| book.fixed_pages().get(p.page_index)?.chapter_index);
         let first = chapters.next();
         let mut links = Vec::new();
+        // 字の位置と、それを載せる矩形と章。
+        let mut layers = Vec::new();
         let mixed = chapters.any(|chapter| Some(chapter) != first);
         for (order, placement) in spread.placements.iter().enumerate() {
             if !placement.rect.x.is_finite()
@@ -490,6 +504,21 @@ pub(crate) fn spread_page(
                     z_index: order as i32,
                 });
             }
+            // 組む口では、字のページと合わせるまで字の層を載せない。
+            if !typeset_text {
+                if let Some(map) = &page.text_map {
+                    let chapter = page.chapter_index.unwrap_or(0);
+                    // 本文と合わない位置を出すより、出さない。
+                    let matched = remembered(&page.stretched.positions, &mut reads, || {
+                        positions_match(book, chapter, map)
+                    });
+                    if matched {
+                        layers.push((map.clone(), rect, chapter));
+                    } else if page.stretched.positions.get().is_some() {
+                        reads.unmatched_text.insert(chapter);
+                    }
+                }
+            }
             items.push(DisplayItem::Image(ImagePlacement {
                 rect,
                 intrinsic_width: decoded_image.width(),
@@ -518,13 +547,14 @@ pub(crate) fn spread_page(
             sane_viewport(viewport_width),
             sane_viewport(viewport_height),
         );
-        let page = Page {
+        let mut page = Page {
             width,
             height,
             content: crate::Rect::new(0.0, 0.0, width, height),
             items,
             links,
             lines: Vec::new(),
+            text_layers: Vec::new(),
             ligatures: None,
             groups: None,
             spread_pages: Vec::new(),
@@ -541,8 +571,54 @@ pub(crate) fn spread_page(
             user_fonts: None,
             flow_used: 0.0,
         };
+        if !layers.is_empty() {
+            place_text(book, spread, mixed, &mut page, layers)?;
+        }
         Ok((page, reads))
     })
+}
+
+/// 絵のページに字の層を載せ、ページの本文の範囲を章の全部にする。章の違うページを合わせたものは、
+/// 章ごとの範囲を持つ。
+fn place_text(
+    book: &Book,
+    spread: &FixedSpread,
+    mixed: bool,
+    page: &mut Page,
+    layers: Vec<(std::sync::Arc<crate::text_map::PageTextMap>, Rect, usize)>,
+) -> Result<()> {
+    let text = |chapter: usize| -> Result<TextRange> {
+        let end = book.chapter_chars(chapter)?;
+        Ok(TextRange::new(CharOffset::new(0), CharOffset::new(end)))
+    };
+    if mixed {
+        let inline = crate::display::inline_flow(page.vertical, false);
+        for placed in &spread.placements {
+            let Some(chapter) = book
+                .fixed_pages()
+                .get(placed.page_index)
+                .and_then(|page| page.chapter_index)
+            else {
+                continue;
+            };
+            let holds = layers.iter().any(|layer| layer.2 == chapter);
+            page.spread_pages.push(SpreadPage {
+                chapter,
+                inline,
+                text: if holds {
+                    text(chapter)?
+                } else {
+                    TextRange::new(CharOffset::new(0), CharOffset::new(0))
+                },
+            });
+        }
+    } else {
+        page.char_end = text(page.chapter_index)?.end();
+    }
+    for (map, rect, chapter) in layers {
+        page.add_text_layer(map, rect, chapter);
+    }
+    Ok(())
 }
 
 /// 画像の縦横比を保って `whole` に収め、中央に置く（CSS の `contain` と SVG の `meet`）。
@@ -580,6 +656,21 @@ fn remembered<T: Copy + Default>(
         let _ = memo.set(value);
     }
     reads.take(made)
+}
+
+/// 章 `chapter` を読んだ本文が、`map` の行のとおりか。
+fn positions_match(
+    book: &Book,
+    chapter: usize,
+    map: &crate::text_map::PageTextMap,
+) -> Result<bool> {
+    let Some(handle) = book.chapter(chapter) else {
+        return Ok(false);
+    };
+    let text = crate::html::try_chapter_plain_text(&handle.shared_xhtml()?, handle.href())?;
+    // 後で章の範囲を求める時に、もう一度読まない。
+    book.note_chapter_chars(chapter, text.chars().count());
+    Ok(map.matches(&text))
 }
 
 /// ページの文書が、画像を縦横比を保たずに引き伸ばすと決めているか。SVG の画像は、その `svg` か

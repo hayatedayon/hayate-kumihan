@@ -3533,7 +3533,7 @@ fn parse_pdf_book_unguarded(
             if text.overflowed() {
                 warnings.push(TEXT_LIMIT, Some(&href));
             }
-            let built = map::build(&mut builder, &text, &lines, &placement, page_box);
+            let built = map::build(&mut builder, &text, &lines, &placement);
             if let Some(map) = built {
                 match left.checked_sub(map.bytes()) {
                     Some(rest) => {

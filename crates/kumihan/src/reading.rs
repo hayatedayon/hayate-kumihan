@@ -685,6 +685,7 @@ mod tests {
             ligatures: None,
             groups: None,
             spread_pages: Vec::new(),
+            text_layers: Vec::new(),
             chapter_index,
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),

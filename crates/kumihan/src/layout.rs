@@ -16680,6 +16680,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 ligatures: None,
                 groups: None,
                 spread_pages: Vec::new(),
+                text_layers: Vec::new(),
                 chapter_index: page.chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
@@ -20690,6 +20691,7 @@ fn flow_text(
                 items: f.placed_from.items.min(target.items.len()),
                 links: f.placed_from.links.min(target.links.len()),
                 lines: f.placed_from.lines.min(target.lines.len()),
+                layers: f.placed_from.layers.min(target.text_layers.len()),
             };
             let at = from.items;
             let rect_count = rects.len();
@@ -20786,6 +20788,7 @@ fn flow_page_break(paged: &mut Pager, flow: &mut Flow, segment: &Segment, cx: Fl
                 ligatures: None,
                 groups: None,
                 spread_pages: Vec::new(),
+                text_layers: Vec::new(),
                 chapter_index: paged.page.chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
@@ -21938,6 +21941,7 @@ fn layout_chapters_inner(
             ligatures: None,
             groups: None,
             spread_pages: Vec::new(),
+            text_layers: Vec::new(),
             chapter_index: range.first().map_or(0, |chapter| chapter.index),
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),

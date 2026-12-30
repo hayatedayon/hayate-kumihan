@@ -721,6 +721,8 @@ pub struct FixedLayoutPage {
 /// 読む配色ごとに 1 度だけ調べた答え。ページの中身ではないので、比べるときは数えない。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Memo {
+    /// 字の位置の行が、章の本文の段落と合うか。
+    pub(crate) positions: std::sync::OnceLock<bool>,
     /// 画像を紙いっぱいに引き伸ばすか。
     pub(crate) stretched: [std::sync::OnceLock<bool>; 2],
     /// 画像の `image-rendering`。
@@ -744,6 +746,38 @@ impl FixedLayoutPage {
     /// [`fixed_layout_pages`](Book::fixed_layout_pages) for an app that shows
     /// the scans. Opening with
     /// [`OpenOptions::with_page_text_positions`] set to `false` makes none.
+    ///
+    /// The pages of [`fixed_layout_spread_pages`](Book::fixed_layout_spread_pages)
+    /// answer from these positions: the point and range calls of
+    /// [`Page`](crate::Page), such as
+    /// [`position_at_point`](crate::Page::position_at_point) and
+    /// [`rects_for_range`](crate::Page::rects_for_range), and its
+    /// [`lines`](crate::Page::lines). Nothing is added to what the page draws.
+    /// A spread that also holds a page to typeset has no positions.
+    /// A page whose positions do not match its text has none either, which
+    /// [`LayoutWarningKind::ResourceFailed`](crate::LayoutWarningKind::ResourceFailed)
+    /// reports.
+    ///
+    /// ```no_run
+    /// # fn show(bytes: &[u8]) -> hayate_kumihan::Result<()> {
+    /// let book = hayate_kumihan::open_bytes(bytes, hayate_kumihan::Format::Pdf)?;
+    /// let hits = book.search("word", &Default::default())?.hits;
+    /// let size = hayate_kumihan::Size::new(1200.0, 800.0);
+    /// for spread in book.fixed_layout_spread_pages(size, &Default::default())? {
+    ///     for hit in &hits {
+    ///         // Empty when the hit is not on this spread.
+    ///         let marks = spread.page.rects_for_range(hit.range);
+    /// #       let _ = marks;
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The places are approximate where the PDF does not give the widths of
+    /// its characters, as with many fonts of Japanese PDFs that are not
+    /// encoded by glyph number: a line that mixes half-width and full-width
+    /// characters can drift.
     #[must_use]
     pub fn has_text_positions(&self) -> bool {
         self.text_map.is_some()
@@ -1721,6 +1755,11 @@ impl Book {
         Ok(chars)
     }
 
+    /// ほかの所で章の本文を読んだ時に、字数を覚える。
+    pub(crate) fn note_chapter_chars(&self, chapter_index: usize, chars: usize) {
+        self.lengths().insert(chapter_index, chars);
+    }
+
     /// [`Book::chapter_chars`] と同じ。ただし、読み直しても読めない章は 0 字とし、`unread` に
     /// 足す。読み直せば読めるかもしれない失敗はエラー。
     pub(crate) fn chapter_chars_or_note(
@@ -2392,6 +2431,8 @@ pub(crate) struct ReadNotes {
     pub(crate) background_layers_left_out: bool,
     /// 中身はあるのに画像にできなかったか、一部を描かないものの名前。
     pub(crate) unreadable_images: std::collections::BTreeSet<(ImageProblem, String)>,
+    /// 字の位置が本文と合わず、載せなかったページの章。
+    pub(crate) unmatched_text: std::collections::BTreeSet<usize>,
 }
 
 /// 画像の何を描かないか。
@@ -2472,6 +2513,7 @@ impl ReadNotes {
         for (problem, name) in other.unreadable_images {
             self.note_image(problem, name);
         }
+        self.unmatched_text.extend(other.unmatched_text);
         if self.retry.is_none() {
             self.retry = other.retry;
         }

@@ -93,7 +93,6 @@ fn runs_point_to_the_characters_of_the_chapter() {
             MapLine { start: 6, chars: 8 }
         ]
     );
-    assert!(map.covers_page);
     let hello = map.runs[0];
     assert_eq!(hello.direction, RunDirection::Right);
     assert_eq!(hello.flags, RUN_INVISIBLE);
@@ -255,13 +254,7 @@ fn built(content: &str) -> Option<PageTextMap> {
         &mut Default::default(),
     );
     let placement = placement_of(&page.images, &page.draws, &page.images[0]).unwrap();
-    build(
-        &mut Builder::default(),
-        &page.text,
-        &page.lines,
-        &placement,
-        box_,
-    )
+    build(&mut Builder::default(), &page.text, &page.lines, &placement)
 }
 
 /// 行の並びから、章を読まずに求めた本文（段落の区切りは改行）。
@@ -488,9 +481,9 @@ fn both_ways(content: &str) -> (Option<PageTextMap>, Option<PageTextMap>, usize)
             .count()
     });
     let mut builder = Builder::default();
-    let fast = build(&mut builder, &page.text, &page.lines, &placement, box_);
+    let fast = build(&mut builder, &page.text, &page.lines, &placement);
     builder.cells_only = true;
-    let plain = build(&mut builder, &page.text, &page.lines, &placement, box_);
+    let plain = build(&mut builder, &page.text, &page.lines, &placement);
     (fast, plain, straight)
 }
 
@@ -571,4 +564,278 @@ fn runs_made_at_once_are_the_runs_made_character_by_character() {
     }
     // 両方の道が実際に通っている。
     assert!(straight > 500 && pages > 500, "{straight} {pages}");
+}
+
+/// 字を組まずに出した絵のページで、絵の上の字を引ける。
+#[test]
+fn a_scanned_page_answers_over_its_picture() {
+    use crate::{BookPosition, BookRange, CharOffset};
+    let book = open(&[scanned("20 300 Td (Hello) Tj")]);
+    let mut pages = book
+        .fixed_layout_spread_pages(crate::Size::new(200.0, 400.0), &alone_off())
+        .unwrap();
+    let page = pages.remove(0).page;
+    assert!(page.has_text() && !page.lines().is_empty());
+    // 字は描かず、位置だけを持つ。
+    assert!(
+        !page
+            .items
+            .iter()
+            .any(|item| matches!(item, crate::DisplayItem::Glyph(_))),
+        "{:?}",
+        page.items
+    );
+    let at = |offset| BookPosition::new(0, CharOffset::new(offset));
+    let cell = page.rects_for_range(BookRange::new(at(0), at(1)))[0];
+    let point = (cell.x + cell.width * 0.2, cell.y + cell.height / 2.0);
+    let hit = page.char_at_point(point.0, point.1).unwrap();
+    assert_eq!(hit.range().start().get(), 0, "{cell:?}");
+    assert_eq!(page.position_at_point(point.0, point.1), Some(at(0)));
+}
+
+/// 字の位置があっても、描く物は増えない。
+#[test]
+fn a_text_layer_draws_nothing() {
+    let contents = [scanned("20 300 Td (Hello) Tj")];
+    let pages = |positions| {
+        let book = parse_pdf_book(&pdf(&contents), Path::new("m.pdf"), None, positions)
+            .unwrap()
+            .into_book();
+        let mut pages = book
+            .fixed_layout_spread_pages(crate::Size::new(200.0, 400.0), &alone_off())
+            .unwrap();
+        pages.remove(0).page
+    };
+    let (with, without) = (pages(true), pages(false));
+    assert!(with.has_text() && !without.has_text());
+    let drawn = |page: &crate::Page| {
+        page.items
+            .iter()
+            .map(crate::DisplayItem::bounds)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(&with), drawn(&without));
+}
+
+/// 見開きの 2 枚は、章ごとに別の字を答える。
+#[test]
+fn a_spread_of_two_scans_keeps_its_chapters_apart() {
+    let book = open(&[
+        scanned("20 300 Td (Left) Tj"),
+        scanned("20 300 Td (Right) Tj"),
+    ]);
+    let mut pages = book
+        .fixed_layout_spread_pages(crate::Size::new(800.0, 400.0), &alone_off())
+        .unwrap();
+    assert_eq!(pages.len(), 1);
+    let page = pages.remove(0).page;
+    let mut lefts = Vec::new();
+    for (chapter, word) in ["Left", "Right"].into_iter().enumerate() {
+        let hit = book
+            .search(word, &crate::SearchOptions::default())
+            .unwrap()
+            .hits[0]
+            .range;
+        assert_eq!(hit.chapter_index(), chapter);
+        let rects = page.rects_for_range(hit);
+        assert_eq!(rects.len(), 1, "{word}: {rects:?}");
+        let cell = rects[0];
+        let found = page
+            .position_at_point(cell.x + 1.0, cell.y + cell.height / 2.0)
+            .unwrap();
+        assert_eq!((found.chapter_index, found.char_offset.get()), (chapter, 0));
+        lefts.push(cell.x);
+    }
+    assert!((lefts[0] - lefts[1]).abs() >= 200.0, "{lefts:?}");
+}
+
+/// 本文の段落と字数が、控えた行と合わないページは、字の層を出さずに知らせる。
+#[test]
+fn a_page_whose_counts_differ_has_no_positions() {
+    let contents = [
+        scanned("20 300 Td (Hello) Tj"),
+        scanned("20 300 Td (World) Tj"),
+    ];
+    let mut parts = parse_pdf_book(&pdf(&contents), Path::new("m.pdf"), None, true).unwrap();
+    let mut map = (**parts.fixed_layout_pages[0].text_map.as_ref().unwrap()).clone();
+    map.lines[0].chars += 1;
+    parts.fixed_layout_pages[0].text_map = Some(std::sync::Arc::new(map));
+    let book = parts.into_book();
+    // 2 回目は、ページに覚えた答えを使う。
+    for _ in 0..2 {
+        let mut spreads = book
+            .fixed_layout_spread_pages(crate::Size::new(800.0, 400.0), &alone_off())
+            .unwrap();
+        assert_eq!(spreads.len(), 1);
+        let spread = spreads.remove(0);
+        let warnings = &spread.warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].chapter_index, Some(0));
+        assert!(warnings[0].message.contains("text positions"));
+        // 合わないページの行だけが無く、隣のページの行は残る。
+        let lines = spread.page.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+}
+
+/// 表紙も 2 枚ずつ組む。
+fn alone_off() -> crate::fixed_layout::FixedSpreadOptions {
+    crate::fixed_layout::FixedSpreadOptions::default().with_cover_alone(false)
+}
+
+/// 字の番号の対応を `bfchar` で決めた字体を持つ、1 ページの PDF。
+fn mapped(content: &str, pairs: &[(u8, &str)]) -> Vec<u8> {
+    let chars: String = pairs
+        .iter()
+        .map(|(code, to)| format!("<{code:02x}> <{to}>\n"))
+        .collect();
+    let map = format!(
+        "1 begincodespacerange <00> <FF> endcodespacerange {} beginbfchar\n{chars}endbfchar",
+        pairs.len()
+    );
+    let widths = "500 ".repeat(224);
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [6 0 R] /Count 1 >>".to_string(),
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n0\nendstream".to_string(),
+        format!("<< /Type /Font /Subtype /TrueType /BaseFont /Test /FirstChar 32 /Widths [{widths}] /ToUnicode 5 0 R >>"),
+        stream(&map),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Resources << /Font << /F1 4 0 R >> /XObject << /Im 3 0 R >> >> /Contents 7 0 R >>".to_string(),
+        stream(content),
+    ];
+    let objects: Vec<Vec<u8>> = objects.into_iter().map(String::into_bytes).collect();
+    assemble(&objects, "/Root 1 0 R")
+}
+
+/// 整えると字数の変わりうる行でも、本文と照合が合って、字の位置が使える。
+#[test]
+fn pages_with_awkward_lines_keep_their_positions() {
+    let pairs = [
+        (b'x', "0078"),
+        (b'a', "0061"),
+        (b'b', "0062"),
+        (b' ', "0020"),
+        (b'L', "00660069"),
+        (b'M', "D842DFB7"),
+        (b'N', "000D"),
+        (b'O', "000A"),
+        (b'P', "2028"),
+    ];
+    let cases = [
+        (
+            "空白だけの行",
+            "20 300 Td (x) Tj 0 -20 Td (   ) Tj 0 -20 Td (x) Tj",
+        ),
+        ("続いた空白", "20 300 Td (a    b) Tj"),
+        ("合字", "20 300 Td (aLb) Tj"),
+        ("BMP の外の字", "20 300 Td (aMb) Tj 0 -20 Td (x) Tj"),
+        ("行の中の改行の字", "20 300 Td (aNbOaPb) Tj 0 -20 Td (x) Tj"),
+        (
+            "後ろに付く図の段落",
+            "20 300 Td (ab) Tj ET 10 10 m 100 10 l 100 100 l 10 100 l h S 20 20 m 90 90 l S BT",
+        ),
+    ];
+    for (name, text) in cases {
+        let bytes = mapped(&scanned(text), &pairs);
+        let book = parse_pdf_book(&bytes, Path::new("m.pdf"), None, true)
+            .unwrap()
+            .into_book();
+        let mut spreads = book
+            .fixed_layout_spread_pages(crate::Size::new(200.0, 400.0), &alone_off())
+            .unwrap();
+        let spread = spreads.remove(0);
+        assert!(spread.warnings.is_empty(), "{name}: {:?}", spread.warnings);
+        assert!(!spread.page.lines().is_empty(), "{name}");
+    }
+}
+
+/// 右綴じでは見開きの左右が入れ替わり、字の位置は画像に付いていく。
+#[test]
+fn a_right_bound_spread_moves_the_positions_with_the_pictures() {
+    let book = open(&[
+        scanned("20 300 Td (Left) Tj"),
+        scanned("20 300 Td (Right) Tj"),
+    ]);
+    let mut options = alone_off();
+    options.direction = Some(crate::PageProgressionDirection::Rtl);
+    let mut spreads = book
+        .fixed_layout_spread_pages(crate::Size::new(800.0, 400.0), &options)
+        .unwrap();
+    let page = spreads.remove(0).page;
+    let at = |chapter, offset| crate::BookPosition::new(chapter, crate::CharOffset::new(offset));
+    let cell =
+        |chapter| page.rects_for_range(crate::BookRange::new(at(chapter, 0), at(chapter, 1)))[0];
+    assert!(cell(0).x > cell(1).x + 200.0, "{:?} {:?}", cell(0), cell(1));
+}
+
+/// ページをずらしたり縮めたりすると、字の位置も一緒に動く。
+#[test]
+fn positions_follow_the_page_when_it_is_moved_or_scaled() {
+    let book = open(&[scanned("20 300 Td (Hello) Tj")]);
+    let mut spreads = book
+        .fixed_layout_spread_pages(crate::Size::new(200.0, 400.0), &alone_off())
+        .unwrap();
+    let mut page = spreads.remove(0).page;
+    let at = |offset| crate::BookPosition::new(0, crate::CharOffset::new(offset));
+    let range = crate::BookRange::new(at(0), at(1));
+    let before = page.rects_for_range(range)[0];
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    page.translate(10.0, 20.0);
+    let moved = page.rects_for_range(range)[0];
+    assert!(near(moved.x, before.x + 10.0) && near(moved.y, before.y + 20.0));
+    page.scale_translate(2.0, 1.0, 3.0);
+    let scaled = page.rects_for_range(range)[0];
+    assert!(near(scaled.x, moved.x * 2.0 + 1.0) && near(scaled.width, moved.width * 2.0));
+    assert!(near(scaled.y, moved.y * 2.0 + 3.0) && near(scaled.height, moved.height * 2.0));
+    let point = (scaled.x + 1.0, scaled.y + scaled.height / 2.0);
+    assert_eq!(page.position_at_point(point.0, point.1), Some(at(0)));
+}
+
+/// 続きが多いページでも、範囲とキャレットは、途中の続きから読んで同じ字を答える。
+#[test]
+fn ranges_and_carets_are_read_from_the_middle_of_many_runs() {
+    let mut text = "20 390 Td ".to_string();
+    for row in 0..30 {
+        for _ in 0..3 {
+            // 1 字の続きと、何字かの続きを混ぜる。
+            text.push_str("(abc) Tj 20 0 Td (d) Tj 10 0 Td ");
+        }
+        text.push_str(if row < 29 { "-90 -12 Td " } else { "" });
+    }
+    let book = open(&[scanned(&text)]);
+    assert!(map_of(&book, 0).runs.len() > 2 * EDGE_STRIDE);
+    let before = crate::book::CHAPTERS_COUNTED.with(std::cell::Cell::get);
+    let mut spreads = book
+        .fixed_layout_spread_pages(crate::Size::new(200.0, 400.0), &alone_off())
+        .unwrap();
+    // 照合で読んだ本文から字数を覚えるので、数え直さない。
+    assert_eq!(
+        crate::book::CHAPTERS_COUNTED.with(std::cell::Cell::get),
+        before
+    );
+    let page = spreads.remove(0).page;
+    let at = |offset| crate::BookPosition::new(0, crate::CharOffset::new(offset));
+    let end = page.range().range().end().get();
+    let mut seen = 0;
+    for offset in 0..end {
+        let rects = page.rects_for_range(crate::BookRange::new(at(offset), at(offset + 1)));
+        let [cell] = rects[..] else {
+            continue;
+        };
+        if cell.width <= 0.0 {
+            continue;
+        }
+        let point = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+        let hit = page.char_at_point(point.0, point.1).unwrap();
+        assert_eq!(hit.range().start().get(), offset);
+        let caret = page.caret_rect(at(offset)).unwrap();
+        assert!(
+            (caret.x - cell.x).abs() < 1.0,
+            "{offset}: {caret:?} {cell:?}"
+        );
+        seen += 1;
+    }
+    assert!(seen > 300, "{seen}");
+    // 最後の字の後ろは、最後の字の右。
+    assert!(page.caret_rect(at(end)).is_some());
 }

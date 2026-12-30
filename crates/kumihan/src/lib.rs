@@ -1815,7 +1815,9 @@ pub enum LayoutWarningKind {
     /// book because it is damaged or not supported. The rest was laid out
     /// without it. A font that is taken out of the book but cannot be decoded
     /// is left out without this notice; for an image there is
-    /// [`LayoutWarningKind::ImageUnreadable`].
+    /// [`LayoutWarningKind::ImageUnreadable`]. It is also given when the text
+    /// positions of a page of a fixed layout do not match its text, which
+    /// leaves that page without them.
     ///
     /// [`LayoutWarning::chapter_index`] is `None` for a font, which belongs to
     /// the whole book.
@@ -3276,6 +3278,7 @@ fn merge_scroll_pages(
         ligatures: None,
         groups: None,
         spread_pages: Vec::new(),
+        text_layers: Vec::new(),
         chapter_index,
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
@@ -3997,6 +4000,7 @@ mod tests {
             ligatures: None,
             groups: None,
             spread_pages: Vec::new(),
+            text_layers: Vec::new(),
             chapter_index,
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),

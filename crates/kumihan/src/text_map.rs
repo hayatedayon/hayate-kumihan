@@ -24,8 +24,6 @@ pub(crate) struct PageTextMap {
     /// 続き 64 個ごとの、その続きの `edges` の始まり。ある続きの始まりは、
     /// ここから前の続き（63 個まで）の字数を足して求める。
     pub(crate) edge_starts: Box<[u32]>,
-    /// 画像がページの 95 % 以上を覆う。
-    pub(crate) covers_page: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +57,23 @@ pub(crate) struct MapRun {
 }
 
 impl PageTextMap {
+    /// `text`（章の平文）の初めの段落が、行の始まりと字数のとおりか。
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        let mut paragraphs = text.split('\n');
+        let mut start = 0u32;
+        self.lines.iter().all(|line| {
+            let Some(chars) = paragraphs
+                .next()
+                .and_then(|paragraph| u32::try_from(paragraph.chars().count()).ok())
+            else {
+                return false;
+            };
+            let matched = line.start == start && line.chars == chars;
+            start = start.saturating_add(chars).saturating_add(1);
+            matched
+        })
+    }
+
     /// 持つメモリの大きさ。
     pub(crate) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()

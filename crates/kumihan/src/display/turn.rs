@@ -32,7 +32,7 @@ pub enum PageTurn {
 
 impl PageTurn {
     /// 長さと向きを持つ量を回す。
-    fn vector(self, x: f32, y: f32) -> (f32, f32) {
+    pub(super) fn vector(self, x: f32, y: f32) -> (f32, f32) {
         match self {
             PageTurn::Right => (-y, x),
             PageTurn::Left => (y, -x),
@@ -77,7 +77,7 @@ impl PageTurn {
     }
 
     /// 大きさ `width` x `height` の箱の中の矩形を、回した箱の中の矩形にする。
-    fn rect(self, r: Rect, width: f32, height: f32) -> Rect {
+    pub(super) fn rect(self, r: Rect, width: f32, height: f32) -> Rect {
         match self {
             PageTurn::Right => Rect::new(height - r.y - r.height, r.x, r.height, r.width),
             PageTurn::Left => Rect::new(r.y, width - r.x - r.width, r.height, r.width),
@@ -415,6 +415,9 @@ impl Page {
         }
         for line in &mut self.lines {
             turn.line(line, page);
+        }
+        for layer in &mut self.text_layers {
+            layer.turn(turn, page);
         }
         for part in &mut self.spread_pages {
             part.inline = turn.flow(part.inline);
