@@ -275,15 +275,52 @@ pub(super) struct Spec<'a> {
 
 /// 並びの面 `member` で引く指定。本の面は、面が持つ太さと宣言の傾きを使う。
 fn member_spec<'a>(fs: &mut FontSystem, spec: &Spec<'a>, member: &Member) -> Spec<'a> {
-    let weight = match member.italic {
+    let weight = member_weight(fs, spec, member);
+    member_weighted(spec, member, weight)
+}
+
+/// 並びの面 `member` を引く太さ。
+fn member_weight(fs: &mut FontSystem, spec: &Spec<'_>, member: &Member) -> Weight {
+    match member.italic {
         Some(_) => Weight(fs.book_weight(member.id, spec.asked.0)),
         None => spec.asked,
-    };
+    }
+}
+
+/// 太さを決めた後の、並びの面を引く指定。
+fn member_weighted<'a>(spec: &Spec<'a>, member: &Member, weight: Weight) -> Spec<'a> {
     Spec {
         weight,
         declared_italic: member.italic,
         ..*spec
     }
+}
+
+/// 並びの次の面と、その面を引く太さを返す。最後の値は、読み込めない面があったか。
+/// 並びの無い指定の道に命令を足さないように、呼ぶ側に取り込ませない。
+#[inline(never)]
+fn next_member<'m>(
+    fs: &mut FontSystem,
+    listed: &mut impl Iterator<Item = &'m Member>,
+    run: &str,
+    spec: &Spec<'_>,
+) -> (Option<&'m Member>, Option<Arc<Face>>, Weight, bool) {
+    let mut lost = false;
+    for member in listed {
+        // 受け持つ字が無い面は、引かない（後でほどく面はほどかない）。
+        if !run.chars().any(|c| member.covers(c))
+            || spec.stop.is_some_and(super::RunShared::cancelled)
+        {
+            continue;
+        }
+        // 太さを読むのも面をほどくので、引く面だけ。
+        let weight = member_weight(fs, spec, member);
+        if let Some(face) = fs.face(member.id, weight.0) {
+            return (Some(member), Some(face), weight, lost);
+        }
+        lost = true;
+    }
+    (None, None, spec.weight, lost)
 }
 
 /// 1 つの語が作ってよい字形の数（語の字数に比例する上限）。字体が 1 字に何百もの字形を作らせても
@@ -1129,10 +1166,17 @@ impl NativeShaper {
                 weight,
                 italic,
             } = kept;
-            let spec = &Spec {
-                weight,
-                declared_italic: italic,
-                ..*spec
+            // 並びの無い指定は、覚えた面も指定のとおりに引くので、写さない。
+            let own;
+            let spec = if spec.group.is_some() {
+                own = Spec {
+                    weight,
+                    declared_italic: italic,
+                    ..*spec
+                };
+                &own
+            } else {
+                spec
             };
             let (glyphs, _) = glyphs_of(
                 std::iter::once(unit),
@@ -1221,20 +1265,19 @@ impl NativeShaper {
         let mut listed = members.into_iter().flat_map(|group| group.members.iter());
         let mut groups = candidates.groups();
         let run = &line[range.clone()];
+        // 引いた面が並びの面なら、その面と太さ。候補の面の道には値を増やさないので、ここで渡す。
+        let picked = std::cell::Cell::new(None::<(&Member, Weight)>);
         let mut next_face = || {
-            for member in listed.by_ref() {
-                // 受け持つ字が無い面は、引かない（後でほどく面はほどかない）。
-                if !run.chars().any(|c| member.covers(c))
-                    || spec.stop.is_some_and(super::RunShared::cancelled)
-                {
-                    continue;
+            if members.is_some() {
+                let (member, face, weight, lost) = next_member(fs, &mut listed, run, spec);
+                if lost {
+                    broken.set(true);
                 }
-                // 太さを読むのも面をほどくので、引く面だけ。
-                let spec = member_spec(fs, spec, member);
-                if let Some(face) = fs.face(member.id, spec.weight.0) {
-                    return Some((member.id, face, Some(member), spec));
+                if let (Some(member), Some(face)) = (member, face) {
+                    picked.set(Some((member, weight)));
+                    return Some((member.id, face));
                 }
-                broken.set(true);
+                picked.set(None);
             }
             loop {
                 let found = groups.next()?.iter().find_map(|&id| {
@@ -1252,7 +1295,7 @@ impl NativeShaper {
                 };
                 if !tried.contains(&id) {
                     tried.push(id);
-                    return Some((id, face, None, *spec));
+                    return Some((id, face));
                 }
             }
         };
@@ -1287,8 +1330,15 @@ impl NativeShaper {
                     .is_some_and(|c| !member.covers(c))
             })
         };
-        while let Some((id, face, member, spec)) = next_face() {
-            let spec = &spec;
+        while let Some((id, face)) = next_face() {
+            let own;
+            let (member, spec) = match picked.get() {
+                Some((member, weight)) => {
+                    own = member_weighted(spec, member, weight);
+                    (Some(member), &own)
+                }
+                None => (None, spec),
+            };
             if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
                 first = Some(all_missing(&face, run, range.start, rtl, spec));
                 skipped = Some((face, *spec));
@@ -1331,10 +1381,17 @@ impl NativeShaper {
         // 分けて組んだまとまりの字の種類。面ごとの cmap の引き直しを、字の種類の数で済ませる。
         let mut wanted: std::collections::BTreeSet<char> = split.values().copied().collect();
         while !missing.is_empty() || !split.is_empty() {
-            let Some((id, face, member, spec)) = next_face() else {
+            let Some((id, face)) = next_face() else {
                 break;
             };
-            let spec = &spec;
+            let own;
+            let (member, spec) = match picked.get() {
+                Some((member, weight)) => {
+                    own = member_weighted(spec, member, weight);
+                    (Some(member), &own)
+                }
+                None => (None, spec),
+            };
             if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
                 continue;
             }
