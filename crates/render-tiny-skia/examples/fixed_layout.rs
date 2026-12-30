@@ -4,11 +4,7 @@
 
 pub mod sample;
 
-use hayate_kumihan::fixed_layout::{
-    fixed_layout_scroll_placements, fixed_layout_spread_page, fixed_layout_spreads_with_options,
-    fixed_layout_width_placement, FixedSpreadOptions,
-};
-use hayate_kumihan::{open_bytes, Format};
+use hayate_kumihan::{open_bytes, FixedSpreadOptions, Format, Size};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use sample::{Args, Result};
 
@@ -34,22 +30,27 @@ pub fn run(args: &Args) -> Result<()> {
 
     // 見開き。表紙は 1 枚で出す。
     let options = FixedSpreadOptions::default().with_cover_alone(true);
-    let spreads = fixed_layout_spreads_with_options(session.book(), WIDTH, HEIGHT, &options);
+    let spreads = session
+        .book()
+        .fixed_layout_spreads(Size::new(WIDTH, HEIGHT), &options);
     println!("{} spreads", spreads.len());
     let first = spreads.first().ok_or("the book has no page")?;
     // 画像だけのページは、組版なしで作れる。
-    let drawn = fixed_layout_spread_page(session.book(), first, WIDTH, HEIGHT)?;
+    let drawn = session
+        .book()
+        .fixed_layout_spread_page(first, Size::new(WIDTH, HEIGHT))?;
     args.save(&mut renderer, &drawn.page, "spread.png")?;
     // 字を持つページは、セッションで組む。
     let second = spreads.get(1).unwrap_or(first);
-    let typeset = session.fixed_layout_spread_page_typeset(second, WIDTH, HEIGHT, &settings)?;
+    let typeset =
+        session.fixed_layout_spread_page_typeset(second, Size::new(WIDTH, HEIGHT), &settings)?;
     args.save(&mut renderer, &typeset.page, "spread-typeset.png")?;
 
     // 幅合わせと 1.5 倍、縦に並べて送る表示。
-    if let Some(placement) = fixed_layout_width_placement(session.book(), 0, WIDTH, 1.5) {
+    if let Some(placement) = session.book().fixed_layout_width_placement(0, WIDTH, 1.5) {
         println!("page 1 at {:?}, scale {}", placement.rect, placement.scale);
     }
-    let column = fixed_layout_scroll_placements(session.book(), WIDTH, 1.0);
+    let column = session.book().fixed_layout_scroll_placements(WIDTH, 1.0);
     // 読んでいるページは、窓の中ほどの線が当たるページ。
     let middle = HEIGHT * 1.5 + HEIGHT / 2.0;
     let seen = column

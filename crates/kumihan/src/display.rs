@@ -5613,8 +5613,7 @@ mod tests {
             .unwrap()
             .fixed_layout_spread_page_typeset(
                 &spread,
-                1200.0,
-                800.0,
+                Size::new(1200.0, 800.0),
                 &crate::LayoutSettings::default(),
             )
             .unwrap()

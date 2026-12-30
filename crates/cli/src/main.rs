@@ -11,9 +11,9 @@
 //! that the PNG is drawn at, so `--scale 2` writes a PNG twice as wide and as
 //! high as the default, with the same page breaks.
 
-use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::{
-    Color, Engine, Highlight, LayoutSettings, SearchOptions, UnreadChapter, WritingMode,
+    Color, Engine, FixedSpreadOptions, Highlight, LayoutSettings, SearchOptions, Size,
+    UnreadChapter, WritingMode,
 };
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 use std::path::PathBuf;
@@ -127,7 +127,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // そのとき `pages` は選んだ見開き 1 つだけで、番号は `first_index` から数える。
     let (mut pages, first_index) = if args.iter().any(|a| a == "--fixed") {
         let (width, height) = (settings.page_width * 2.0, settings.page_height);
-        let spreads = fixed_layout_spreads(&book, width, height, true);
+        let spreads =
+            book.fixed_layout_spreads(Size::new(width, height), &FixedSpreadOptions::default());
         println!("fixed_spreads={}", spreads.len());
         let spread = spreads
             .get(page)
@@ -136,7 +137,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sheet = engine
             .session(book.clone())
             .and_then(|mut session| {
-                session.fixed_layout_spread_page_typeset(spread, width, height, &settings)
+                session.fixed_layout_spread_page_typeset(
+                    spread,
+                    Size::new(width, height),
+                    &settings,
+                )
             })
             .unwrap_or_else(|e| {
                 eprintln!("layout failed: {e}");

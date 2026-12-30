@@ -1466,7 +1466,8 @@ pub enum RenditionSpread {
     None,
     /// `landscape`: in a landscape window.
     Landscape,
-    /// `portrait`: in a portrait window.
+    /// `portrait`: in a portrait window. EPUB 3.3 deprecates this value,
+    /// and says reading systems should treat it as `both`.
     Portrait,
     /// `both`: in either.
     Both,
@@ -2178,7 +2179,7 @@ impl Book {
     /// (`rendition:layout` = `pre-paginated`, globally or on a
     /// spine item). This core typesets reflowable text only;
     /// fixed-layout page images reach the renderer as a display
-    /// list via `fixed_layout::fixed_layout_spread_pages`.
+    /// list via [`fixed_layout_spread_pages`](Book::fixed_layout_spread_pages).
     pub fn is_fixed_layout(&self) -> bool {
         self.fixed_layout
     }
@@ -2225,7 +2226,7 @@ impl Book {
     /// fixed-layout books as images. Empty for reflowable books.
     /// This core does not typeset these pages; their images are
     /// placed into a display list by
-    /// `fixed_layout::fixed_layout_spread_page` (pages without a
+    /// [`fixed_layout_spread_page`](Book::fixed_layout_spread_page) (pages without a
     /// decodable image become empty pages there).
     pub fn fixed_layout_pages(&self) -> &[FixedLayoutPage] {
         &self.fixed_layout_pages

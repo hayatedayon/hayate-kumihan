@@ -49,12 +49,11 @@ use hayate_kumihan::display::{
     GlyphRole, Gradient, GradientKind, ImagePlacement, LinkArea, LinkTarget, Page, RectView,
     Shadow, Transform,
 };
-use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::Glyph;
 use hayate_kumihan::Item;
 use hayate_kumihan::{
-    Book, BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, ScrollMode, StrokeOrder,
-    WritingMode,
+    Book, BookSession, Engine, FixedSpreadOptions, FontId, Fonts, LayoutSettings, NonLinear,
+    ScrollMode, Size, StrokeOrder, WritingMode,
 };
 
 /// 本の入った場所。環境変数で必ず渡す（道具の中に既定の場所は持たない）。
@@ -212,22 +211,22 @@ pub(crate) fn layout_pages(
         LayoutKind::Fixed => {
             let (w, h) = FIXED_VIEWPORT;
             let mut pages = Vec::new();
-            let spreads = fixed_layout_spreads(session.book(), w, h, true);
+            let spreads = session
+                .book()
+                .fixed_layout_spreads(Size::new(w, h), &FixedSpreadOptions::default());
             for spread in spreads {
                 let laid = session
-                    .fixed_layout_spread_page_typeset(&spread, w, h, settings)
+                    .fixed_layout_spread_page_typeset(&spread, Size::new(w, h), settings)
                     .expect("見開きを組む");
                 warnings.extend(laid.warnings);
                 pages.push(laid.page);
             }
             for index in 0..session.book().fixed_layout_pages().len() {
                 let laid = session
-                    .fixed_layout_single_page_typeset(index, w, h, settings)
+                    .fixed_layout_single_page_typeset(index, Size::new(w, h), settings)
                     .expect("1 ページを組む");
-                if let Some(laid) = laid {
-                    warnings.extend(laid.warnings);
-                    pages.push(laid.page);
-                }
+                warnings.extend(laid.warnings);
+                pages.push(laid.page);
             }
             pages
         }
@@ -1415,9 +1414,8 @@ mod tests {
         let page = engine
             .session(book)
             .expect("本を開く")
-            .fixed_layout_single_page_typeset(1, 1000.0, 1400.0, &settings)
+            .fixed_layout_single_page_typeset(1, Size::new(1000.0, 1400.0), &settings)
             .expect("組む")
-            .expect("ページがある")
             .page;
         // 文書の中では、うしろ（-1）・前（3）・間（1）・手前（2）の順に書いてある。
         let position = |rgb: [u8; 3]| {

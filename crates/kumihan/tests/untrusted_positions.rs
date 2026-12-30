@@ -11,16 +11,11 @@ use std::collections::BTreeSet;
 
 use common::*;
 use hayate_kumihan::cache::PaginationCache;
-use hayate_kumihan::cover::page_thumbnail_png;
-use hayate_kumihan::fixed_layout::{
-    fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spreads,
-    fixed_layout_width_placement,
-};
 use hayate_kumihan::reading::{spread_for_page, spread_layout};
 use hayate_kumihan::{
     A11yOptions, A11yTextUnit, Book, BookBuilder, BookPosition, BookRange, CancelToken,
-    ChapterRange, CharOffset, Color, Engine, Highlight, LayoutControl, NonLinear, ScrollMode,
-    SearchOptions, SpeechOptions, SsmlOptions, TextRange, TocItem,
+    ChapterRange, CharOffset, Color, Engine, FixedSpreadOptions, Highlight, LayoutControl,
+    NonLinear, ScrollMode, SearchOptions, Size, SpeechOptions, SsmlOptions, TextRange, TocItem,
 };
 
 /// このスレッドで確保したバイト数を数える割り当て器。呼んだスレッドだけを数えるので、
@@ -225,7 +220,8 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         .hits
         .remove(0);
     let flat = spread_layout(2, &Default::default());
-    let fixed = fixed_layout_spreads(&pictures, 800.0, 600.0, true);
+    let fixed =
+        pictures.fixed_layout_spreads(Size::new(800.0, 600.0), &FixedSpreadOptions::default());
     let red = Color::rgba(255, 0, 0, 80);
 
     // 1 回目の呼び出しで作る控え（フォントなど）を、確保を数える前に作っておく。
@@ -293,18 +289,18 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         for paged in [&pictures, &book] {
             let _ = call!(
                 seen,
-                "page_thumbnail_png",
-                page_thumbnail_png(paged, n, 40, 40)
+                "Book.page_thumbnail_png",
+                paged.page_thumbnail_png(n, Size::new(40, 40))
             );
             let _ = call!(
                 seen,
-                "fixed_layout_single_page",
-                fixed_layout_single_page(paged, n, 800.0, 600.0)
+                "Book.fixed_layout_single_page",
+                paged.fixed_layout_single_page(n, Size::new(800.0, 600.0))
             );
             let _ = call!(
                 seen,
-                "fixed_layout_width_placement",
-                fixed_layout_width_placement(paged, n, 800.0, 1.0)
+                "Book.fixed_layout_width_placement",
+                paged.fixed_layout_width_placement(n, 800.0, 1.0)
             );
         }
         let _ = call!(
@@ -320,15 +316,14 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         let _ = call!(
             seen,
             "BookSession.fixed_layout_single_page_typeset",
-            picture_session.fixed_layout_single_page_typeset(n, 800.0, 600.0, &settings)
+            picture_session.fixed_layout_single_page_typeset(n, Size::new(800.0, 600.0), &settings)
         );
         let _ = call!(
             seen,
             "BookSession.fixed_layout_single_page_typeset_with",
             picture_session.fixed_layout_single_page_typeset_with(
                 n,
-                800.0,
-                600.0,
+                Size::new(800.0, 600.0),
                 &settings,
                 LayoutControl::new()
             )
@@ -339,21 +334,24 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             }
             let _ = call!(
                 seen,
-                "fixed_layout_spread_page",
-                fixed_layout_spread_page(&pictures, &spread, 800.0, 600.0)
+                "Book.fixed_layout_spread_page",
+                pictures.fixed_layout_spread_page(&spread, Size::new(800.0, 600.0))
             );
             let _ = call!(
                 seen,
                 "BookSession.fixed_layout_spread_page_typeset",
-                picture_session.fixed_layout_spread_page_typeset(&spread, 800.0, 600.0, &settings)
+                picture_session.fixed_layout_spread_page_typeset(
+                    &spread,
+                    Size::new(800.0, 600.0),
+                    &settings
+                )
             );
             let _ = call!(
                 seen,
                 "BookSession.fixed_layout_spread_page_typeset_with",
                 picture_session.fixed_layout_spread_page_typeset_with(
                     &spread,
-                    800.0,
-                    600.0,
+                    Size::new(800.0, 600.0),
                     &settings,
                     LayoutControl::new()
                 )

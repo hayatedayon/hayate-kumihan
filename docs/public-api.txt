@@ -216,7 +216,15 @@ Book | struct | {  ..private }
     .external_links_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<BookLink>>
     .chapter_images:fn(self: &Self) -> Result<Vec<ChapterImage>>
     .chapter_images_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<ChapterImage>>
-    .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
+    .cover_image:fn(self: &Self) -> Option<CoverImage>
+    .cover_thumbnail_png:fn(self: &Self, max: Size<u32>) -> Result<Option<Vec<u8>>>
+    .page_thumbnail_png:fn(self: &Self, page_index: usize, max: Size<u32>) -> Result<Option<Vec<u8>>>
+    .fixed_layout_spreads:fn(self: &Self, viewport: Size, options: &FixedSpreadOptions) -> Vec<FixedSpread>
+    .fixed_layout_width_placement:fn(self: &Self, page_index: usize, viewport_width: f32, zoom: f32) -> Option<PagePlacement>
+    .fixed_layout_scroll_placements:fn(self: &Self, viewport_width: f32, zoom: f32) -> Vec<PagePlacement>
+    .fixed_layout_spread_page:fn(self: &Self, spread: &FixedSpread, viewport: Size) -> Result<FixedPageLayout>
+    .fixed_layout_spread_pages:fn(self: &Self, viewport: Size, options: &FixedSpreadOptions) -> Result<Vec<FixedPageLayout>>
+    .fixed_layout_single_page:fn(self: &Self, page_index: usize, viewport: Size) -> Result<FixedPageLayout>
     .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
     .overlay_total_duration_ms:fn(self: &Self) -> u64
     .footnotes:fn(self: &Self) -> Result<FootnoteList>
@@ -269,7 +277,7 @@ BookFingerprint | struct | {  ..private }
 BookInfo | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-    .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
+    .cover_thumbnail_png:fn(self: &Self, max: Size<u32>) -> Result<Option<Vec<u8>>>
     .format:fn(self: &Self) -> Option<Format>
     .title:fn(self: &Self) -> &str
     .metadata:fn(self: &Self) -> &Metadata
@@ -339,12 +347,12 @@ BookSession | struct | {  ..private }
     .paginate_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Paginated>
     .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
     .layout_chapter_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
-    .fixed_layout_spread_page_typeset:fn(self: &mut Self, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<PageLayout>
-    .fixed_layout_spread_page_typeset_with:fn(self: &mut Self, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
-    .fixed_layout_page_typeset:fn(self: &mut Self, page_index: usize, settings: &LayoutSettings) -> Result<Option<PageLayout>>
-    .fixed_layout_page_typeset_with:fn(self: &mut Self, page_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Option<PageLayout>>
-    .fixed_layout_single_page_typeset:fn(self: &mut Self, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<Option<PageLayout>>
-    .fixed_layout_single_page_typeset_with:fn(self: &mut Self, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Option<PageLayout>>
+    .fixed_layout_spread_page_typeset:fn(self: &mut Self, spread: &FixedSpread, viewport: Size, settings: &LayoutSettings) -> Result<PageLayout>
+    .fixed_layout_spread_page_typeset_with:fn(self: &mut Self, spread: &FixedSpread, viewport: Size, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
+    .fixed_layout_page_typeset:fn(self: &mut Self, page_index: usize, settings: &LayoutSettings) -> Result<PageLayout>
+    .fixed_layout_page_typeset_with:fn(self: &mut Self, page_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
+    .fixed_layout_single_page_typeset:fn(self: &mut Self, page_index: usize, viewport: Size, settings: &LayoutSettings) -> Result<PageLayout>
+    .fixed_layout_single_page_typeset_with:fn(self: &mut Self, page_index: usize, viewport: Size, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
     .layout_chapter_scroll:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode) -> Result<PageLayout>
     .layout_chapter_scroll_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode, control: LayoutControl<'_>) -> Result<PageLayout>
 BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, unread: Vec<UnreadChapter> }
@@ -489,6 +497,9 @@ Cover | struct [non_exhaustive] | {  ..private }
     .width:fn(self: &Self) -> Option<u32>
     .height:fn(self: &Self) -> Option<u32>
     .bytes:fn(self: &Self) -> Option<&Arc<[u8]>>
+CoverImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32>, bytes: Arc<[u8]> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 Creator | struct [non_exhaustive] | { name: String, role: Option<String>, file_as: Option<String>, id: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -594,6 +605,12 @@ FixedPageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWa
 FixedSpread | struct [non_exhaustive] | { placements: Vec<PagePlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+FixedSpreadOptions | struct [non_exhaustive] | { cover_alone: bool, shifted: bool, direction: Option<PageProgressionDirection> }
+    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .with_cover_alone:fn(self: Self, value: bool) -> Self
+    .with_shifted:fn(self: Self, value: bool) -> Self
+    .with_direction:fn<impl Into<Option<PageProgressionDirection>>>(self: Self, value: impl Into) -> Self
 FlowDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom, BottomToTop }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1506,7 +1523,15 @@ book::Book | struct | {  ..private }
     .external_links_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<BookLink>>
     .chapter_images:fn(self: &Self) -> Result<Vec<ChapterImage>>
     .chapter_images_with:fn(self: &Self, cancel: &CancelToken) -> Result<Vec<ChapterImage>>
-    .cover_thumbnail_png:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
+    .cover_image:fn(self: &Self) -> Option<CoverImage>
+    .cover_thumbnail_png:fn(self: &Self, max: Size<u32>) -> Result<Option<Vec<u8>>>
+    .page_thumbnail_png:fn(self: &Self, page_index: usize, max: Size<u32>) -> Result<Option<Vec<u8>>>
+    .fixed_layout_spreads:fn(self: &Self, viewport: Size, options: &FixedSpreadOptions) -> Vec<FixedSpread>
+    .fixed_layout_width_placement:fn(self: &Self, page_index: usize, viewport_width: f32, zoom: f32) -> Option<PagePlacement>
+    .fixed_layout_scroll_placements:fn(self: &Self, viewport_width: f32, zoom: f32) -> Vec<PagePlacement>
+    .fixed_layout_spread_page:fn(self: &Self, spread: &FixedSpread, viewport: Size) -> Result<FixedPageLayout>
+    .fixed_layout_spread_pages:fn(self: &Self, viewport: Size, options: &FixedSpreadOptions) -> Result<Vec<FixedPageLayout>>
+    .fixed_layout_single_page:fn(self: &Self, page_index: usize, viewport: Size) -> Result<FixedPageLayout>
     .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
     .overlay_total_duration_ms:fn(self: &Self) -> u64
     .footnotes:fn(self: &Self) -> Result<FootnoteList>
@@ -1752,9 +1777,7 @@ cover | mod |
 cover::CoverImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32>, bytes: Arc<[u8]> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-cover::cover_image | function | fn(book: &Book) -> Option<CoverImage>
-cover::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
-cover::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>>
+cover::image_thumbnail_png | function | fn(bytes: &[u8], max: Size<u32>) -> Result<Option<Vec<u8>>>
 display | mod | 
 display::BlendMode | enum [non_exhaustive] | { Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -2085,13 +2108,6 @@ fixed_layout::FixedSpreadOptions | struct [non_exhaustive] | { cover_alone: bool
     .with_cover_alone:fn(self: Self, value: bool) -> Self
     .with_shifted:fn(self: Self, value: bool) -> Self
     .with_direction:fn<impl Into<Option<PageProgressionDirection>>>(self: Self, value: impl Into) -> Self
-fixed_layout::fixed_layout_scroll_placements | function | fn(book: &Book, viewport_width: f32, zoom: f32) -> Vec<PagePlacement>
-fixed_layout::fixed_layout_single_page | function | fn(book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32) -> Result<Option<FixedPageLayout>>
-fixed_layout::fixed_layout_spread_page | function | fn(book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32) -> Result<FixedPageLayout>
-fixed_layout::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Result<Vec<FixedPageLayout>>
-fixed_layout::fixed_layout_spreads | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Vec<FixedSpread>
-fixed_layout::fixed_layout_spreads_with_options | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, options: &FixedSpreadOptions) -> Vec<FixedSpread>
-fixed_layout::fixed_layout_width_placement | function | fn(book: &Book, page_index: usize, viewport_width: f32, zoom: f32) -> Option<PagePlacement>
 fonts | mod | 
 fonts::FaceInfo | struct | {  ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq

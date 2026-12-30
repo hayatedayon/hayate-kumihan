@@ -34,6 +34,7 @@ use crate::speech::{
     book_ssml_without, chapter_ssml_without, in_window, segments_without, sentence_in_chapter,
     SpeechOptions, SpeechSegments, Ssml, SsmlOptions,
 };
+use crate::Size;
 use crate::{
     book::{self, ImageProblem},
     layout, merge_scroll_pages, Book, BookPosition, ChapterRange, Engine, Error, ErrorKind,
@@ -2048,7 +2049,7 @@ impl BookSession {
     /// text, with more than one image, or without a page
     /// image. A page that only shows one image behaves
     /// exactly like
-    /// [`fixed_layout_spread_page`](crate::fixed_layout::fixed_layout_spread_page).
+    /// [`Book::fixed_layout_spread_page`](crate::Book::fixed_layout_spread_page).
     ///
     /// A typeset page is one sheet of its declared size,
     /// measured from its top left corner, and is scaled into
@@ -2074,17 +2075,10 @@ impl BookSession {
     pub fn fixed_layout_spread_page_typeset(
         &mut self,
         spread: &FixedSpread,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Size,
         settings: &LayoutSettings,
     ) -> Result<PageLayout> {
-        self.fixed_layout_spread_page_typeset_with(
-            spread,
-            viewport_width,
-            viewport_height,
-            settings,
-            LayoutControl::new(),
-        )
+        self.fixed_layout_spread_page_typeset_with(spread, viewport, settings, LayoutControl::new())
     }
 
     /// [`BookSession::fixed_layout_spread_page_typeset`] that can be cancelled
@@ -2094,12 +2088,12 @@ impl BookSession {
     pub fn fixed_layout_spread_page_typeset_with(
         &mut self,
         spread: &FixedSpread,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Size,
         settings: &LayoutSettings,
         mut control: LayoutControl<'_>,
     ) -> Result<PageLayout> {
         self.catch_panic(stringify!(fixed_layout_spread_page_typeset), |session| {
+            let (viewport_width, viewport_height) = (viewport.width, viewport.height);
             let settings = settings.checked()?;
             let held = session.fonts.user_font_holds();
             let laid_out = session.fixed_layout_spread_page_typeset_unguarded(
@@ -2295,8 +2289,8 @@ impl BookSession {
     /// the sheet, positions are measured from its top left corner, and
     /// [`range`](Page::range) is the whole text of its chapter. A page that
     /// only shows its picture comes in the same shape. A page with neither a
-    /// chapter nor a picture comes back blank. `Ok(None)` when the page does
-    /// not exist.
+    /// chapter nor a picture comes back blank. A `page_index` past the fixed
+    /// pages is [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
     ///
     /// Use it to select and highlight text, two pages of a spread each on its
     /// own, and lay the result over the drawn spread with the
@@ -2310,7 +2304,7 @@ impl BookSession {
         &mut self,
         page_index: usize,
         settings: &LayoutSettings,
-    ) -> Result<Option<PageLayout>> {
+    ) -> Result<PageLayout> {
         self.fixed_layout_page_typeset_with(page_index, settings, LayoutControl::new())
     }
 
@@ -2321,7 +2315,7 @@ impl BookSession {
         page_index: usize,
         settings: &LayoutSettings,
         mut control: LayoutControl<'_>,
-    ) -> Result<Option<PageLayout>> {
+    ) -> Result<PageLayout> {
         self.catch_panic(stringify!(fixed_layout_page_typeset), |session| {
             let settings = settings.checked()?;
             let held = session.fonts.user_font_holds();
@@ -2331,7 +2325,7 @@ impl BookSession {
                 .get(page_index)
                 .map(crate::book::FixedLayoutPage::sheet_size)
             else {
-                return Ok(None);
+                return Err(Error::invalid_input(crate::fixed_layout::PAGE_OUT_OF_RANGE));
             };
             // 画面を紙の大きさにすると、倍率は 1 で左上が原点になる。
             let laid_out = session.fixed_layout_single_page_typeset_unguarded(
@@ -2341,25 +2335,24 @@ impl BookSession {
                 &settings,
                 &mut control,
             )?;
-            Ok(laid_out.map(|laid_out| laid_out.keeping(&held)))
+            Ok(laid_out.keeping(&held))
         })
-        .map(|(key, laid_out)| laid_out.map(|laid_out| self.lent_page(laid_out, key)))
+        .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
 
     /// Single fixed-layout page, typesetting text-only pages;
-    /// see [`BookSession::fixed_layout_spread_page_typeset`]. `Ok(None)`
-    /// when the page does not exist or the viewport is empty.
+    /// see [`BookSession::fixed_layout_spread_page_typeset`]. A `page_index`
+    /// past the fixed pages, or a viewport that is not positive, is
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
     pub fn fixed_layout_single_page_typeset(
         &mut self,
         page_index: usize,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Size,
         settings: &LayoutSettings,
-    ) -> Result<Option<PageLayout>> {
+    ) -> Result<PageLayout> {
         self.fixed_layout_single_page_typeset_with(
             page_index,
-            viewport_width,
-            viewport_height,
+            viewport,
             settings,
             LayoutControl::new(),
         )
@@ -2370,12 +2363,12 @@ impl BookSession {
     pub fn fixed_layout_single_page_typeset_with(
         &mut self,
         page_index: usize,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Size,
         settings: &LayoutSettings,
         mut control: LayoutControl<'_>,
-    ) -> Result<Option<PageLayout>> {
+    ) -> Result<PageLayout> {
         self.catch_panic(stringify!(fixed_layout_single_page_typeset), |session| {
+            let (viewport_width, viewport_height) = (viewport.width, viewport.height);
             let settings = settings.checked()?;
             let held = session.fonts.user_font_holds();
             let laid_out = session.fixed_layout_single_page_typeset_unguarded(
@@ -2385,9 +2378,9 @@ impl BookSession {
                 &settings,
                 &mut control,
             )?;
-            Ok(laid_out.map(|laid_out| laid_out.keeping(&held)))
+            Ok(laid_out.keeping(&held))
         })
-        .map(|(key, laid_out)| laid_out.map(|laid_out| self.lent_page(laid_out, key)))
+        .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
 
     fn fixed_layout_single_page_typeset_unguarded(
@@ -2397,16 +2390,16 @@ impl BookSession {
         viewport_height: f32,
         settings: &LayoutSettings,
         control: &mut LayoutControl<'_>,
-    ) -> Result<Option<LaidPage>> {
+    ) -> Result<LaidPage> {
         control.check()?;
         let book = self.book.clone();
         let Some(fixed) = book.fixed_pages().get(page_index) else {
-            return Ok(None);
+            return Err(Error::invalid_input(crate::fixed_layout::PAGE_OUT_OF_RANGE));
         };
         if !(viewport_width.is_finite() && viewport_width > 0.0)
             || !(viewport_height.is_finite() && viewport_height > 0.0)
         {
-            return Ok(None);
+            return Err(Error::invalid_input(crate::fixed_layout::EMPTY_VIEWPORT));
         }
         let (pw, ph) = fixed.sheet_size();
         let scale = (viewport_width / pw).min(viewport_height / ph);
@@ -2431,7 +2424,6 @@ impl BookSession {
             settings,
             control,
         )
-        .map(Some)
     }
 
     /// Lay out one chapter as a single continuous display list
@@ -6642,7 +6634,7 @@ mod tests {
         let mut session = Engine::new().session(book).unwrap();
         drop(armed);
         let layout = session
-            .fixed_layout_spread_page_typeset(&spread, 1200.0, 800.0, &settings())
+            .fixed_layout_spread_page_typeset(&spread, Size::new(1200.0, 800.0), &settings())
             .unwrap();
         let fonts = layout
             .warnings
@@ -6714,14 +6706,18 @@ mod tests {
             session
                 .fixed_layout_spread_page_typeset_with(
                     &spread,
-                    600.0,
-                    800.0,
+                    Size::new(600.0, 800.0),
                     &settings(),
                     control(),
                 )
                 .map(drop),
             session
-                .fixed_layout_single_page_typeset_with(0, 600.0, 800.0, &settings(), control())
+                .fixed_layout_single_page_typeset_with(
+                    0,
+                    Size::new(600.0, 800.0),
+                    &settings(),
+                    control(),
+                )
                 .map(drop),
         ];
         for result in kinds {

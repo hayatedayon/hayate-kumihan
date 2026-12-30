@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use hayate_kumihan::{formats::Format, Engine, LayoutSettings, OpenOptions, Page};
+use hayate_kumihan::{formats::Format, Engine, LayoutSettings, OpenOptions, Page, Size};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
@@ -51,9 +51,8 @@ fn drawn_at(body: &str, scale: f32) -> Pixmap {
         .unwrap();
     let mut session = engine.session(book).unwrap();
     let page: Page = session
-        .fixed_layout_single_page_typeset(0, PAGE_W, PAGE_H, &settings)
+        .fixed_layout_single_page_typeset(0, Size::new(PAGE_W, PAGE_H), &settings)
         .unwrap()
-        .expect("page 0")
         .page;
     Renderer::new()
         .render(&page, &RenderOptions::new(scale))

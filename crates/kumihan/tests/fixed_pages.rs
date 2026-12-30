@@ -9,9 +9,9 @@ use common::png_gray1;
 use hayate_kumihan::{
     display::{ClipCoord, ClipPath, GradientKind, ImageRendering, Transform},
     formats::Format,
-    BookPosition, BookRange, BookSession, CharOffset, Color, ColorScheme, Engine, Item,
-    LayoutSettings, LinePitchMode, LinkTarget, OpenOptions, PageLayout, Rect, TextRange,
-    WritingMode,
+    BookPosition, BookRange, BookSession, CharOffset, Color, ColorScheme, Engine,
+    FixedSpreadOptions, Item, LayoutSettings, LinePitchMode, LinkTarget, OpenOptions, PageLayout,
+    Rect, Size, TextRange, WritingMode,
 };
 use std::io::Write;
 
@@ -110,9 +110,8 @@ fn typeset_with(head: &str, body: &str, change: impl FnOnce(&mut LayoutSettings)
         .unwrap();
     let mut session = engine.session(book).unwrap();
     session
-        .fixed_layout_single_page_typeset(0, PAGE_W, PAGE_H, &settings)
+        .fixed_layout_single_page_typeset(0, Size::new(PAGE_W, PAGE_H), &settings)
         .unwrap()
-        .expect("page 0")
 }
 
 /// テスト用の字体で組むセッションと設定。
@@ -344,8 +343,7 @@ fn the_book_background_covers_only_the_paper() {
     let layout = engine
         .session(book)
         .unwrap()
-        .fixed_layout_single_page_typeset(0, 1600.0, 1200.0, &settings)
-        .unwrap()
+        .fixed_layout_single_page_typeset(0, Size::new(1600.0, 1200.0), &settings)
         .unwrap();
     assert_eq!(layout.page.background(), None);
     let Flat::Rect(ground) = flat(&layout.page)[0] else {
@@ -628,9 +626,8 @@ fn a_typeset_page_does_not_change_how_the_chapter_flows() {
         let mut session = engine.session(book).unwrap();
         if typeset_first {
             session
-                .fixed_layout_single_page_typeset(0, PAGE_W, PAGE_H, &settings)
-                .unwrap()
-                .expect("page 0");
+                .fixed_layout_single_page_typeset(0, Size::new(PAGE_W, PAGE_H), &settings)
+                .unwrap();
         }
         let page = session
             .layout_chapter_scroll(0, &settings, hayate_kumihan::ScrollMode::Flow)
@@ -773,12 +770,14 @@ fn a_spread_of_two_text_pages_keeps_each_page_on_its_own_paper() {
     let book = OpenOptions::default()
         .open_bytes(&bytes, Format::Epub)
         .unwrap();
-    let spreads =
-        hayate_kumihan::fixed_layout::fixed_layout_spreads(&book, 2.0 * PAGE_W, PAGE_H, false);
+    let spreads = book.fixed_layout_spreads(
+        Size::new(2.0 * PAGE_W, PAGE_H),
+        &FixedSpreadOptions::default().with_cover_alone(false),
+    );
     assert_eq!(spreads.len(), 1);
     let mut session = engine.session(book).unwrap();
     let layout = session
-        .fixed_layout_spread_page_typeset(&spreads[0], 2.0 * PAGE_W, PAGE_H, &settings)
+        .fixed_layout_spread_page_typeset(&spreads[0], Size::new(2.0 * PAGE_W, PAGE_H), &settings)
         .unwrap();
     let (left, right) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
     assert!(left.x + left.width <= PAGE_W, "{left:?}");
@@ -836,9 +835,8 @@ fn the_color_scheme_reaches_the_sheet_and_the_reflowable_first_page() {
     let mut session = engine.session(book).unwrap();
     for index in 0..2 {
         let layout = session
-            .fixed_layout_single_page_typeset(index, PAGE_W, PAGE_H, &settings)
-            .unwrap()
-            .expect("a page");
+            .fixed_layout_single_page_typeset(index, Size::new(PAGE_W, PAGE_H), &settings)
+            .unwrap();
         let colors: Vec<Color> = flat(&layout.page)
             .into_iter()
             .filter_map(|item| match item {
@@ -873,9 +871,8 @@ fn a_reflowable_item_of_a_mixed_book_is_a_chapter() {
         .unwrap();
     let mut session = engine.session(book).unwrap();
     let layout = session
-        .fixed_layout_single_page_typeset(1, PAGE_W, PAGE_H, &settings)
-        .unwrap()
-        .expect("page 1");
+        .fixed_layout_single_page_typeset(1, Size::new(PAGE_W, PAGE_H), &settings)
+        .unwrap();
     // 1 枚目は出る。項目が流し込みであることはアプリから見分けられ、章は全部組める。
     assert!(!flat(&layout.page).is_empty());
     assert!(!session.book().fixed_layout_pages()[0].is_reflowable());
@@ -939,8 +936,7 @@ fn what_a_transform_moves_off_the_paper_is_clipped() {
 #[test]
 fn a_position_on_a_text_page_goes_round_trip() {
     use hayate_kumihan::{
-        fixed_layout::fixed_layout_spreads, search::SearchOptions, BookPosition, ChapterRange,
-        CharOffset, TextRange,
+        search::SearchOptions, BookPosition, ChapterRange, CharOffset, TextRange,
     };
     let data = pages_book("", &[("<p>あいうえお</p>", ""), ("<p>かきくけこ</p>", "")]);
     let mut engine = Engine::builder()
@@ -953,7 +949,10 @@ fn a_position_on_a_text_page_goes_round_trip() {
     let book = OpenOptions::default()
         .open_bytes(&data, Format::Epub)
         .unwrap();
-    let spreads = fixed_layout_spreads(&book, PAGE_W * 2.0, PAGE_H, false);
+    let spreads = book.fixed_layout_spreads(
+        Size::new(PAGE_W * 2.0, PAGE_H),
+        &FixedSpreadOptions::default().with_cover_alone(false),
+    );
     let mut session = engine.session(book).unwrap();
     let whole = |chapter| {
         ChapterRange::new(
@@ -963,8 +962,7 @@ fn a_position_on_a_text_page_goes_round_trip() {
     };
     for (index, letter, word) in [(0, 'う', "うえ"), (1, 'く', "くけ")] {
         let laid = session
-            .fixed_layout_single_page_typeset(index, PAGE_W, PAGE_H, &settings)
-            .unwrap()
+            .fixed_layout_single_page_typeset(index, Size::new(PAGE_W, PAGE_H), &settings)
             .unwrap();
         let page = &laid.page;
         assert_eq!(page.range(), whole(index));
@@ -994,7 +992,7 @@ fn a_position_on_a_text_page_goes_round_trip() {
         assert_eq!(hits[0].position(), at);
     }
     let spread = session
-        .fixed_layout_spread_page_typeset(&spreads[0], PAGE_W * 2.0, PAGE_H, &settings)
+        .fixed_layout_spread_page_typeset(&spreads[0], Size::new(PAGE_W * 2.0, PAGE_H), &settings)
         .unwrap()
         .page;
     // 章の違う 2 ページを合わせた見開きは、範囲が空。
@@ -1008,10 +1006,13 @@ fn a_position_on_a_text_page_goes_round_trip() {
     let book = OpenOptions::default()
         .open_bytes(&data, Format::Epub)
         .unwrap();
-    let spreads = fixed_layout_spreads(&book, PAGE_W * 2.0, PAGE_H, false);
+    let spreads = book.fixed_layout_spreads(
+        Size::new(PAGE_W * 2.0, PAGE_H),
+        &FixedSpreadOptions::default().with_cover_alone(false),
+    );
     let mut session = engine.session(book).unwrap();
     let spread = session
-        .fixed_layout_spread_page_typeset(&spreads[0], PAGE_W * 2.0, PAGE_H, &settings)
+        .fixed_layout_spread_page_typeset(&spreads[0], Size::new(PAGE_W * 2.0, PAGE_H), &settings)
         .unwrap()
         .page;
     assert_eq!(spread.range(), whole(1));
@@ -1041,9 +1042,8 @@ fn a_one_image_page_is_stretched_by_the_css_of_the_reading_colors() {
     ] {
         settings.color_scheme = scheme;
         let layout = session
-            .fixed_layout_single_page_typeset(0, PAGE_W, PAGE_H, &settings)
-            .unwrap()
-            .expect("page 0");
+            .fixed_layout_single_page_typeset(0, Size::new(PAGE_W, PAGE_H), &settings)
+            .unwrap();
         assert_eq!(images(&layout), [want], "{scheme:?}");
     }
 }
@@ -1573,14 +1573,17 @@ fn each_page_of_a_spread_keeps_its_own_direction_for_hit_testing() {
             Format::Epub,
         )
         .unwrap();
-    let spreads = hayate_kumihan::fixed_layout::fixed_layout_spreads(&book, 1600.0, 1200.0, false);
+    let spreads = book.fixed_layout_spreads(
+        Size::new(1600.0, 1200.0),
+        &FixedSpreadOptions::default().with_cover_alone(false),
+    );
     let spread = spreads
         .iter()
         .find(|s| s.placements.len() == 2)
         .expect("a spread of two pages");
     let mut session = engine.session(book).unwrap();
     let laid = session
-        .fixed_layout_spread_page_typeset(spread, 1600.0, 1200.0, &settings)
+        .fixed_layout_spread_page_typeset(spread, Size::new(1600.0, 1200.0), &settings)
         .unwrap();
     for (c, after) in [('い', (0.75, 0.5)), ('え', (0.5, 0.75))] {
         let cell = glyph(&laid, c);
@@ -2071,19 +2074,20 @@ fn a_picture_in_a_table_cell_on_a_fixed_page_is_not_shrunk() {
 fn a_page_on_its_own_paper_is_what_the_fitted_page_scales_down() {
     let body = r#"<p style="position:absolute;left:100px;top:200px;margin:0">あい</p>"#;
     let (mut session, settings) = session_of("", &[(body, "")]);
-    let paper = session
-        .fixed_layout_page_typeset(0, &settings)
-        .unwrap()
-        .expect("page 0");
+    let paper = session.fixed_layout_page_typeset(0, &settings).unwrap();
     assert_eq!((paper.page.width(), paper.page.height()), (PAGE_W, PAGE_H));
     assert_eq!(
         paper.page.range().range(),
         TextRange::new(CharOffset::new(0), CharOffset::new(2))
     );
+    let empty = session.fixed_layout_single_page_typeset(0, Size::new(0.0, PAGE_H), &settings);
+    assert_eq!(
+        empty.err().map(|error| error.kind()),
+        Some(hayate_kumihan::ErrorKind::InvalidInput)
+    );
     let fitted = session
-        .fixed_layout_single_page_typeset(0, PAGE_W / 2.0, PAGE_H / 2.0, &settings)
-        .unwrap()
-        .expect("page 0");
+        .fixed_layout_single_page_typeset(0, Size::new(PAGE_W / 2.0, PAGE_H / 2.0), &settings)
+        .unwrap();
     for c in ['あ', 'い'] {
         let (a, b) = (glyph(&paper, c), glyph(&fitted, c));
         assert_eq!(
@@ -2092,20 +2096,18 @@ fn a_page_on_its_own_paper_is_what_the_fitted_page_scales_down() {
             "{c}"
         );
     }
-    assert!(session
-        .fixed_layout_page_typeset(1, &settings)
-        .unwrap()
-        .is_none());
+    let past = session.fixed_layout_page_typeset(1, &settings);
+    assert_eq!(
+        past.err().map(|error| error.kind()),
+        Some(hayate_kumihan::ErrorKind::InvalidInput)
+    );
 }
 
 /// 画像だけのページも、同じ形で紙の座標に置く。
 #[test]
 fn a_picture_page_on_its_own_paper_fills_it() {
     let (mut session, settings) = session_of("", &[(r#"<img src="p.png"/>"#, "")]);
-    let paper = session
-        .fixed_layout_page_typeset(0, &settings)
-        .unwrap()
-        .expect("page 0");
+    let paper = session.fixed_layout_page_typeset(0, &settings).unwrap();
     assert_eq!(images(&paper), [WHOLE]);
 }
 
@@ -2133,10 +2135,7 @@ fn picture_pages_are_told_apart_from_text_pages() {
 
 fn links(head: &str, body: &str) -> Vec<(Rect, LinkTarget)> {
     let (mut session, settings) = session_of(head, &[(body, ""), ("<p>次</p>", "")]);
-    let layout = session
-        .fixed_layout_page_typeset(0, &settings)
-        .unwrap()
-        .expect("the page");
+    let layout = session.fixed_layout_page_typeset(0, &settings).unwrap();
     layout
         .page
         .links()
@@ -2153,10 +2152,7 @@ fn next_page() -> LinkTarget {
             ("<p>次</p>", ""),
         ],
     );
-    let layout = session
-        .fixed_layout_page_typeset(0, &settings)
-        .unwrap()
-        .expect("the page");
+    let layout = session.fixed_layout_page_typeset(0, &settings).unwrap();
     layout.page.links()[0].target().clone()
 }
 
@@ -2214,9 +2210,8 @@ fn the_links_of_an_svg_page_lie_on_the_picture() {
     // 紙より小さい表示域に置いた絵では、リンクも一緒に縮む。
     let (mut session, settings) = session_of("", &[(body, ""), ("<p>次</p>", "")]);
     let layout = session
-        .fixed_layout_single_page_typeset(0, PAGE_W / 2.0, PAGE_H / 2.0, &settings)
-        .unwrap()
-        .expect("the page");
+        .fixed_layout_single_page_typeset(0, Size::new(PAGE_W / 2.0, PAGE_H / 2.0), &settings)
+        .unwrap();
     assert_near(
         layout.page.links()[0].rect(),
         Rect::new(40.0, 60.0, 80.0, 120.0),
@@ -2308,10 +2303,7 @@ fn the_link_drawn_later_wins_where_two_overlap() {
         r#"{SVG_LINKS_OPEN}{PAGE_IMAGE}<a href="c1.xhtml"><rect width="200" height="200"/></a><a href="https://example.com/"><rect x="100" y="100" width="200" height="200"/></a></svg>"#
     );
     let (mut session, settings) = session_of("", &[(&body, ""), ("<p>次</p>", "")]);
-    let layout = session
-        .fixed_layout_page_typeset(0, &settings)
-        .unwrap()
-        .expect("the page");
+    let layout = session.fixed_layout_page_typeset(0, &settings).unwrap();
     let at = |x, y| {
         layout
             .page
@@ -2331,10 +2323,7 @@ fn the_clips_of_a_media_overlay_are_found_on_a_text_page() {
     let smil = r#"<?xml version="1.0"?><smil xmlns="http://www.w3.org/ns/SMIL" version="3.0"><body><par><text src="c0.xhtml#a"/><audio src="a.mp3" clipBegin="0s" clipEnd="1s"/></par><par><text src="c0.xhtml#b"/><audio src="a.mp3" clipBegin="1s" clipEnd="2s"/></par></body></smil>"#;
     let body = r#"<p><span id="a">前の文</span><span id="b">後の文</span></p>"#;
     let (mut session, settings) = session_on(&overlaid_book("", &[(body, "")], Some(smil)));
-    let layout = session
-        .fixed_layout_page_typeset(0, &settings)
-        .unwrap()
-        .expect("the page");
+    let layout = session.fixed_layout_page_typeset(0, &settings).unwrap();
     let chapter = session.book().chapter(0).expect("the chapter");
     let first = chapter
         .overlay_position_at(0)
@@ -2363,10 +2352,7 @@ fn the_clips_of_a_media_overlay_are_found_on_a_text_page() {
 fn a_reflowable_item_on_its_own_paper_keeps_the_range_of_its_chapter() {
     let body = "<p>あいうえおかきくけこ</p>".repeat(200);
     let (mut session, settings) = session_of("", &[(&body, "rendition:layout-reflowable")]);
-    let layout = session
-        .fixed_layout_page_typeset(0, &settings)
-        .unwrap()
-        .expect("the page");
+    let layout = session.fixed_layout_page_typeset(0, &settings).unwrap();
     let drawn = layout
         .page
         .items()

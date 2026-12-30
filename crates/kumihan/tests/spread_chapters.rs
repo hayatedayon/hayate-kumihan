@@ -9,8 +9,8 @@ use common::png_gray1;
 use hayate_kumihan::Item;
 use hayate_kumihan::{
     display::PageTurn, formats::Format, Book, BookPosition, BookRange, ChapterRange, CharOffset,
-    Color, Engine, Glyph, Highlight, LayoutSettings, LinkTarget, OpenOptions, Page, Rect,
-    TextRange, WritingMode,
+    Color, Engine, FixedSpreadOptions, Glyph, Highlight, LayoutSettings, LinkTarget, OpenOptions,
+    Page, Rect, Size, TextRange, WritingMode,
 };
 use std::io::Write;
 
@@ -91,12 +91,14 @@ fn typeset(vertical: bool, bytes: Vec<u8>) -> Page {
         WritingMode::Horizontal
     });
     let book = open(&bytes);
-    let spreads =
-        hayate_kumihan::fixed_layout::fixed_layout_spreads(&book, 2.0 * PAGE_W, PAGE_H, false);
+    let spreads = book.fixed_layout_spreads(
+        Size::new(2.0 * PAGE_W, PAGE_H),
+        &FixedSpreadOptions::default().with_cover_alone(false),
+    );
     assert_eq!(spreads.len(), 1, "{vertical}");
     let mut session = engine.session(book).unwrap();
     session
-        .fixed_layout_spread_page_typeset(&spreads[0], 2.0 * PAGE_W, PAGE_H, &settings)
+        .fixed_layout_spread_page_typeset(&spreads[0], Size::new(2.0 * PAGE_W, PAGE_H), &settings)
         .unwrap()
         .page
 }
@@ -426,16 +428,14 @@ fn image_chapters(page: &Page) -> Vec<usize> {
 fn images_of_picture_pages_answer_with_the_chapter_of_their_own_page() {
     let bytes = book(false, false, [PICTURE, PICTURE], (0, ""));
     let pictures = open(&bytes);
-    let spreads =
-        hayate_kumihan::fixed_layout::fixed_layout_spreads(&pictures, 2.0 * PAGE_W, PAGE_H, false);
-    let page = hayate_kumihan::fixed_layout::fixed_layout_spread_page(
-        &pictures,
-        &spreads[0],
-        2.0 * PAGE_W,
-        PAGE_H,
-    )
-    .unwrap()
-    .page;
+    let spreads = pictures.fixed_layout_spreads(
+        Size::new(2.0 * PAGE_W, PAGE_H),
+        &FixedSpreadOptions::default().with_cover_alone(false),
+    );
+    let page = pictures
+        .fixed_layout_spread_page(&spreads[0], Size::new(2.0 * PAGE_W, PAGE_H))
+        .unwrap()
+        .page;
     assert_eq!(image_chapters(&page), [0, 1]);
     assert_eq!(image_chapters(&typeset(false, bytes)), [0, 1]);
 }

@@ -344,8 +344,7 @@ fn a_scroll_and_a_fixed_layout_text_page_get_no_blank_page() {
     let page = engine
         .session(book)
         .unwrap()
-        .fixed_layout_single_page_typeset(0, 600.0, 900.0, &settings)
-        .unwrap()
+        .fixed_layout_single_page_typeset(0, crate::Size::new(600.0, 900.0), &settings)
         .unwrap()
         .page;
     assert_eq!(glyph_count(&page), 5);

@@ -10,7 +10,8 @@ use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
     Book, BookBuilder, BookPosition, BookSession, ChapterRange, CharOffset, Color, Engine,
     EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle,
-    Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, TextRange,
+    Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, Size,
+    TextRange,
 };
 use items::{flat, Flat};
 
@@ -211,11 +212,12 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
         .unwrap();
     assert!(scroll.page.has_text());
     assert!(scroll.warnings.is_empty());
-    // A page that does not exist is `None`, not an error.
-    let missing = session
-        .fixed_layout_single_page_typeset(0, 1000.0, 1400.0, &settings)
-        .unwrap();
-    assert!(missing.is_none());
+    // A page that does not exist is refused.
+    let missing = session.fixed_layout_single_page_typeset(0, Size::new(1000.0, 1400.0), &settings);
+    assert_eq!(
+        missing.err().map(|error| error.kind()),
+        Some(hayate_kumihan::ErrorKind::InvalidInput)
+    );
     // The fonts of the session draw its pages.
     let glyph = flat(&chapter.pages[0])
         .into_iter()

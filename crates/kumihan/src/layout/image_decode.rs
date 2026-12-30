@@ -14,7 +14,7 @@ pub(crate) const MAX_IMAGE_DIMENSION: u32 = 8192;
 pub(crate) const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
 
 /// Image handles for reflow layout and fixed-layout display lists
-/// (`fixed_layout::fixed_layout_spread_page`): one path, so both inherit the
+/// (`Book::fixed_layout_spread_page`): one path, so both inherit the
 /// same format support and the same security caps above. 画素は描くときに作り、ここでは
 /// ラスター画像のヘッダーを読み、SVG/SVGZ を解析して検査するだけにする。AVIF と
 /// HEIF は読めないので `None` を返す。失敗のときは `None` で、呼び出し側は画像だけを
@@ -814,9 +814,12 @@ mod tests {
             (&gray, DynamicImage::ImageLumaA8(gray.to_luma_alpha8())),
         ] {
             let thumb = |image: &DynamicImage| {
-                crate::cover::image_thumbnail_png(&file(image, ImageFormat::Png), 10, 10)
-                    .expect("thumbnail")
-                    .expect("made")
+                crate::cover::image_thumbnail_png(
+                    &file(image, ImageFormat::Png),
+                    crate::Size::new(10, 10),
+                )
+                .expect("thumbnail")
+                .expect("made")
             };
             assert_eq!(thumb(narrow), thumb(&wide));
         }

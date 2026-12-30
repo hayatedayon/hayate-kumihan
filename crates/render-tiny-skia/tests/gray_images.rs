@@ -5,8 +5,9 @@
 use hayate_kumihan::display::{
     DecodedImage, ImageHandle, ImagePlacement, ImageRendering, PixelFormat, Rect, Shadow,
 };
-use hayate_kumihan::fixed_layout::fixed_layout_spread_pages;
-use hayate_kumihan::{BookBuilder, Color, Engine, Format, LayoutSettings, OpenOptions, Page};
+use hayate_kumihan::{
+    BookBuilder, Color, Engine, FixedSpreadOptions, Format, LayoutSettings, OpenOptions, Page, Size,
+};
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Renderer, RendererOptions};
 use image::ImageEncoder as _;
 use std::io::Write as _;
@@ -157,7 +158,9 @@ fn spread(image: &[u8]) -> Vec<Vec<u8>> {
     let book = OpenOptions::default()
         .open_bytes(bytes.get_ref(), Format::Cbz)
         .unwrap();
-    let pages = fixed_layout_spread_pages(&book, 400.0, 300.0, true).unwrap();
+    let pages = book
+        .fixed_layout_spread_pages(Size::new(400.0, 300.0), &FixedSpreadOptions::default())
+        .unwrap();
     let mut renderer = Renderer::new();
     pages
         .iter()

@@ -176,7 +176,7 @@ Claude の共著行には、`Claude Opus 5.5` のように先頭が `Claude` の
 - `Limits`・`EngineBuilder::limits`・`Engine::limits`・`Engine::cached_chapter_count`・`Engine::clear_layout_cache` は無くなり、章のキャッシュをやめたので、`with_max_cached_chapters` と `with_max_cached_pages` に代わるものはありません。
 - 単一ファイルの本の大きさの上限は `OpenOptions::max_text_bytes` で下げます。
 - `Engine::layout` などの組版は、`Engine::session` が作る `BookSession` のメソッドに移り、本を引数に取らず、`Layout` や `PageLayout` を返します。
-- 組んだページは `Layout::pages` と `PageLayout::page` で取り出し、`fixed_layout_single_page_typeset` は `Option<PageLayout>` を返します。
+- 組んだページは `Layout::pages` と `PageLayout::page` で取り出し、`fixed_layout_single_page_typeset` は `PageLayout` を返し、固定ページの外の番号と空の窓は `ErrorKind::InvalidInput` のエラーです。
 - `Engine::take_layout_warnings` は無くなり、警告は `Layout::warnings` と `PageLayout::warnings` で受け取ります。
 - `LayoutWarningKind::LimitReached` は、届いた上限を `Limit` で持つ `LimitReached(Limit)` になりました。
 - `EngineStats::embedded_fonts` は `user_fonts` と `book_fonts` に分かれ、章のキャッシュの欄は無くなりました。

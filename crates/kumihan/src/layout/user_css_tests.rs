@@ -148,8 +148,7 @@ fn a_scroll_reads_the_user_sheet_and_a_fixed_layout_text_page_does_not() {
     let page = engine
         .session(book)
         .unwrap()
-        .fixed_layout_single_page_typeset(0, 600.0, 800.0, &settings)
-        .unwrap()
+        .fixed_layout_single_page_typeset(0, crate::Size::new(600.0, 800.0), &settings)
         .unwrap()
         .page;
     assert_eq!(glyphs(&page).len(), 1);

@@ -176,7 +176,7 @@ This list covers only the changes to how a book is opened, to `BookSession`, to 
 - `Limits`, `EngineBuilder::limits`, `Engine::limits`, `Engine::cached_chapter_count` and `Engine::clear_layout_cache` are gone, and because the chapter cache is gone, nothing replaces `with_max_cached_chapters` and `with_max_cached_pages`.
 - You lower the size limit of a single-file book with `OpenOptions::max_text_bytes`.
 - Typesetting such as `Engine::layout` moved to the methods of the `BookSession` that `Engine::session` makes, no longer takes the book as an argument, and returns a `Layout` or a `PageLayout`.
-- You take the typeset pages from `Layout::pages` and `PageLayout::page`, and `fixed_layout_single_page_typeset` returns an `Option<PageLayout>`.
+- You take the typeset pages from `Layout::pages` and `PageLayout::page`, and `fixed_layout_single_page_typeset` returns a `PageLayout`, and a page number past the fixed pages or an empty viewport is an `ErrorKind::InvalidInput` error.
 - `Engine::take_layout_warnings` is gone, and you receive the warnings in `Layout::warnings` and `PageLayout::warnings`.
 - `LayoutWarningKind::LimitReached` is now `LimitReached(Limit)`, which holds the limit that was reached in a `Limit`.
 - `EngineStats::embedded_fonts` is split into `user_fonts` and `book_fonts`, and the fields about the chapter cache are gone.

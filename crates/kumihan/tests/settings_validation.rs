@@ -2,7 +2,8 @@
 //! 使えないページになる、のではなく、`InvalidInput` で返る。
 
 use hayate_kumihan::{
-    Book, BookBuilder, BookSession, Engine, ErrorKind, LayoutSettings, ScrollMode, WritingMode,
+    Book, BookBuilder, BookSession, Engine, ErrorKind, LayoutSettings, ScrollMode, Size,
+    WritingMode,
 };
 use std::sync::mpsc;
 use std::time::Duration;
@@ -104,7 +105,7 @@ fn every_entry_point_checks_the_settings() {
     }
     assert_eq!(
         session
-            .fixed_layout_single_page_typeset(0, 800.0, 600.0, &bad)
+            .fixed_layout_single_page_typeset(0, Size::new(800.0, 600.0), &bad)
             .map_err(kind)
             .unwrap_err(),
         ErrorKind::InvalidInput

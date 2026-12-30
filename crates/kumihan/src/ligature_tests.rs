@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use crate::book::{BookParts, ChapterPart, FixedLayoutPage};
-use crate::fixed_layout::{fixed_layout_spreads_with_options, FixedSpreadOptions};
+use crate::fixed_layout::FixedSpreadOptions;
 use crate::{Book, DisplayItem, Engine, LayoutControl, LayoutSettings, Page, ScrollMode};
 
 const FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestLigatures.ttf");
@@ -118,12 +118,12 @@ fn a_spread_of_typeset_pages_does_not_split_by_the_other_page() {
         shifted: true,
         ..FixedSpreadOptions::default()
     };
-    let spreads = fixed_layout_spreads_with_options(&book, 1200.0, 800.0, &options);
+    let spreads = book.fixed_layout_spreads(crate::Size::new(1200.0, 800.0), &options);
     assert_eq!(spreads[0].placements.len(), 2);
     let page = engine
         .session(book)
         .unwrap()
-        .fixed_layout_spread_page_typeset(&spreads[0], 1200.0, 800.0, &settings)
+        .fixed_layout_spread_page_typeset(&spreads[0], crate::Size::new(1200.0, 800.0), &settings)
         .unwrap()
         .page;
     let ligatures: Vec<_> = page

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "serde")]
 use hayate_kumihan::BOOK_INFO_FORMAT;
-use hayate_kumihan::{BookInfo, CancelToken, OpenOptions, Protection};
+use hayate_kumihan::{BookInfo, CancelToken, OpenOptions, Protection, Size};
 use sample::{Args, Result};
 
 /// 1 冊ずつ別のスレッドで読む数。
@@ -19,7 +19,7 @@ const AT_ONCE: usize = 4;
 
 fn scan(options: &OpenOptions, path: &Path) -> hayate_kumihan::Result<(BookInfo, Option<Vec<u8>>)> {
     let info = options.open_info(path)?;
-    let thumbnail = info.cover_thumbnail_png(200, 280)?;
+    let thumbnail = info.cover_thumbnail_png(Size::new(200, 280))?;
     Ok((info, thumbnail))
 }
 

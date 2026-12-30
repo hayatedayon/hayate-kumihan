@@ -14,9 +14,13 @@ const WITHOUT_RESULT: &[&str] = &[
     "Book.content_features",
     "Book.cover",
     "Book.cover_bytes",
+    "Book.cover_image",
     "Book.effective_page_progression",
     "Book.fixed_layout_page_at",
     "Book.fixed_layout_pages",
+    "Book.fixed_layout_scroll_placements",
+    "Book.fixed_layout_spreads",
+    "Book.fixed_layout_width_placement",
     "Book.guide",
     "Book.image",
     "Book.image_hrefs",
@@ -58,11 +62,6 @@ const WITHOUT_RESULT: &[&str] = &[
     "Chapter.spine_index",
     "Chapter.title",
     "ChapterCfi.chapter_index",
-    "cover::cover_image",
-    "fixed_layout::fixed_layout_scroll_placements",
-    "fixed_layout::fixed_layout_spreads",
-    "fixed_layout::fixed_layout_spreads_with_options",
-    "fixed_layout::fixed_layout_width_placement",
 ];
 
 /// 本を持つ型。これらの `self` を取る口と、引数に受ける口を見る。

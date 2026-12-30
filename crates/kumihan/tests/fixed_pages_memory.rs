@@ -9,7 +9,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{formats::Format, Engine, LayoutSettings, OpenOptions};
+use hayate_kumihan::{formats::Format, Engine, LayoutSettings, OpenOptions, Size};
 
 // The library itself gains no `unsafe`: this allocator only counts, and only in this test binary.
 /// 確保の回数と、確保したバイト数の合計を数える割り当て器。
@@ -81,8 +81,7 @@ fn measure(body: &str, chars: usize) -> (usize, usize) {
     let mut session = engine.session(book).unwrap();
     let (calls, bytes) = (CALLS.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed));
     let layout = session
-        .fixed_layout_single_page_typeset(0, 800.0, 1200.0, &settings)
-        .unwrap()
+        .fixed_layout_single_page_typeset(0, Size::new(800.0, 1200.0), &settings)
         .unwrap();
     let out = (
         CALLS.load(Ordering::Relaxed) - calls,

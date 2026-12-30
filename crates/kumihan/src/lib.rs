@@ -67,14 +67,19 @@
 //!
 //! What a call does with something that is not in the book:
 //!
-//! - A call that looks something up (a page, a picture of a page, the sentences
-//!   of a chapter, the text of a range) answers with `None` or an empty result
-//!   when the chapter or page number given to it is not one of the book's.
+//! - A call that looks something up (a page, the sentences of a chapter, the
+//!   text of a range) or only computes a rectangle
+//!   ([`Book::fixed_layout_width_placement`]) answers with `None` or an empty
+//!   result when the chapter or page number given to it is not one of the
+//!   book's.
 //! - A call that lays out a chapter, or makes its CFI, gives
-//!   [`ErrorKind::InvalidInput`] for a chapter number that is not one. The
-//!   layout of one page of a fixed-layout book
-//!   ([`BookSession::fixed_layout_single_page_typeset`]) answers `Ok(None)` for
-//!   a page number that is not one.
+//!   [`ErrorKind::InvalidInput`] for a chapter number that is not one. So do
+//!   the calls that read or lay out one page of a fixed-layout book
+//!   ([`Book::page_thumbnail_png`], [`Book::fixed_layout_single_page`],
+//!   [`BookSession::fixed_layout_single_page_typeset`],
+//!   [`BookSession::fixed_layout_page_typeset`]) for a page number that is not
+//!   one, and those that fit a page into a viewport for a viewport that is not
+//!   positive.
 //! - A value past either end of what it measures, such as a fraction of the
 //!   book below 0 or above 1, or a range that runs past the end of a chapter,
 //!   is brought to that end.
@@ -670,6 +675,7 @@ pub use book::{
 pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;
 pub use contents::{BookLink, BookStats, ChapterImage, ChapterStats, ImageSource, LinkKind};
+pub use cover::CoverImage;
 pub(crate) use display::DisplayItem;
 #[cfg(test)]
 pub(crate) use display::GlyphPlacement;
@@ -711,7 +717,7 @@ pub use display::{
     TextStroke, Transform,
 };
 #[doc(no_inline)]
-pub use fixed_layout::{FixedPageLayout, FixedSpread};
+pub use fixed_layout::{FixedPageLayout, FixedSpread, FixedSpreadOptions};
 #[doc(no_inline)]
 pub use glyph_paint::{
     ColorStop, GlyphBrush, GlyphComposite, GlyphPaintFeatures, GradientSpread, LinearBrush,
@@ -796,10 +802,6 @@ use {
         LineHeight, ResolveContext, StyleSheet, TextAlign, TrackSize,
     },
     display::ImageMeta,
-    fixed_layout::{
-        fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
-        FixedSpreadOptions,
-    },
     formats::list_epub_renditions,
     html::{
         chapter_plain_text, parse_chapter, Block, ElemRef, Inline, InlineContext, ParsedChapter,
@@ -3546,11 +3548,9 @@ mod tests {
                 .unwrap()
                 .fixed_layout_single_page_typeset(
                     0,
-                    600.0 * scale,
-                    800.0 * scale,
+                    Size::new(600.0 * scale, 800.0 * scale),
                     &LayoutSettings::default(),
                 )
-                .unwrap()
                 .unwrap()
                 .page
         };
@@ -3603,8 +3603,11 @@ mod tests {
             let mut session = engine.session(book).unwrap();
             let before = crate::layout::SHAPE_CALLS.get();
             session
-                .fixed_layout_single_page_typeset(0, 600.0, 800.0, &LayoutSettings::default())
-                .unwrap()
+                .fixed_layout_single_page_typeset(
+                    0,
+                    Size::new(600.0, 800.0),
+                    &LayoutSettings::default(),
+                )
                 .unwrap();
             crate::layout::SHAPE_CALLS.get() - before
         };
@@ -3645,8 +3648,11 @@ mod tests {
             engine
                 .session(book)
                 .unwrap()
-                .fixed_layout_single_page_typeset(0, 600.0, 800.0, &LayoutSettings::default())
-                .unwrap()
+                .fixed_layout_single_page_typeset(
+                    0,
+                    Size::new(600.0, 800.0),
+                    &LayoutSettings::default(),
+                )
                 .unwrap()
                 .page
                 .writing_mode()
@@ -3694,8 +3700,7 @@ mod tests {
             let page = engine
                 .session(book)
                 .unwrap()
-                .fixed_layout_single_page_typeset(0, 600.0, 800.0, &settings)
-                .unwrap()
+                .fixed_layout_single_page_typeset(0, Size::new(600.0, 800.0), &settings)
                 .unwrap()
                 .page;
             page.items
@@ -3733,15 +3738,18 @@ mod tests {
             has_more_than_image: false,
         }];
         // Image-only path leaves it empty; typeset path fills it.
-        let empty = fixed_layout_single_page(&book, 0, 1200.0, 1600.0)
-            .unwrap()
+        let empty = book
+            .fixed_layout_single_page(0, Size::new(1200.0, 1600.0))
             .unwrap();
         assert!(empty.page.items.is_empty());
         let page = engine
             .session(book.clone())
             .unwrap()
-            .fixed_layout_single_page_typeset(0, 1200.0, 1600.0, &LayoutSettings::default())
-            .unwrap()
+            .fixed_layout_single_page_typeset(
+                0,
+                Size::new(1200.0, 1600.0),
+                &LayoutSettings::default(),
+            )
             .unwrap()
             .page;
         let glyphs: Vec<_> = page
@@ -4739,14 +4747,16 @@ mod layout_tests {
             ),
             page_of(Some(0), None),
         ];
-        let spreads = crate::fixed_layout::fixed_layout_spreads(&book, 1200.0, 800.0, false);
+        let spreads = book.fixed_layout_spreads(
+            Size::new(1200.0, 800.0),
+            &FixedSpreadOptions::default().with_cover_alone(false),
+        );
         let page = engine
             .session(book.clone())
             .unwrap()
             .fixed_layout_spread_page_typeset(
                 &spreads[0],
-                1200.0,
-                800.0,
+                Size::new(1200.0, 800.0),
                 &LayoutSettings::default(),
             )
             .unwrap()

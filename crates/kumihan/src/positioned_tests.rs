@@ -253,8 +253,7 @@ fn the_first_page_of_a_reflowable_item_is_all_that_is_broken() {
         let laid = engine
             .session(book)
             .unwrap()
-            .fixed_layout_single_page_typeset(0, 800.0, 800.0, &settings)
-            .unwrap()
+            .fixed_layout_single_page_typeset(0, crate::Size::new(800.0, 800.0), &settings)
             .unwrap();
         assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
         let size = laid.page.items.iter().find_map(|item| match item {

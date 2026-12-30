@@ -1748,9 +1748,8 @@ fn a_display_formula_is_broken_into_lines_on_a_fixed_sheet() {
     let laid = engine
         .session(book.into_book())
         .unwrap()
-        .fixed_layout_single_page_typeset(0, 600.0, 400.0, &settings)
-        .unwrap()
-        .expect("page 0");
+        .fixed_layout_single_page_typeset(0, crate::Size::new(600.0, 400.0), &settings)
+        .unwrap();
     FORCE_BREAKS.with(|f| f.set(false));
     let ones: Vec<(f32, f32)> = glyphs(std::slice::from_ref(&laid.page))
         .iter()

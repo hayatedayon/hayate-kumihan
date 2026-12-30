@@ -2731,8 +2731,7 @@ fn a_tall_row_of_a_fixed_layout_book_is_not_split() {
     let page = Engine::new()
         .session(book)
         .unwrap()
-        .fixed_layout_single_page_typeset(0, 600.0, 400.0, &small_settings())
-        .unwrap()
+        .fixed_layout_single_page_typeset(0, crate::Size::new(600.0, 400.0), &small_settings())
         .unwrap()
         .page;
     // 紙に収まる字だけが出る。分けていれば、次のページの字はこの紙に無い。

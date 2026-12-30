@@ -4,6 +4,7 @@
 use crate::book::Book;
 use crate::error::{Error, ErrorKind, Result};
 use crate::info::BookInfo;
+use crate::Size;
 use std::sync::Arc;
 
 /// Cover image with its facts, for library grids.
@@ -22,35 +23,37 @@ pub struct CoverImage {
     pub bytes: Arc<[u8]>,
 }
 
-/// Extract the declared cover (bytes + media type + size).
-/// `None` when the book declares no cover or its bytes are
-/// absent; hosts can fall back to the first fixed-layout page
-/// via [`page_thumbnail_png`].
-///
-/// Not a `Result`: it only looks up a picture the book already holds.
-pub fn cover_image(book: &Book) -> Option<CoverImage> {
-    crate::book::guarded_default(|| {
-        let cover = book.cover.as_ref()?;
-        let bytes = book.image(&cover.href)?;
-        let info = book.image_info(&cover.href);
-        Some(CoverImage {
-            href: cover.href.clone(),
-            media_type: cover.media_type.clone(),
-            width: info.as_ref().and_then(|i| i.width),
-            height: info.as_ref().and_then(|i| i.height),
-            bytes,
+impl Book {
+    /// Extract the declared cover (bytes + media type + size).
+    /// `None` when the book declares no cover or its bytes are
+    /// absent; hosts can fall back to the first fixed-layout page
+    /// via [`page_thumbnail_png`](Book::page_thumbnail_png).
+    ///
+    /// Not a `Result`: it only looks up a picture the book already holds.
+    pub fn cover_image(&self) -> Option<CoverImage> {
+        crate::book::guarded_default(|| {
+            let cover = self.cover.as_ref()?;
+            let bytes = self.image(&cover.href)?;
+            let info = self.image_info(&cover.href);
+            Some(CoverImage {
+                href: cover.href.clone(),
+                media_type: cover.media_type.clone(),
+                width: info.as_ref().and_then(|i| i.width),
+                height: info.as_ref().and_then(|i| i.height),
+                bytes,
+            })
         })
-    })
+    }
 }
 
 impl Book {
-    /// PNG thumbnail of the cover, scaled to fit `max_width` x
-    /// `max_height` (never upscaled). Decoding uses the same path
+    /// PNG thumbnail of the cover, scaled to fit inside `max`
+    /// (never upscaled). Decoding uses the same path
     /// and caps as layout (PNG/JPEG/WebP/GIF first frame/BMP/SVG;
     /// AVIF is not decoded).
     ///
     /// `Ok(None)` when the book declares no cover or its image is absent,
-    /// or when `max_width` or `max_height` is 0.
+    /// or when a side of `max` is 0.
     ///
     /// A shelf of books that are not open reads them with
     /// [`open_info`](crate::open_info) and calls
@@ -60,7 +63,7 @@ impl Book {
     ///
     /// The cover cannot be read, or cannot be decoded, as
     /// [`image_thumbnail_png`] fails.
-    pub fn cover_thumbnail_png(&self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>> {
+    pub fn cover_thumbnail_png(&self, max: Size<u32>) -> Result<Option<Vec<u8>>> {
         crate::book::guard(|| {
             let Some(cover) = self.cover.as_ref() else {
                 return Ok(None);
@@ -68,7 +71,7 @@ impl Book {
             let Some(bytes) = self.image_bytes(&cover.href)? else {
                 return Ok(None);
             };
-            image_thumbnail_png(&bytes, max_width, max_height)
+            image_thumbnail_png(&bytes, max)
         })
     }
 }
@@ -80,64 +83,58 @@ impl BookInfo {
     /// # Errors
     ///
     /// The cover cannot be decoded, as [`image_thumbnail_png`] fails.
-    pub fn cover_thumbnail_png(&self, max_width: u32, max_height: u32) -> Result<Option<Vec<u8>>> {
+    pub fn cover_thumbnail_png(&self, max: Size<u32>) -> Result<Option<Vec<u8>>> {
         crate::book::guard(|| {
             let Some(bytes) = self.cover().and_then(|cover| cover.bytes()) else {
                 return Ok(None);
             };
-            image_thumbnail_png(bytes, max_width, max_height)
+            image_thumbnail_png(bytes, max)
         })
     }
 }
 
-/// PNG thumbnail of one fixed-layout page image (comic/PDF/
-/// KFX page), for page grids.
-///
-/// `Ok(None)` when `page_index` is not a fixed-layout page of the book, when
-/// the page is not an image (a fixed-layout page of text) or its image is
-/// absent, or when `max_width` or `max_height` is 0.
-///
-/// # Errors
-///
-/// The image of the page cannot be read, or cannot be decoded, as
-/// [`image_thumbnail_png`] fails.
-pub fn page_thumbnail_png(
-    book: &Book,
-    page_index: usize,
-    max_width: u32,
-    max_height: u32,
-) -> Result<Option<Vec<u8>>> {
-    crate::book::guard(|| {
-        let Some(page) = book.fixed_pages().get(page_index) else {
-            return Ok(None);
-        };
-        let Some(image) = page.image.as_ref() else {
-            return Ok(None);
-        };
-        let Some(bytes) = book.image_bytes(&image.href)? else {
-            return Ok(None);
-        };
-        image_thumbnail_png(&bytes, max_width, max_height)
-    })
+impl Book {
+    /// PNG thumbnail of one fixed-layout page image (comic/PDF/
+    /// KFX page), for page grids.
+    ///
+    /// `Ok(None)` when the page is not an image (a fixed-layout page of text) or
+    /// its image is absent, or when a side of `max` is 0.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] for a `page_index` past the fixed pages.
+    /// Otherwise the image of the page cannot be read, or cannot be decoded, as
+    /// [`image_thumbnail_png`] fails.
+    pub fn page_thumbnail_png(&self, page_index: usize, max: Size<u32>) -> Result<Option<Vec<u8>>> {
+        crate::book::guard(|| {
+            let Some(page) = self.fixed_pages().get(page_index) else {
+                return Err(Error::invalid_input(crate::fixed_layout::PAGE_OUT_OF_RANGE));
+            };
+            let Some(image) = page.image.as_ref() else {
+                return Ok(None);
+            };
+            let Some(bytes) = self.image_bytes(&image.href)? else {
+                return Ok(None);
+            };
+            image_thumbnail_png(&bytes, max)
+        })
+    }
 }
 
 /// PNG thumbnail of arbitrary image bytes, fit inside the box
 /// with a box-average downscale. Alpha is composited on white.
 ///
 /// The image is never enlarged: a box larger than the image gives the image
-/// at its own size. `Ok(None)` when `max_width` or `max_height` is 0.
+/// at its own size. `Ok(None)` when a side of `max` is 0.
 ///
 /// # Errors
 ///
 /// [`ErrorKind::LimitExceeded`] for an image over the decoding limits,
 /// [`ErrorKind::Unsupported`] for a format that is not decoded, and
 /// [`ErrorKind::Corrupt`] for bytes that are damaged.
-pub fn image_thumbnail_png(
-    bytes: &[u8],
-    max_width: u32,
-    max_height: u32,
-) -> Result<Option<Vec<u8>>> {
+pub fn image_thumbnail_png(bytes: &[u8], max: Size<u32>) -> Result<Option<Vec<u8>>> {
     crate::book::guard(|| {
+        let (max_width, max_height) = (max.width, max.height);
         if max_width == 0 || max_height == 0 {
             return Ok(None);
         }
@@ -257,19 +254,25 @@ mod tests {
     #[test]
     fn the_declared_cover_is_returned_with_its_size_and_a_thumbnail() {
         let book = book_with_cover();
-        let cover = cover_image(&book).unwrap();
+        let cover = book.cover_image().unwrap();
         assert_eq!(cover.href, "cover.png");
         assert_eq!(cover.media_type, "image/png");
         assert_eq!(cover.width, Some(2));
         assert_eq!(cover.height, Some(2));
-        let thumb = book.cover_thumbnail_png(1, 1).unwrap().unwrap();
+        let thumb = book.cover_thumbnail_png(Size::new(1, 1)).unwrap().unwrap();
         assert!(thumb.starts_with(b"\x89PNG"));
         // The facts of the book give the same picture, without the book.
-        assert_eq!(book.info().cover_thumbnail_png(1, 1).unwrap(), Some(thumb));
+        assert_eq!(
+            book.info().cover_thumbnail_png(Size::new(1, 1)).unwrap(),
+            Some(thumb)
+        );
         let without = BookParts::default().into_book();
-        assert!(cover_image(&without).is_none());
-        assert_eq!(without.cover_thumbnail_png(1, 1).unwrap(), None);
-        assert_eq!(without.info().cover_thumbnail_png(1, 1).unwrap(), None);
+        assert!(without.cover_image().is_none());
+        assert_eq!(without.cover_thumbnail_png(Size::new(1, 1)).unwrap(), None);
+        assert_eq!(
+            without.info().cover_thumbnail_png(Size::new(1, 1)).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -301,9 +304,16 @@ mod tests {
         };
         comic_book.insert_image("p1.png".to_string(), red_png());
         let comic_book = comic_book.into_book();
-        let page_thumb = page_thumbnail_png(&comic_book, 0, 1, 1).unwrap().unwrap();
+        let page_thumb = comic_book
+            .page_thumbnail_png(0, Size::new(1, 1))
+            .unwrap()
+            .unwrap();
         assert!(page_thumb.starts_with(b"\x89PNG"));
-        assert_eq!(page_thumbnail_png(&comic_book, 1, 1, 1).unwrap(), None);
+        let past = comic_book.page_thumbnail_png(1, Size::new(1, 1));
+        assert_eq!(
+            past.err().map(|error| error.kind()),
+            Some(crate::ErrorKind::InvalidInput)
+        );
     }
 
     /// 9000x1 の PNG。幅が、復号する画像の幅の上限を超える。
@@ -317,18 +327,28 @@ mod tests {
 
     #[test]
     fn image_thumbnails_report_why_an_image_cannot_be_read() {
-        let kind = |bytes: &[u8]| image_thumbnail_png(bytes, 10, 10).unwrap_err().kind();
+        let kind = |bytes: &[u8]| {
+            image_thumbnail_png(bytes, Size::new(10, 10))
+                .unwrap_err()
+                .kind()
+        };
         assert_eq!(kind(b"not an image"), ErrorKind::Unsupported);
         assert_eq!(kind(&red_png()[..20]), ErrorKind::Corrupt);
         assert_eq!(kind(&png_too_wide_to_decode()), ErrorKind::LimitExceeded);
         // 大きさが 0 の箱は、誤りではなく絵が無い。
-        assert_eq!(image_thumbnail_png(&red_png(), 0, 10).unwrap(), None);
-        assert_eq!(image_thumbnail_png(&red_png(), 10, 0).unwrap(), None);
+        assert_eq!(
+            image_thumbnail_png(&red_png(), Size::new(0, 10)).unwrap(),
+            None
+        );
+        assert_eq!(
+            image_thumbnail_png(&red_png(), Size::new(10, 0)).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn a_large_box_gives_the_image_at_its_own_size() {
-        let thumb = image_thumbnail_png(&red_png(), u32::MAX, u32::MAX)
+        let thumb = image_thumbnail_png(&red_png(), Size::new(u32::MAX, u32::MAX))
             .unwrap()
             .unwrap();
         let shown = image::load_from_memory(&thumb).unwrap();
@@ -343,7 +363,9 @@ mod tests {
         book.cover = Some(Cover::new("fault-cover.png", "image/png"));
         let _fault = arm("fault-cover.png", Part::Image, ErrorKind::Io);
         assert_eq!(
-            book.cover_thumbnail_png(1, 1).unwrap_err().kind(),
+            book.cover_thumbnail_png(Size::new(1, 1))
+                .unwrap_err()
+                .kind(),
             ErrorKind::Io
         );
     }

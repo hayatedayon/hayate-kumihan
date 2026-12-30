@@ -298,8 +298,7 @@ fn fixed_layout_text_is_typeset_at_medium_of_the_declared_page() {
         let page = Engine::new()
             .session(book)
             .unwrap()
-            .fixed_layout_single_page_typeset(0, 600.0, 800.0, &settings)
-            .unwrap()
+            .fixed_layout_single_page_typeset(0, crate::Size::new(600.0, 800.0), &settings)
             .unwrap()
             .page;
         page.items
