@@ -166,7 +166,12 @@ pub(crate) struct FontSystem {
     pub(crate) matches: crate::font_order::MatchCache,
     /// 面が決まった字を持つか（`svg` の字の家族を引く問い）。字は数十通りなので、面の数の数十倍まで。
     probes: std::collections::HashMap<(ID, char), bool>,
+    /// 本の字体の面が持つ太さと、可変の字体の `wght` 軸の範囲。
+    book_weights: IdMap<ID, Option<BookWeight>>,
 }
+
+/// 字体が持つ太さと、可変の字体の `wght` 軸の範囲。
+type BookWeight = (u16, Option<(u16, u16)>);
 
 impl FontSystem {
     pub(crate) fn new_with_locale_and_db(locale: String, db: Database) -> Self {
@@ -186,6 +191,7 @@ impl FontSystem {
             math_system: None,
             matches: crate::font_order::MatchCache::default(),
             probes: std::collections::HashMap::new(),
+            book_weights: IdMap::default(),
         }
     }
 
@@ -212,6 +218,7 @@ impl FontSystem {
             std::mem::take(&mut self.faces),
             std::mem::take(&mut self.matches),
             std::mem::take(&mut self.probes),
+            std::mem::take(&mut self.book_weights),
         )
     }
 
@@ -224,6 +231,7 @@ impl FontSystem {
         self.matches.clear();
         self.math_system = None;
         self.probes.clear();
+        self.book_weights.clear();
         &mut self.db
     }
 
@@ -323,6 +331,25 @@ impl FontSystem {
 impl FontSystem {
     /// 面の太さと、傾いた面か。字体の中身が持つ値で、宣言の値ではない。初めて読むときにほどく面は、
     /// ここでほどく。読めない面は `None`。
+    /// 本の字体の面 `id` を引く太さ。可変の字体は要求を軸の範囲に収め、ほかは面が持つ太さ。
+    pub(crate) fn book_weight(&mut self, id: ID, requested: u16) -> u16 {
+        let found = match self.book_weights.get(&id) {
+            Some(found) => *found,
+            None => {
+                let axis = crate::fonts::weight_axis_of(self, id);
+                let range = axis.map(|(lo, hi)| (lo.ceil() as u16, hi.floor() as u16));
+                let found = self.traits(id).map(|traits| (traits.0, range));
+                self.book_weights.insert(id, found);
+                found
+            }
+        };
+        match found {
+            Some((_, Some((lo, hi)))) if lo <= hi => requested.clamp(lo, hi),
+            Some((face_weight, _)) => face_weight,
+            None => requested,
+        }
+    }
+
     pub(crate) fn traits(&mut self, id: ID) -> Option<(u16, bool)> {
         let info = self.db.face(id)?;
         if !crate::fonts::is_read_late(info) {

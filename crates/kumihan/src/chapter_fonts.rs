@@ -241,25 +241,9 @@ impl GroupFace {
 }
 
 impl FaceGroup {
-    /// 内部の名前と範囲の組から作る。
-    #[cfg(test)]
-    pub(crate) fn of(faces: &[(&str, &[(u32, u32)])]) -> Arc<Self> {
-        Arc::new(Self {
-            faces: faces
-                .iter()
-                .map(|&(actual, ranges)| GroupFace::new(actual, ranges))
-                .collect(),
-        })
-    }
-
     /// すべての字を持つ 1 面だけか。範囲の無い面と同じなので、組にしない。
     fn is_whole(&self) -> bool {
         matches!(&*self.faces, [face] if matches!(*face.ranges, [] | [(0, 0x10_FFFF..)]))
-    }
-
-    /// `c` を範囲に持つ面があるか。
-    pub(crate) fn covers(&self, c: char) -> bool {
-        self.faces.iter().any(|face| face.covers(c))
     }
 }
 

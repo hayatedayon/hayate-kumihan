@@ -1819,6 +1819,9 @@ struct RunStyle {
     paint: PaintStyle,
 }
 
+/// `font-family` の名前の順の、家族と面の組。
+type FamilyList = std::sync::Arc<[(FamilyChoice, Option<std::sync::Arc<FaceGroup>>)]>;
+
 /// 整形と行の分けに効く指定。違えば別の区間になる。字の大きさと縦横の向きは呼ぶ側が渡す。
 #[derive(Clone, PartialEq)]
 struct ShapeStyle {
@@ -1830,12 +1833,9 @@ struct ShapeStyle {
     /// no generic family. It applies when the head of the run is a family or font of
     /// the style sheet; a run whose head is the body family follows the body setting.
     mincho: Option<bool>,
-    /// 頭の家族の面が `unicode-range` を持つときの、面の組。組のどの面の範囲にも無い字は
-    /// `fallback_family`（`font-family` の次の名前か、本文の字体）で組む。
-    group: Option<std::sync::Arc<FaceGroup>>,
-    fallback_family: FamilyChoice,
-    /// `fallback_family` の面の組。
-    fallback_group: Option<std::sync::Arc<FaceGroup>>,
+    /// `font-family` の名前の順の面の並び。どれかの本の字体の面が `unicode-range` を持つときだけ
+    /// 持ち、字ごとに面を選ぶのに使う。`None` は、頭の家族だけで決まる。
+    faces: Option<FamilyList>,
     /// The `font-family` entries after the first, in order. When the first
     /// family is not installed, the first of these that is installed (or a
     /// generic family) is used (see `Shaper::usable_family`).
@@ -2085,9 +2085,7 @@ type AdjustFace = (FamilyChoice, Vec<FamilyChoice>, u16, bool);
 struct FamilyPick {
     family: FamilyChoice,
     mincho: Option<bool>,
-    group: Option<std::sync::Arc<FaceGroup>>,
-    fallback_family: FamilyChoice,
-    fallback_group: Option<std::sync::Arc<FaceGroup>>,
+    faces: Option<FamilyList>,
     family_rest: Vec<FamilyChoice>,
     book_faces: Vec<(FamilyChoice, Option<std::sync::Arc<FaceGroup>>)>,
 }
@@ -2173,31 +2171,45 @@ fn pick_families(
             "sans-serif" | "sans" | "monospace" | "mono" | "cursive" | "fantasy" => Some(false),
             _ => None,
         });
-    let (mut family, mut group) = pick(families.first().copied());
-    let (mut fallback_family, mut fallback_group) = pick(families.get(1).copied());
+    let (mut family, group) = pick(families.first().copied());
+    // 2 番目より後の名前の組と、その名前の番号。組が無ければ確保しない。
+    let mut rest_groups = Vec::new();
     let mut family_rest: Vec<FamilyChoice> = families
         .iter()
         .skip(1)
         .take(MAX_FAMILY_CANDIDATES)
-        .map(|name| pick(Some(name)).0)
+        .enumerate()
+        .map(|(at, name)| {
+            let (family, group) = pick(Some(name));
+            if let Some(group) = group {
+                rest_groups.push((at, group));
+            }
+            family
+        })
         .collect();
+    let mut faces: Option<FamilyList> = (group.is_some() || !rest_groups.is_empty()).then(|| {
+        let mut rest_groups = rest_groups.into_iter().peekable();
+        let rest = family_rest.iter().enumerate().map(|(at, family)| {
+            let group = rest_groups.next_if(|(of, _)| *of == at);
+            (family.clone(), group.map(|(_, group)| group))
+        });
+        std::iter::once((family.clone(), group))
+            .chain(rest)
+            .collect()
+    });
     let mut mincho = mincho;
     let mut book_faces = Vec::new();
     if let Some((head, books)) = replaced {
         family = head;
-        fallback_family = FamilyChoice::Body;
         family_rest = Vec::new();
-        group = None;
-        fallback_group = None;
+        faces = None;
         mincho = None;
         book_faces = books;
     }
     FamilyPick {
         family,
         mincho,
-        group,
-        fallback_family,
-        fallback_group,
+        faces,
         family_rest,
         book_faces,
     }
@@ -2251,9 +2263,7 @@ impl RunStyle {
         let FamilyPick {
             family,
             mincho,
-            group,
-            fallback_family,
-            fallback_group,
+            faces,
             family_rest,
             book_faces,
         } = pick_families(
@@ -2321,9 +2331,7 @@ impl RunStyle {
             shape: std::sync::Arc::new(ShapeStyle {
                 family,
                 mincho,
-                group,
-                fallback_family,
-                fallback_group,
+                faces,
                 family_rest,
                 book_faces,
                 face_chosen: false,
@@ -24038,9 +24046,7 @@ mod hyphen_tests {
                 hidden: false,
                 mincho: None,
                 family: FamilyChoice::Serif,
-                group: None,
-                fallback_group: None,
-                fallback_family: FamilyChoice::Serif,
+                faces: None,
                 family_rest: Vec::new(),
                 book_faces: Vec::new(),
                 face_chosen: false,
@@ -24985,17 +24991,20 @@ mod glyph_tests {
     fn tightening_at_face_seams_costs_the_same_for_every_part() {
         let mut fs = fonts();
         let mut shaper = Shaper::new(&mut fs);
-        let mut style = plain_style();
-        // U+200B だけが範囲の中なので、U+200B と U+2060 は 1 字ずつ別の部分になる。
-        std::sync::Arc::make_mut(&mut style.shape).group = Some(
-            crate::chapter_fonts::FaceGroup::of(&[("HayateTestSerif", &[(0x200b, 0x200b)])]),
-        );
+        let style = plain_style();
         let mut visited = |pairs: usize| {
             let text = format!("。{}「", "\u{200b}\u{2060}".repeat(pairs));
+            // 1 字形ずつを 1 つの部分として、境の詰めを通す。
+            let whole = shaper.shape(&text, 20.0, false, &style, 0);
             super::shaper::TIGHTEN_VISITED.with(|v| v.set(0));
-            let glyphs = shaper.shape(&text, 20.0, false, &style, 0);
+            let mut glyphs = Vec::new();
+            let mut last = None;
+            for glyph in whole {
+                let from = glyphs.len();
+                glyphs.push(glyph);
+                shaper.tighten_parts(&mut glyphs, from, &mut last, false, &style.shape);
+            }
             assert!(glyphs[1..glyphs.len() - 1].iter().all(|g| g.advance == 0.0));
-            assert_eq!(glyphs[0].advance, 10.0);
             super::shaper::TIGHTEN_VISITED.with(std::cell::Cell::get)
         };
         let (one, two) = (visited(500), visited(1_000));
@@ -25010,24 +25019,15 @@ mod glyph_tests {
             .load_font_data(include_bytes!("../tests/fonts/HayateTestOffsets.ttf").to_vec());
         let mut shaper = Shaper::new(&mut fs);
         let serif = FamilyChoice::Name("HayateTestSerif".into());
-        // 「。」だけが範囲の中なので、「「」は次の家族で整形する。
-        let mut ranged = plain_style();
-        std::sync::Arc::make_mut(&mut ranged.shape).family = serif.clone();
-        std::sync::Arc::make_mut(&mut ranged.shape).fallback_family = serif.clone();
-        std::sync::Arc::make_mut(&mut ranged.shape).group = Some(
-            crate::chapter_fonts::FaceGroup::of(&[("HayateTestSerif", &[(0x3002, 0x3002)])]),
-        );
         // 頭の字体は「。」を持たないので、「。」だけを本の字体の面で整形する。
         let mut assigned = plain_style();
         std::sync::Arc::make_mut(&mut assigned.shape).family =
             FamilyChoice::Name("HayateTestOffsets".into());
         std::sync::Arc::make_mut(&mut assigned.shape).book_faces = vec![(serif, None)];
-        for (style, two_faces) in [(ranged, false), (assigned, true)] {
-            let glyphs = shaper.shape("。「", 20.0, false, &style, 0);
-            assert_eq!(glyphs.len(), 2);
-            assert_eq!(glyphs[0].font_id != glyphs[1].font_id, two_faces);
-            assert_eq!(glyphs[0].advance, 10.0);
-        }
+        let glyphs = shaper.shape("。「", 20.0, false, &assigned, 0);
+        assert_eq!(glyphs.len(), 2);
+        assert_ne!(glyphs[0].font_id, glyphs[1].font_id);
+        assert_eq!(glyphs[0].advance, 10.0);
     }
 
     /// 字間がある字の間では、任意の合字を使わない（CSS Text 3 §7.2）。`font-feature-settings` の指定は

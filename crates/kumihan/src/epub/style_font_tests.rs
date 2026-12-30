@@ -1603,3 +1603,155 @@ fn a_face_that_cannot_be_expanded_gives_way_to_the_next_face_of_the_family() {
     let face = state.system.db().face(glyph.font_id.0).unwrap();
     assert!(crate::fonts::is_book_face(face));
 }
+
+/// 描いた字を左から順に並べた列と、字ごとの本の字体の面の名前と太さ。
+fn placed(fonts: &[(&str, Vec<u8>)], style: &str, body: &str) -> Vec<(char, String, u16)> {
+    let chapters = [chapter(style, body)];
+    let book = Epub {
+        chapters: &chapters,
+        sheet: None,
+        fonts,
+        encryption: None,
+    }
+    .open();
+    let engine = engine();
+    let mut session = engine.session(book).unwrap();
+    let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
+    let state = engine.fonts.lock();
+    let mut glyphs: Vec<_> = pages
+        .iter()
+        .flat_map(|page| &page.items)
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .collect();
+    glyphs.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
+    glyphs
+        .iter()
+        .map(|g| {
+            let face = state.system.db().face(g.font_id.0).unwrap();
+            let name = if crate::fonts::is_book_face(face) {
+                face.families[0].0.clone()
+            } else {
+                String::new()
+            };
+            (g.ch, name, g.weight.0)
+        })
+        .collect()
+}
+
+#[test]
+fn ranges_do_not_reorder_a_right_to_left_line_with_other_characters() {
+    let fonts = [("a.ttf", ARABIC.to_vec()), ("s.ttf", SERIF.to_vec())];
+    let body = "<p dir=\"rtl\">\u{633}\u{628} ab, 12 (cd) \u{633}\u{628}</p>";
+    let ranged = format!(
+        "{}{}{BK}",
+        part("Bk", "a.ttf", "U+600-6FF"),
+        part("Latin", "s.ttf", "U+0-7F")
+    );
+    let ranged = ranged.replace(BK, "p { font-family: Bk, Latin }");
+    // 本の面の `ب` は字形が 2 つになるので、続く同じ字は 1 つに数える。
+    let order = |style: &str| -> Vec<char> {
+        let mut chars: Vec<char> = placed(&fonts, style, body).iter().map(|g| g.0).collect();
+        chars.dedup();
+        chars
+    };
+    assert_eq!(order(&ranged), order(""));
+}
+
+#[test]
+fn a_space_after_a_character_outside_every_range_takes_the_face_of_its_range() {
+    let style = format!(
+        "{}{}{BK}",
+        part("Bk", "a.ttf", "U+41"),
+        part("Bk", "b.ttf", "U+20")
+    );
+    let drawn = placed(&twins(), &style, "<p>A x y</p>");
+    let spaces: Vec<&str> = drawn
+        .iter()
+        .filter(|g| g.0 == ' ')
+        .map(|g| g.1.as_str())
+        .collect();
+    let a = drawn.iter().find(|g| g.0 == 'A').unwrap().1.as_str();
+    assert_eq!(spaces.len(), 2, "{drawn:?}");
+    assert!(
+        spaces.iter().all(|face| !face.is_empty() && *face != a),
+        "{drawn:?}"
+    );
+}
+
+#[test]
+fn a_range_of_a_later_name_of_the_list_is_followed() {
+    let style = format!(
+        "{}{}{}p {{ font-family: First, Second, Third }}",
+        part("First", "a.ttf", "U+41"),
+        part("Second", "a.ttf", "U+42"),
+        part("Third", "b.ttf", "U+43"),
+    );
+    let drawn = placed(&twins(), &style, "<p>ABC</p>");
+    assert!(drawn.iter().all(|g| !g.1.is_empty()), "{drawn:?}");
+    assert_eq!(drawn[0].1, drawn[1].1, "{drawn:?}");
+    assert_ne!(drawn[0].1, drawn[2].1, "{drawn:?}");
+}
+
+#[test]
+fn each_face_of_the_list_is_drawn_with_its_own_weight() {
+    let fonts = [
+        ("m.ttf", serif_named_as(500, false)),
+        ("r.ttf", SERIF.to_vec()),
+    ];
+    let face = |family: &str, file: &str, range: &str| {
+        format!(
+            "@font-face {{ font-family: {family}; src: url(../fonts/{file}); \
+             font-weight: 400; unicode-range: {range}; }}\n"
+        )
+    };
+    // 同じ family の面でも、太さは面ごと。
+    let style = format!(
+        "{}{}{BK}",
+        face("Bk", "m.ttf", "U+41"),
+        face("Bk", "r.ttf", "U+42")
+    );
+    let drawn = placed(&fonts, &style, "<p>ABAB</p>");
+    let weights: Vec<u16> = drawn.iter().map(|g| g.2).collect();
+    assert_eq!(weights, [500, 400, 500, 400], "{drawn:?}");
+}
+
+#[test]
+fn a_right_to_left_word_takes_single_characters_from_a_later_face_in_order() {
+    let mut other = ARABIC.to_vec();
+    other.extend_from_slice(&[0; 4]);
+    let fonts = [("a.ttf", ARABIC.to_vec()), ("b.ttf", other)];
+    // 後の宣言の面が `ب` を受け持ち、`س` はその範囲の外なので前の宣言の面に差し替わる。
+    let style = format!(
+        "{}{}{BK}",
+        part("Bk", "a.ttf", "U+600-6FF"),
+        part("Bk", "b.ttf", "U+628")
+    );
+    let body = "<p dir=\"rtl\">\u{633}\u{628}\u{633}</p>";
+    let one = format!("{}{BK}", part("Bk", "a.ttf", "U+600-6FF"));
+    let drawn = placed(&fonts, &style, body);
+    let order = |drawn: &[(char, String, u16)]| -> Vec<char> {
+        let mut chars: Vec<char> = drawn.iter().map(|g| g.0).collect();
+        chars.dedup();
+        chars
+    };
+    assert_eq!(order(&drawn), order(&placed(&fonts, &one, body)));
+    let faces = |wanted: char| -> Vec<&str> {
+        drawn
+            .iter()
+            .filter(|g| g.0 == wanted)
+            .map(|g| g.1.as_str())
+            .collect()
+    };
+    let (s, b) = (faces('\u{633}'), faces('\u{628}'));
+    assert!(
+        s.iter().all(|face| !face.is_empty() && *face == s[0]),
+        "{drawn:?}"
+    );
+    assert!(
+        b.iter().all(|face| !face.is_empty() && *face != s[0]),
+        "{drawn:?}"
+    );
+}

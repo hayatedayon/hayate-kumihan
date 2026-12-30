@@ -3636,6 +3636,27 @@ mod tests {
                 .expect("the SVG is an image")
         };
         assert_ne!(alone("Emb"), alone("NoSuchFamily"));
+        // 固定レイアウトのページでも同じく引く。
+        let fixed = |family: &str| {
+            let mut book = book_with_font("Emb", font(200), "x");
+            book.chapters[0].xhtml = svg(family).into();
+            book.fixed_layout = true;
+            let pages = Engine::new()
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        assert_ne!(fixed("Emb"), fixed("NoSuchFamily"));
     }
 
     /// `img` が指す SVG の字は、ブラウザーと同じく、本の字体を `@font-face` の family で引かない。

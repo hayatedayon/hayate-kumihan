@@ -366,6 +366,7 @@ mod tests {
             monospace: false,
             mincho: false,
             weight: fontdb::Weight(400),
+            asked: fontdb::Weight(400),
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,
             features: &[],
