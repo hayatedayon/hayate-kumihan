@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use common::*;
 use hayate_kumihan::cache::PaginationCache;
-use hayate_kumihan::reading::{spread_for_page, spread_layout};
+use hayate_kumihan::reading::{spread_for_page, spread_layout, SpreadOptions};
 use hayate_kumihan::{
     A11yOptions, A11yTextUnit, Book, BookBuilder, BookPosition, BookRange, CancelToken,
     ChapterRange, CharOffset, Color, Engine, FixedSpreadOptions, Highlight, LayoutControl,
@@ -219,7 +219,11 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         .unwrap()
         .hits
         .remove(0);
-    let flat = spread_layout(2, &Default::default());
+    let options = SpreadOptions::new(
+        Size::new(800.0, 600.0),
+        hayate_kumihan::PageProgressionDirection::Rtl,
+    );
+    let flat = spread_layout(2, &options);
     let fixed =
         pictures.fixed_layout_spreads(Size::new(800.0, 600.0), &FixedSpreadOptions::default());
     let red = Color::rgba(255, 0, 0, 80);

@@ -14,5 +14,9 @@
       "side": "left",
       "scale": 0.5
     }
-  ]
+  ],
+  "size": {
+    "width": 600.0,
+    "height": 400.0
+  }
 }

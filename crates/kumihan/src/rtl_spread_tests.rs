@@ -61,10 +61,7 @@ fn a_horizontal_right_to_left_book_is_spread_from_the_right() {
         .all(|w| w[0].range().range().end() <= w[1].range().range().start()));
     let spreads = spread_layout(
         pages.len(),
-        &SpreadOptions {
-            direction,
-            ..SpreadOptions::default()
-        },
+        &SpreadOptions::new(crate::display::Size::new(1200.0, 1600.0), direction),
     );
     // 表紙は右に 1 ページ、次の見開きは右が先で左が後。
     assert_eq!(

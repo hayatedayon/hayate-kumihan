@@ -2410,12 +2410,15 @@ reading::PageProgress | struct [non_exhaustive] | { page_index: usize, total_pag
 reading::ReadingProgress | struct [non_exhaustive] | { position: BookPosition, chapter_fraction: f32, book_fraction: f32, chars_before: usize, total_chars: usize, remaining_chars: usize, unread: Vec<UnreadChapter> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-reading::Spread | struct [non_exhaustive] | { index: usize, left_page: Option<usize>, right_page: Option<usize>, placements: Vec<PagePlacement> }
+reading::Spread | struct [non_exhaustive] | { index: usize, left_page: Option<usize>, right_page: Option<usize>, placements: Vec<PagePlacement>, size: Size }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 reading::SpreadOptions | struct [non_exhaustive] | { page_width: f32, page_height: f32, gutter: f32, cover_alone: bool, direction: PageProgressionDirection }
-    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .new:fn(page: Size, direction: PageProgressionDirection) -> Self
+    .with_gutter:fn(self: Self, gutter: f32) -> Self
+    .with_cover_alone:fn(self: Self, cover_alone: bool) -> Self
 reading::spread_for_page | function | fn(spreads: &[Spread], page_index: usize) -> Option<usize>
 reading::spread_layout | function | fn(page_count: usize, options: &SpreadOptions) -> Vec<Spread>
 search | mod | 

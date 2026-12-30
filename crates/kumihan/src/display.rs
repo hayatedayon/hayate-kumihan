@@ -694,6 +694,7 @@ pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
 
 /// A width and a height, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[allow(
     clippy::exhaustive_structs,
     reason = "a size is always a width and a height"

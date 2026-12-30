@@ -8,7 +8,7 @@ use crate::assist::char_cuts;
 use crate::book::{Book, NonLinear, PageProgressionDirection, PageSpreadSide};
 use crate::chapter_cache::Admit;
 use crate::control::{stop_if_cancelled, CancelToken};
-use crate::display::{Page, Rect};
+use crate::display::{Page, Rect, Size};
 use crate::location::{moved_page, pages_among, PageBounds};
 use crate::pagination::ChapterSpans;
 use crate::search::UnreadChapter;
@@ -16,7 +16,9 @@ use crate::{BookPosition, ChapterRange, CharOffset, TextRange};
 
 // ---------------------------------------------------------------- spread
 
-/// Parameters for [`spread_layout`].
+/// Parameters for [`spread_layout`]. Made with [`SpreadOptions::new`], which
+/// asks for the direction: take it from the book with
+/// [`Book::effective_page_progression`](crate::Book::effective_page_progression).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SpreadOptions {
@@ -33,15 +35,31 @@ pub struct SpreadOptions {
     pub direction: PageProgressionDirection,
 }
 
-impl Default for SpreadOptions {
-    fn default() -> Self {
+impl SpreadOptions {
+    /// Pages of the size `page`, turned in `direction`: no gap at the gutter,
+    /// and the first page alone.
+    pub const fn new(page: Size, direction: PageProgressionDirection) -> Self {
         Self {
-            page_width: 1200.0,
-            page_height: 1600.0,
+            page_width: page.width,
+            page_height: page.height,
             gutter: 0.0,
             cover_alone: true,
-            direction: PageProgressionDirection::Rtl,
+            direction,
         }
+    }
+
+    /// Sets [`gutter`](SpreadOptions::gutter).
+    #[must_use]
+    pub const fn with_gutter(mut self, gutter: f32) -> Self {
+        self.gutter = gutter;
+        self
+    }
+
+    /// Sets [`cover_alone`](SpreadOptions::cover_alone).
+    #[must_use]
+    pub const fn with_cover_alone(mut self, cover_alone: bool) -> Self {
+        self.cover_alone = cover_alone;
+        self
     }
 }
 
@@ -82,6 +100,9 @@ pub struct Spread {
     pub right_page: Option<usize>,
     /// The pages of the spread with their positions.
     pub placements: Vec<PagePlacement>,
+    /// Size of the whole spread: two pages and the gutter. A spread with one
+    /// page is as large, so that the page keeps its half.
+    pub size: Size,
 }
 
 /// Pair `page_count` pages into spreads. With `cover_alone`,
@@ -109,6 +130,10 @@ pub fn spread_layout(page_count: usize, options: &SpreadOptions) -> Vec<Spread> 
         },
         scale: 1.0,
     };
+    let size = Size::new(
+        options.page_width * 2.0 + options.gutter,
+        options.page_height,
+    );
     let mut spreads = Vec::new();
     let mut next = 0usize;
     if options.cover_alone && page_count > 0 {
@@ -119,6 +144,7 @@ pub fn spread_layout(page_count: usize, options: &SpreadOptions) -> Vec<Spread> 
             left_page: if left { Some(0) } else { None },
             right_page: if left { None } else { Some(0) },
             placements: vec![placement(0, left)],
+            size,
         });
         next = 1;
     }
@@ -141,6 +167,7 @@ pub fn spread_layout(page_count: usize, options: &SpreadOptions) -> Vec<Spread> 
             left_page,
             right_page,
             placements,
+            size,
         });
         next += 2;
     }
@@ -703,14 +730,12 @@ mod tests {
 
     #[test]
     fn spread_right_to_left_with_cover() {
-        let options = SpreadOptions {
-            page_width: 100.0,
-            page_height: 150.0,
-            gutter: 10.0,
-            cover_alone: true,
-            direction: PageProgressionDirection::Rtl,
-        };
+        let options = SpreadOptions::new(Size::new(100.0, 150.0), PageProgressionDirection::Rtl)
+            .with_gutter(10.0);
+        assert!(options.cover_alone);
         let spreads = spread_layout(6, &options);
+        // どの見開きも、1 ページだけの物も、同じ大きさ。
+        assert!(spreads.iter().all(|s| s.size == Size::new(210.0, 150.0)));
         assert_eq!(spreads.len(), 4);
         // Cover alone on the right.
         assert_eq!(spreads[0].right_page, Some(0));
@@ -739,11 +764,8 @@ mod tests {
 
     #[test]
     fn spread_left_to_right_without_cover() {
-        let options = SpreadOptions {
-            cover_alone: false,
-            direction: PageProgressionDirection::Ltr,
-            ..Default::default()
-        };
+        let options = SpreadOptions::new(Size::new(100.0, 150.0), PageProgressionDirection::Ltr)
+            .with_cover_alone(false);
         let spreads = spread_layout(3, &options);
         assert_eq!(spreads.len(), 2);
         assert_eq!(

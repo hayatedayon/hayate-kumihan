@@ -69,6 +69,7 @@ Rect | Deserialize, Serialize
 RubyReading | Serialize
 SearchHit | Serialize
 SearchOptions | Deserialize, Serialize
+Size | Serialize
 SpeechSegment | Serialize
 SpeechSegments | Serialize
 Ssml | Serialize
@@ -109,6 +110,7 @@ contents::ChapterStats | Serialize
 contents::ImageSource | Serialize
 contents::LinkKind | Serialize
 display::Rect | Deserialize, Serialize
+display::Size | Serialize
 formats::Format | Deserialize, Serialize
 notes::Footnote | Serialize
 notes::FootnoteList | Serialize

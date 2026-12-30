@@ -447,6 +447,7 @@ fn results_of_reading_are_written_as_the_samples_say() {
                 side: PageSpreadSide::Left,
                 scale: 0.5,
             }],
+            size: crate::display::Size::new(600.0, 400.0),
         },
     );
     written(

@@ -1904,7 +1904,9 @@ impl Book {
     /// reverse of
     /// [`Book::reading_progress`] with
     /// the same `non_linear`. A position in a chapter that is not counted
-    /// comes back as the start of the next one that is.
+    /// comes back as the start of the next one that is. Pass the value of
+    /// [`LayoutSettings::non_linear`](crate::LayoutSettings::non_linear) when
+    /// the book is also laid out.
     ///
     /// # Errors
     ///

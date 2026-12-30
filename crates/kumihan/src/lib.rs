@@ -1492,6 +1492,10 @@ pub struct LayoutSettings {
     /// the cache key, so changing it never reuses pages laid out
     /// under the other value.
     ///
+    /// Give the same value to
+    /// [`Book::reading_progress`] and [`Book::position_at_fraction`], so that
+    /// progress counts the chapters that are laid out.
+    ///
     /// Against the book's CSS: decides how the `linear="no"` declaration of the book is used.
     pub non_linear: NonLinear,
     /// A style sheet of the reader of the book, as CSS, in the user origin of
