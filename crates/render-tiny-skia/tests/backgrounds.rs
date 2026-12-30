@@ -1,8 +1,10 @@
 //! Each layer of a background is drawn, the first one written on top.
 
 use hayate_kumihan::display::Item;
-use hayate_kumihan::{BookBuilder, Color, Engine, LayoutSettings, Page, Rect, RectPlacement};
-use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
+use hayate_kumihan::{
+    BookBuilder, Color, Engine, LayoutSettings, LayoutWarningKind, Limit, Page, Rect, RectPlacement,
+};
+use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Renderer};
 
 /// A red square of 10px and a blue one of 20px.
 const RED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAEklEQVR42mP4z8CABzGMSmNDALfKY53W1e90AAAAAElFTkSuQmCC";
@@ -401,6 +403,145 @@ fn a_picture_cut_by_the_padding_keeps_the_round_of_each_corner() {
 }
 
 #[test]
+fn corners_of_a_picture_stay_round_with_a_clip_path_and_a_mask() {
+    let (red, white) = ([255, 0, 0], [255, 255, 255]);
+    let got = colors(
+        &format!("url({RED}); border-radius: 30px 0 0 0; clip-path: inset(0)"),
+        &[(2, 2), (-3, -3), (-3, 2)],
+    );
+    assert_eq!(got, [white, red, red]);
+    // The corner of the content box, with a mask laid over the border box.
+    // The corner there is 20px, the 30px of the border less the padding.
+    let got = colors(
+        &format!(
+            "url({RED}) content-box; padding: 10px; border-radius: 30px 0 0 0; \
+             mask-image: linear-gradient(black, black)"
+        ),
+        &[(2, 2), (40, 40), (-13, 12)],
+    );
+    assert_eq!(got, [white, red, red]);
+}
+
+#[test]
+fn the_prefixed_background_clip_is_the_same_as_the_plain_one() {
+    let (red, lime) = ([255, 0, 0], [0, 255, 0]);
+    // A lime layer over the border box, under a red one that is cut.
+    let layers = "linear-gradient(red, red), linear-gradient(lime, lime); padding: 20px; \
+                  -webkit-background-clip: content-box, border-box";
+    let got = colors(layers, &[(5, 30), (25, 30)]);
+    assert_eq!(got, [lime, red]);
+    // The one written later wins.
+    let got = colors(
+        &format!("{layers}; background-clip: border-box"),
+        &[(5, 30)],
+    );
+    assert_eq!(got, [red]);
+}
+
+#[test]
+fn a_box_cut_by_columns_places_percentages_in_the_whole_box() {
+    let css = "div { column-count: 2; color: transparent; \
+               background-image: linear-gradient(red, blue); background-size: 100% 100% }";
+    let body = format!("<div>{}</div>", "<br/>\u{672c}".repeat(150));
+    let pieces: Vec<_> = pages_of(css, &body)
+        .iter()
+        .map(|page| {
+            page.items()
+                .find_map(|item| match item {
+                    Item::Rect(r) if r.effects().gradient.is_some() => {
+                        let tile = r.effects().tile.map(|t| (t.rect.y, t.rect.height));
+                        Some((r.rect().height, tile))
+                    }
+                    _ => None,
+                })
+                .expect("the box")
+        })
+        .collect();
+    assert!(pieces.len() >= 2, "one page");
+    let whole: f32 = pieces.iter().map(|piece| piece.0).sum();
+    let mut before = 0.0;
+    for (length, tile) in &pieces {
+        let (y, height) = tile.expect("tiled");
+        assert!((height - whole).abs() < 0.1, "{pieces:?}");
+        assert!((y + before).abs() < 0.1, "{pieces:?}");
+        before += length;
+    }
+}
+
+#[test]
+fn a_box_cut_in_vertical_writing_goes_on_with_its_pattern() {
+    let css = "body { writing-mode: vertical-rl } div { color: transparent; \
+               background-image: linear-gradient(to left, red, blue); \
+               background-size: 70px 100% }";
+    let body = format!("<div>{}</div>", "<br/>\u{672c}".repeat(80));
+    let boxes: Vec<_> = pages_of(css, &body)
+        .iter()
+        .map(|page| {
+            page.items()
+                .find_map(|item| match item {
+                    Item::Rect(r) if r.effects().gradient.is_some() => {
+                        let at = r.effects().tile.map_or(0.0, |t| t.rect.x);
+                        Some((r.rect().width, at))
+                    }
+                    _ => None,
+                })
+                .expect("the box")
+        })
+        .collect();
+    assert!(boxes.len() >= 2, "one page");
+    // The first piece is on the right: the pattern of the second one starts
+    // as far to the right of its own box as the first piece is wide.
+    let step = |width: f32, at: f32| (width - at).rem_euclid(70.0);
+    let (first, second) = (boxes[0], boxes[1]);
+    let gone = step(first.0, first.1) - first.0;
+    assert!(
+        (step(second.0, second.1) - gone.rem_euclid(70.0)).abs() < 0.1,
+        "{boxes:?}"
+    );
+}
+
+#[test]
+fn colour_stops_past_the_cap_are_left_out_with_a_warning() {
+    let stops: String = (0..1500)
+        .map(|at| if at % 2 == 0 { "red," } else { "blue," })
+        .collect();
+    let body = format!(
+        "<div style=\"width:600px;height:800px;color:transparent;\
+         background-image:linear-gradient({stops}lime)\">x</div>"
+    );
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+        .build()
+        .unwrap();
+    let chapter = engine.session(book).unwrap().layout(&settings).unwrap();
+    assert!(chapter.warnings.iter().any(|warning| matches!(
+        warning.kind,
+        LayoutWarningKind::LimitReached(Limit::GradientStops)
+    )));
+    let kept = chapter
+        .pages
+        .iter()
+        .flat_map(|page| page.items())
+        .find_map(|item| match item {
+            Item::Rect(r) => r.effects().gradient.clone(),
+            _ => None,
+        })
+        .expect("the gradient")
+        .stops;
+    assert_eq!(kept.len(), 1024);
+    assert_eq!(kept[1023], (1.0, Color::rgb(0, 255, 0)));
+}
+
+#[test]
 fn a_turned_box_turns_its_tiles() {
     let pattern = "background-image:linear-gradient(90deg,#ff0000 50%,#0000ff 50%);\
                    background-size:13px 100%;background-position:3px 0";
@@ -504,6 +645,12 @@ fn layers_past_the_pages_they_may_cover_are_left_out() {
     let pixel = drawn.pixmap().pixel(300, 400).expect("inside the page");
     assert_eq!([pixel.red(), pixel.blue()], [255, 0]);
     assert_eq!(drawn.report().effects_dropped(), 1);
+    // A window leaves out the layers that the whole drawing does.
+    let options = RenderOptions::new(1.0).with_window(PixelRect::new(300, 400, 10, 10));
+    let part = Renderer::new().render(&page, &options).expect("drawn");
+    let pixel = part.pixmap().pixel(0, 0).expect("inside the window");
+    assert_eq!([pixel.red(), pixel.blue()], [255, 0]);
+    assert_eq!(part.report().effects_dropped(), 1);
 }
 
 /// The pages of `body` with `css`, 600 by 800.

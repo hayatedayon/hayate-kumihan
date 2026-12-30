@@ -2002,6 +2002,12 @@ impl Page {
                     img.rect.width *= scale;
                     img.rect.height *= scale;
                     img.corner_radius *= scale;
+                    if img.meta.as_ref().is_some_and(|meta| meta.corners.is_some()) {
+                        let corners = img.meta.get_or_insert_default().corners.as_mut();
+                        for radius in corners.into_iter().flatten() {
+                            *radius *= scale;
+                        }
+                    }
                     scale_effects(&mut img.effects, scale, dx, dy);
                 }
             }
@@ -3931,6 +3937,7 @@ pub struct DisplayEffects {
     /// top-left corner of the item, when it is not the item's own rectangle:
     /// a background painted inside the padding of a box that has a
     /// `clip-path` or a mask. Only the item's rectangle is painted.
+    /// `transform` and `shadow` keep to the item's own rectangle.
     pub reference_box: Option<Rect>,
     /// `mix-blend-mode`, when not `normal`.
     pub blend_mode: Option<BlendMode>,
@@ -4206,6 +4213,8 @@ pub(crate) struct ImageMeta {
     pub(crate) rendering: ImageRendering,
     // 章の違うページを合わせた見開きに置いた、画像だけのページの章。ほかは `None`。
     pub(crate) chapter: Option<usize>,
+    /// 角ごとに違う半径。4 つが同じなら持たない。
+    pub(crate) corners: Option<[f32; 4]>,
 }
 
 /// How the pixels of an image are meant to be shown when it is drawn larger
@@ -4275,8 +4284,20 @@ impl ImagePlacement {
     }
 
     /// `border-radius` of the placed image in page units; 0 for square corners.
+    /// When the corners differ, the smallest of
+    /// [`corner_radii`](Self::corner_radii).
     pub fn corner_radius(&self) -> f32 {
         self.corner_radius
+    }
+
+    /// The radius of each corner of the placed image in page units, in the
+    /// order of [`RectPlacement::corner_radii`]. A renderer that rounds the
+    /// picture uses these.
+    pub fn corner_radii(&self) -> [f32; 4] {
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.corners)
+            .unwrap_or([self.corner_radius; 4])
     }
 
     /// This image at another place or size on the page.
@@ -4288,7 +4309,29 @@ impl ImagePlacement {
     /// This image with corners rounded by `radius` page units (negative values count as 0).
     pub fn with_corner_radius(mut self, radius: f32) -> Self {
         self.corner_radius = radius.max(0.0);
+        if self
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.corners.is_some())
+        {
+            self.meta.get_or_insert_default().corners = None;
+        }
         self
+    }
+
+    /// This image with a radius for each corner, as
+    /// [`corner_radii`](Self::corner_radii) gives them (negative values count
+    /// as 0).
+    #[must_use]
+    pub fn with_corner_radii(self, radii: [f32; 4]) -> Self {
+        let radii = radii.map(|radius| radius.max(0.0));
+        let smallest = radii.into_iter().fold(f32::INFINITY, f32::min);
+        let mut image = self.with_corner_radius(smallest);
+        // 4 つが同じ形は、足しの欄を持たない。
+        if radii.iter().any(|radius| *radius != smallest) {
+            image.meta.get_or_insert_default().corners = Some(radii);
+        }
+        image
     }
 
     /// Whether the placement has a source reference, `alt` text or a crop
@@ -5354,6 +5397,8 @@ pub struct Gradient {
     pub repeating: bool,
     /// 中心の位置の長さの分（px）。組版が箱の大きさで割って [`GradientKind`] の割合に足す。
     pub(crate) center_px: (f32, f32),
+    /// 止まりを上限で切った。組版が本ごとの知らせに使う。
+    pub(crate) cut: bool,
 }
 
 /// The shape of a [`Gradient`]. Positions are fractions of the box (0.0 to 1.0).
@@ -5422,7 +5467,9 @@ impl Gradient {
         if t <= stops[0].0 {
             return stops[0].1;
         }
-        for pair in stops.windows(2) {
+        // 位置は昇順なので二分して探す。止まりが多くても、1 点の手間はほとんど増えない。
+        let after = stops.partition_point(|stop| stop.0 < t).max(1);
+        if let Some(pair) = stops.get(after - 1..=after) {
             let (p0, c0) = (pair[0].0, pair[0].1.to_array());
             let (p1, c1) = (pair[1].0, pair[1].1.to_array());
             if t <= p1 {

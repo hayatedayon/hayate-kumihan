@@ -416,6 +416,9 @@ impl Page {
                     let size = (img.rect.width, img.rect.height);
                     turn_effects(turn, &mut img.effects, size, size, page, &mut done);
                     img.rect = turn.rect(img.rect, page.0, page.1);
+                    if let Some(meta) = &mut img.meta {
+                        meta.corners = meta.corners.map(|corners| turn.corners(corners));
+                    }
                 }
             }
         }

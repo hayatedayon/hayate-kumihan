@@ -4752,13 +4752,14 @@ fn drop_clear_text_of_a_text_clip(
     if style.color[3] != 0 && !style.text_paint().fill.is_some_and(|c| c[3] == 0) {
         return;
     }
-    let last = |names: [&str; 2]| {
+    let last = |names: &[&str]| {
         matched
             .iter()
             .rev()
             .find(|decl| names.contains(&decl.5.as_ref()))
     };
-    let clips_text = last(["background-clip", "background"]).is_some_and(|decl| {
+    let clips = ["background-clip", "-webkit-background-clip", "background"];
+    let clips_text = last(&clips).is_some_and(|decl| {
         split_top_level(&decl.6, ',').iter().any(|layer| {
             split_value_tokens(layer)
                 .iter()
@@ -4771,7 +4772,7 @@ fn drop_clear_text_of_a_text_clip(
     if style.text_paint().fill.is_some_and(|c| c[3] == 0) {
         style.change_text_paint(|p| p.fill = None);
     }
-    if style.color[3] == 0 && last(["color", "color"]).is_some() {
+    if style.color[3] == 0 && last(&["color"]).is_some() {
         style.color = parent.color;
         style.color_set = parent.color_set;
     }
@@ -6229,7 +6230,7 @@ fn apply_paint_declaration(
                 Some(BlendKeyword::parse(&v.to_ascii_lowercase()))
             };
         }
-        "background-clip" => {
+        "background-clip" | "-webkit-background-clip" => {
             let clips =
                 background_values(v, |part| BackgroundBox::parse(&part.to_ascii_lowercase()));
             style.change_backgrounds(|b| b.clips = clips);
@@ -11134,6 +11135,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "background-position",
     "background-repeat",
     "background-clip",
+    "-webkit-background-clip",
     "background-origin",
     "background-attachment",
     "outline",
@@ -11880,6 +11882,9 @@ fn parse_shadows(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Ve
         .collect()
 }
 
+/// 1 つのグラデーションの色の止まりの上限。手で書くグラデーションはまず超えない。
+pub(crate) const MAX_GRADIENT_STOPS: usize = 1024;
+
 /// Parse a gradient function value, when the value contains one.
 fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
     // 勾配の無い値（`url()` など）では、`image-set()` を探す手間を足さない。
@@ -12070,7 +12075,7 @@ fn parse_layer_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradie
     }
     // Positions are non-decreasing.
     let mut last = f32::MIN;
-    let stops: Vec<(f32, Color)> = stops
+    let mut stops: Vec<(f32, Color)> = stops
         .into_iter()
         .map(|(pos, color)| {
             let pos = pos.unwrap_or(0.0).max(last);
@@ -12078,10 +12083,19 @@ fn parse_layer_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradie
             (pos, Color::from(color))
         })
         .collect();
+    // 上限を超えた分は、終わりの色を残して間を切る。間引くと絵が変わらないとは言えないので、切って
+    // 知らせる。
+    let cut = stops.len() > MAX_GRADIENT_STOPS;
+    if cut {
+        let end = stops[stops.len() - 1];
+        stops.truncate(MAX_GRADIENT_STOPS - 1);
+        stops.push(end);
+    }
     Some(Gradient {
         kind,
         stops,
         repeating,
+        cut,
         center_px,
     })
 }

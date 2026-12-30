@@ -1291,8 +1291,8 @@ fn scaled_piece(piece: Piece<'_>, scale: f32) -> Piece<'_> {
         }
         Piece::Image(img) => {
             let rect = scaled_rect(img.rect());
-            let radius = img.corner_radius() * scale;
-            let mut img = img.into_owned().with_rect(rect).with_corner_radius(radius);
+            let radii = img.corner_radii().map(|radius| radius * scale);
+            let mut img = img.into_owned().with_rect(rect).with_corner_radii(radii);
             if !img.effects().is_empty() {
                 let effects = scale_effects(img.effects(), scale);
                 *img.effects_mut() = effects;
@@ -2607,7 +2607,7 @@ impl Plain {
             // A blank glyph has nothing to draw.
             (Piece::Glyph(..), Some(Ok(None))) => {}
             (Piece::Glyph(..), _) => return Err(Miss::Glyph),
-            (Piece::Rect(r), _) => draw_rect(pixmap, r, images.cancel.as_ref()),
+            (Piece::Rect(r), _) => draw_rect(pixmap, r, images),
             (Piece::Image(img), _) => draw_image(pixmap, img, images).map_err(Miss::Image)?,
         }
         Ok(())
@@ -2717,6 +2717,9 @@ impl Renderer {
     /// covers; once the sum is over [`LAYER_COVER`] pages, it and those after
     /// it are left out. Items are counted whether or not a window shows them,
     /// so that a window is a part of the whole drawing.
+    ///
+    /// The rectangle is the one before any `transform`. A transformed item is
+    /// drawn through a layer of its own, which the effect budget bounds.
     fn layer_fits(&mut self, piece: &Piece<'_>, scale: f32) -> bool {
         let (effects, rect) = match piece {
             Piece::Rect(r) => (r.effects(), r.rect()),
@@ -2953,7 +2956,7 @@ impl Renderer {
             || blend.is_some()
             || mask_gradient.is_some()
             || mask_image.is_some()
-            || matches!(item, Piece::Image(img) if img.corner_radius() > 0.5);
+            || matches!(item, Piece::Image(img) if img.corner_radii().iter().any(|r| *r > 0.5));
         let mut dropped = false;
         let mut backdrop = false;
         if let Piece::Rect(r) = item {
@@ -3208,21 +3211,12 @@ impl Renderer {
         let mut pixels = layer_pixels(&layer, part);
         // Image border-radius clip.
         if let Piece::Image(img) = item {
-            if img.corner_radius() > 0.5 {
-                let r = img.corner_radius().min(bw / 2.0).min(bh / 2.0);
+            let radii = img.corner_radii();
+            if radii.iter().any(|r| *r > 0.5) {
+                let inside = rounded_box((bx, by, bw, bh), radii);
                 for y in 0..ch {
                     for x in 0..cw {
-                        let px = (cx + x) as f32 + ox;
-                        let py = (cy + y) as f32 + oy;
-                        // The nearest centre of a corner.
-                        let nx = px.clamp(bx + r, (bx + bw - r).max(bx + r));
-                        let ny = py.clamp(by + r, (by + bh - r).max(by + r));
-                        if (px - nx).powi(2) + (py - ny).powi(2) > r * r
-                            || px < bx
-                            || px > bx + bw
-                            || py < by
-                            || py > by + bh
-                        {
+                        if !inside((cx + x) as f32 + ox, (cy + y) as f32 + oy) {
                             pixels[y * cw + x][3] = 0;
                         }
                     }
@@ -3513,8 +3507,10 @@ impl Renderer {
 fn draw_rect(
     pixmap: &mut tiny_skia::PixmapMut<'_>,
     r: &hayate_kumihan::RectPlacement,
-    cancel: Option<&CancelToken>,
+    images: &mut ImageCache,
 ) {
+    let cancel = images.cancel.as_ref();
+    let (columns, by_column) = &mut images.gradient_columns;
     if r.rect().width <= 0.0 || r.rect().height <= 0.0 {
         return;
     }
@@ -3548,16 +3544,32 @@ fn draw_rect(
             }
         };
         let (left, right) = (x0.max(0), x1.min(pw).max(x0.max(0)));
-        let columns: Vec<Option<f32>> = (left..right).map(across).collect();
+        columns.clear();
+        columns.extend((left..right).map(across));
+        // 角の丸くない箱は、内外を列と行で 1 度ずつ見れば足りる。
+        let square = radii.iter().all(|radius| *radius <= 0.0);
+        let spans = |from: f32, length: f32, pixel: i32| {
+            (from..=from + length).contains(&(pixel as f32 + 0.5))
+        };
+        if square {
+            for (px, fx) in (left..right).zip(columns.iter_mut()) {
+                if !spans(r.rect().x, box_width, px) {
+                    *fx = None;
+                }
+            }
+        }
         // 軸に沿った線形グラデーションは、列か行ごとに 1 色。
         let along = axis_of(gradient);
-        let by_column: Vec<Color> = match along {
-            Some(Axis::Across) => columns
-                .iter()
-                .map(|fx| fx.map_or(Color::TRANSPARENT, |fx| gradient.sample(fx, 0.5)))
-                .collect(),
-            _ => Vec::new(),
-        };
+        by_column.clear();
+        if let Some(Axis::Across) = along {
+            by_column.extend(
+                columns
+                    .iter()
+                    .map(|fx| fx.map_or(Color::TRANSPARENT, |fx| gradient.sample(fx, 0.5))),
+            );
+        }
+        // 画素の輪では、作業場を長さの決まった並びとして読む。
+        let (columns, by_column) = (columns.as_slice(), by_column.as_slice());
         // 小さい 1 枚が画素の整数倍の間隔で並べば、色は繰り返すので、1 度出した色を使う。
         let period = tile
             .filter(|_| along.is_none())
@@ -3571,6 +3583,9 @@ fn draw_rect(
             let Some(fy) = down(py) else {
                 continue;
             };
+            if square && !spans(r.rect().y, box_height, py) {
+                continue;
+            }
             let row = match along {
                 Some(Axis::Down) => gradient.sample(0.5, fy),
                 _ => Color::TRANSPARENT,
@@ -3580,15 +3595,17 @@ fn draw_rect(
                 let Some(fx) = columns[column] else {
                     continue;
                 };
-                if !inside_rounded(
-                    r.rect().x,
-                    r.rect().y,
-                    r.rect().width,
-                    r.rect().height,
-                    radii,
-                    px as f32 + 0.5,
-                    py as f32 + 0.5,
-                ) {
+                if !square
+                    && !inside_rounded(
+                        r.rect().x,
+                        r.rect().y,
+                        r.rect().width,
+                        r.rect().height,
+                        radii,
+                        px as f32 + 0.5,
+                        py as f32 + 0.5,
+                    )
+                {
                     continue;
                 }
                 let color = match (along, period) {
@@ -3723,6 +3740,38 @@ fn inside_rounded(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], px: f32, py: 
         }
     }
     true
+}
+
+/// 角ごとに半径を持つ矩形の中の点かを返す。半径は、辺の長さを超える分を CSS と同じく一律に縮める。
+fn rounded_box((x, y, w, h): (f32, f32, f32, f32), radii: [f32; 4]) -> impl Fn(f32, f32) -> bool {
+    let [tl, tr, br, bl] = radii.map(|r| r.max(0.0));
+    let fit = |length: f32, sum: f32| if sum > length { length / sum } else { 1.0 };
+    let scale = fit(w, tl + tr)
+        .min(fit(w, bl + br))
+        .min(fit(h, tl + bl))
+        .min(fit(h, tr + br));
+    // 左上、右上、右下、左下の角の、中心と半径。
+    let corners = [
+        (tl * scale, false, false),
+        (tr * scale, true, false),
+        (br * scale, true, true),
+        (bl * scale, false, true),
+    ]
+    .map(|(r, right, bottom)| {
+        let cx = if right { x + w - r } else { x + r };
+        let cy = if bottom { y + h - r } else { y + r };
+        (cx, cy, r, right, bottom)
+    });
+    move |px, py| {
+        if px < x || px > x + w || py < y || py > y + h {
+            return false;
+        }
+        corners.iter().all(|&(cx, cy, r, right, bottom)| {
+            let beyond_x = if right { px > cx } else { px < cx };
+            let beyond_y = if bottom { py > cy } else { py < cy };
+            !(beyond_x && beyond_y) || (px - cx).powi(2) + (py - cy).powi(2) <= r * r
+        })
+    }
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<tiny_skia::Path> {

@@ -540,6 +540,7 @@ pub(crate) fn spread_page(
                     link: None,
                     rendering,
                     chapter: page.chapter_index.filter(|_| mixed),
+                    corners: None,
                 })),
                 corner_radius: 0.0,
                 effects: None,

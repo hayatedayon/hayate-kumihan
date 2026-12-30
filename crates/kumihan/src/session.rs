@@ -1992,6 +1992,11 @@ impl BookSession {
                 )
                 .chain(
                     outcome
+                        .gradient_stops_left_out
+                        .then(|| gradient_stops_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
                         .table_over_slots
                         .then(|| table_slots_warning(chapter_index)),
                 )
@@ -2693,6 +2698,18 @@ fn background_layers_warning(chapter_index: usize) -> LayoutWarning {
             "chapter {chapter_index}: a box has more than {} background layers: \
              the ones past the limit are not drawn",
             crate::css::MAX_BACKGROUND_LAYERS
+        ),
+    }
+}
+
+fn gradient_stops_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::GradientStops),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: a gradient has more than {} colour stops: \
+             the ones in the middle past the limit are left out",
+            crate::css::MAX_GRADIENT_STOPS
         ),
     }
 }

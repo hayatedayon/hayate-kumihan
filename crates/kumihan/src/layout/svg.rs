@@ -1321,6 +1321,10 @@ fn draw_work(paint: f64, filter: f64) -> f64 {
     paint / 4.0 + filter
 }
 
+/// グラデーションの止まりのうち、この数ごとに、塗る面積を 1 回分足す。
+#[cfg(feature = "svg")]
+const STOPS_AS_ONE_PAINT: usize = 256;
+
 /// 重みが `work` の SVG で、塗る面積とフィルターに使える量。合わせて 1 枚が予算 1 つ分ほどになる。
 #[cfg(feature = "svg")]
 fn draw_budget(work: u64) -> u64 {
@@ -1398,6 +1402,20 @@ impl SvgFilterCost {
             .saturating_add(self.dashes.saturating_mul(SVG_DASH_COST))
     }
 
+    /// 塗り `paint` が止まりの多いグラデーションなら、`rect` の分を重ねて足す。tiny-skia は画素ごとに
+    /// 止まりを順に見る。
+    fn many_stops(&mut self, paint: &resvg::usvg::Paint, rect: resvg::usvg::Rect) {
+        let stops = match paint {
+            resvg::usvg::Paint::LinearGradient(gradient) => gradient.stops().len(),
+            resvg::usvg::Paint::RadialGradient(gradient) => gradient.stops().len(),
+            _ => 0,
+        };
+        // 手で書くグラデーションは 0 回。
+        for _ in 0..(stops / STOPS_AS_ONE_PAINT).min(1024) {
+            self.paint_over(rect);
+        }
+    }
+
     /// 絵の中に入る分の面積を足す。
     fn paint_over(&mut self, rect: resvg::usvg::Rect) {
         let width = rect.right().min(self.canvas.0) - rect.left().max(0.0);
@@ -1460,6 +1478,9 @@ fn svg_filter_cost(group: &resvg::usvg::Group, acc: &mut SvgFilterCost, depth: u
                 .into_iter()
                 .flatten()
                 {
+                    if let Some(rect) = path.abs_stroke_bounding_box() {
+                        acc.many_stops(paint, rect);
+                    }
                     if !pattern_cost(paint, path.abs_transform(), acc, depth) {
                         return false;
                     }

@@ -1676,6 +1676,10 @@ pub enum Limit {
     /// the lower ones, are not drawn; no text is left out. The warning is
     /// given once for a chapter.
     BackgroundLayers,
+    /// The cap of 1,024 on the colour stops of one gradient. The stops in
+    /// the middle past it are left out; the first ones and the last one are
+    /// kept. The warning is given once for a chapter.
+    GradientStops,
     /// The cap on the grid of one table: rows times columns, 262,144. A table
     /// over it has no lines of its own where cells meet: the borders are drawn
     /// cell by cell as with `border-collapse: separate`, and cells that span

@@ -52,6 +52,8 @@ struct Entry {
 pub(crate) struct ImageCache {
     /// 描いている間の、止める印。
     pub(crate) cancel: Option<CancelToken>,
+    /// グラデーションの矩形を塗るときに使い回す、列ごとの位置と色。
+    pub(crate) gradient_columns: (Vec<Option<f32>>, Vec<hayate_kumihan::Color>),
     /// 覚えておく画素の量の上限（バイト）。
     limit: u64,
     held: u64,
@@ -105,6 +107,7 @@ impl ImageCache {
     pub(crate) fn new(limit: u64, budget: u64) -> Self {
         Self {
             cancel: None,
+            gradient_columns: Default::default(),
             limit,
             held: 0,
             entries: HashMap::new(),

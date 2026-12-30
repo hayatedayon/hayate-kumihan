@@ -856,6 +856,7 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
         stops,
         repeating,
         center_px,
+        cut,
     } = a;
     use GradientKind as K;
     let kind = match (*kind, b.kind) {
@@ -883,6 +884,7 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     kind && all(stops, &b.stops, |a, b| {
         a.0.to_bits() == b.0.to_bits() && a.1 == b.1
     }) && *repeating == b.repeating
+        && *cut == b.cut
         && bits([center_px.0, center_px.1], [b.center_px.0, b.center_px.1])
 }
 
@@ -1056,6 +1058,7 @@ fn hash_gradient<H: Hasher>(g: &Gradient, h: &mut H) {
         stops,
         repeating,
         center_px,
+        cut,
     } = g;
     std::mem::discriminant(kind).hash(h);
     match *kind {
@@ -1067,7 +1070,7 @@ fn hash_gradient<H: Hasher>(g: &Gradient, h: &mut H) {
     for &(at, color) in stops {
         (at.to_bits(), color).hash(h);
     }
-    repeating.hash(h);
+    (repeating, cut).hash(h);
     hash_floats([center_px.0, center_px.1], h);
 }
 

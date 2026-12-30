@@ -437,6 +437,10 @@ impl RenderReport {
     /// layer that is not made keeps its opacity, item by item, and its
     /// clip: a plain rectangle as it is, another shape or a mask as the
     /// rectangle around it.
+    ///
+    /// The gradients and repeated backgrounds left out past 64 times the page
+    /// count as one, however many there are. The layout gives no warning for
+    /// them: this report is where they show.
     pub fn effects_dropped(&self) -> usize {
         self.effects_dropped
     }

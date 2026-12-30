@@ -219,7 +219,7 @@ table! {
     ["background-size"] false => |d, s| { copy_backgrounds!(d, s; sizes); }
     ["background-position"] false => |d, s| { copy_backgrounds!(d, s; positions); }
     ["background-repeat"] false => |d, s| { copy_backgrounds!(d, s; repeats); }
-    ["background-clip"] false => |d, s| { copy_backgrounds!(d, s; clips); }
+    ["background-clip", "-webkit-background-clip"] false => |d, s| { copy_backgrounds!(d, s; clips); }
     ["background-origin"] false => |d, s| { copy_backgrounds!(d, s; origins); }
     ["background"] false => |d, s| {
         cp!(d, s; background_color);

@@ -3263,6 +3263,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                                     .cloned(),
                                 rendering: img_style.images.rendering(),
                                 chapter: None,
+                                corners: None,
                             })),
                         });
                         continue;

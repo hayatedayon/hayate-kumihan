@@ -567,7 +567,7 @@ pub(crate) fn draw_tiled(
         return;
     };
     let span = (last - first + 1) as usize;
-    // 小さい 1 枚が画素の整数倍の間隔で並べば、1 枚分だけ混ぜて写す。
+    // 小さい 1 枚の並びが画素の上で繰り返せば、1 周分だけ混ぜて写す。
     let kept = match (kept_period(tile.step.0), kept_period(tile.step.1)) {
         (Some(x), Some(y)) => Some((Period::of(&across, x), Period::of(&down, y))),
         _ => None,
@@ -639,6 +639,9 @@ pub(crate) fn draw_tiled(
         return;
     }
     for &(line, ..) in &down {
+        if stopped(cancel) {
+            return;
+        }
         let from = y.at(line) * x.count * channels;
         spread.clear();
         spread.resize(span * 4, 0);
@@ -659,12 +662,19 @@ fn put_pixel(to: &mut [u8], pixel: &[u8]) {
     }
 }
 
-/// 混ぜた物を覚えて写す、1 枚の間隔の上限（画素）。
+/// 混ぜた物を覚えて写す、1 周の上限（画素）。
 const KEPT_STEP: f32 = 64.0;
 
+/// 覆う画素の並びが繰り返す長さ。間隔が半画素や 4 分の 1 画素の端数を持つときは、
+/// 2 枚か 4 枚で 1 周になる（1.25 倍や 1.5 倍の拡大で出る）。
 fn kept_period(step: Option<f32>) -> Option<i64> {
-    step.filter(|step| *step >= 1.0 && step.fract() == 0.0 && *step <= KEPT_STEP)
-        .map(|step| step as i64)
+    let step = step.filter(|step| *step >= 1.0)?;
+    [1.0, 2.0, 4.0]
+        .iter()
+        .map(|tiles| step * tiles)
+        .find(|period| period.fract() == 0.0)
+        .filter(|period| *period <= KEPT_STEP)
+        .map(|period| period as i64)
 }
 
 /// 1 つの向きで繰り返す、覆う画素の並びの 1 周分。

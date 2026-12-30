@@ -470,17 +470,14 @@ impl Document<'_> {
 
     fn image(&mut self, image: &ImagePlacement) -> Result<()> {
         let area = image.rect();
-        let radius = image
-            .corner_radius()
-            .min(area.width / 2.0)
-            .min(area.height / 2.0);
-        let rounded = radius > 0.5;
+        let radii = image.corner_radii();
+        let rounded = radii.iter().any(|radius| *radius > 0.5);
         if rounded {
             let id = self.id();
             writeln!(
                 self.defs,
                 r#"<clipPath id="i{id}"><path d="{}"/></clipPath>"#,
-                rect_path(area, [radius; 4])
+                rect_path(area, radii)
             )?;
             writeln!(self.body, r#"<g clip-path="url(#i{id})">"#)?;
         }
@@ -634,7 +631,7 @@ impl Document<'_> {
                 );
                 let radii = match item {
                     Item::Rect(rect) => rect.corner_radii(),
-                    Item::Image(image) => [image.corner_radius(); 4],
+                    Item::Image(image) => image.corner_radii(),
                     _ => [0.0; 4],
                 };
                 writeln!(

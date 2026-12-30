@@ -2475,6 +2475,25 @@ fn crop_start(free: f32, fraction: f32, px: f32) -> f32 {
     (free * fraction - px).clamp(0.0, free.max(0.0))
 }
 
+/// どれかの項目のグラデーションが、色の止まりを上限で切られたか。
+fn gradients_cut(pages: &[Page]) -> bool {
+    pages
+        .iter()
+        .flat_map(|page| page.items.opened())
+        .any(|item| {
+            let effects = match item {
+                DisplayItem::Glyph(g) => &g.effects,
+                DisplayItem::Rect(r) => &r.effects,
+                DisplayItem::Image(i) => &i.effects,
+            };
+            effects.as_deref().is_some_and(|e| {
+                [&e.gradient, &e.mask]
+                    .iter()
+                    .any(|g| g.as_ref().is_some_and(|g| g.cut))
+            })
+        })
+}
+
 /// 中心の位置に長さのあるグラデーションと切り抜きを、項目の箱の大きさの割合に直す。
 fn settle_centers(pages: &mut [Page]) {
     for item in pages
@@ -5712,48 +5731,6 @@ fn background_area(
     (area, radii)
 }
 
-/// 角ごとの半径の違う角丸の形を、矩形に対する割合の多角形にする。辺より長い半径は、CSS と
-/// 同じく全部を同じ比で縮める。
-fn rounded_clip((width, height): (f32, f32), radii: [f32; 4]) -> ClipPath {
-    let [tl, tr, br, bl] = radii.map(|r| r.max(0.0));
-    let fit = |length: f32, sum: f32| if sum > length { length / sum } else { 1.0 };
-    let scale = fit(width, tl + tr)
-        .min(fit(width, bl + br))
-        .min(fit(height, tl + bl))
-        .min(fit(height, tr + br));
-    let share = |x: f32, y: f32| {
-        let coord = |value: f32| ClipCoord {
-            value,
-            percent: true,
-        };
-        (coord(x / width * 100.0), coord(y / height * 100.0))
-    };
-    let mut points = Vec::new();
-    // 角の中心の向きと、弧の始まりの角度。左上から時計回り。
-    for (radius, (right, bottom), from) in [
-        (tl, (false, false), 180.0_f64),
-        (tr, (true, false), 270.0),
-        (br, (true, true), 0.0),
-        (bl, (false, true), 90.0),
-    ] {
-        let r = radius * scale;
-        let cx = if right { width - r } else { r };
-        let cy = if bottom { height - r } else { r };
-        let steps = if r > 0.0 {
-            ((r / 2.0).ceil() as usize).clamp(4, 24)
-        } else {
-            0
-        };
-        for step in 0..=steps {
-            let angle = from + 90.0 * step as f64 / steps.max(1) as f64;
-            // f32 の三角関数は OS ごとに末尾の桁が違うので、f64 で求めてから丸める。
-            let (sin, cos) = angle.to_radians().sin_cos();
-            points.push(share(cx + r * cos as f32, cy + r * sin as f32));
-        }
-    }
-    ClipPath::Polygon(points)
-}
-
 /// 2 つの矩形（左、上、幅、高さ）の重なる所。
 fn overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     let (x, y) = (a.0.max(b.0), a.1.max(b.1));
@@ -5801,6 +5778,49 @@ fn unbroken(
         (x - after, y, after + w + before, h)
     } else {
         (x, y - before, w, before + h + after)
+    }
+}
+
+/// 置いた背景の項目 `placed` を、解き直した `fresh` の場所と敷き詰めに合わせる。項目の数が
+/// 変わる解き直しは当てない。
+fn refit_backgrounds(items: &mut [DisplayItem], placed: &[DisplayItem], fresh: &[DisplayItem]) {
+    if placed.len() != fresh.len() {
+        return;
+    }
+    for (old, new) in placed.iter().zip(fresh) {
+        let (old_rect, old_effects) = place_of(old);
+        let (new_rect, new_effects) = place_of(new);
+        let tile = new_effects.and_then(|e| e.tile);
+        if old_rect == new_rect && old_effects.and_then(|e| e.tile) == tile {
+            continue;
+        }
+        // 置いた後で足された項目があるので、同じ効果を分け合う項目を探す。
+        let found = items.iter_mut().find(|item| {
+            let (rect, effects) = place_of(item);
+            std::mem::discriminant::<DisplayItem>(item) == std::mem::discriminant(old)
+                && rect == old_rect
+                && effects.map(std::ptr::from_ref) == old_effects.map(std::ptr::from_ref)
+        });
+        let (rect, effects) = match found {
+            Some(DisplayItem::Rect(rect)) => (&mut rect.rect, &mut rect.effects),
+            Some(DisplayItem::Image(image)) => (&mut image.rect, &mut image.effects),
+            _ => continue,
+        };
+        rect.x += new_rect.x - old_rect.x;
+        rect.y += new_rect.y - old_rect.y;
+        rect.width = new_rect.width;
+        rect.height = new_rect.height;
+        if let Some(effects) = effects {
+            Arc::make_mut(effects).tile = tile;
+        }
+    }
+}
+
+fn place_of(item: &DisplayItem) -> (Rect, Option<&DisplayEffects>) {
+    match item {
+        DisplayItem::Glyph(glyph) => (Rect::new(glyph.x, glyph.y, 0.0, 0.0), None),
+        DisplayItem::Rect(rect) => (rect.rect, rect.effects.as_deref()),
+        DisplayItem::Image(image) => (image.rect, image.effects.as_deref()),
     }
 }
 
@@ -6022,17 +6042,7 @@ fn paint_fragment(
                 }));
             }
             (_, Some(img)) => {
-                // 画像の項目の角の半径は 1 つなので、角ごとに違う形は切り抜きにする。
                 let round = if alone { [0.0; 4] } else { radii };
-                let same = round.iter().all(|r| *r == round[0]);
-                let effects = if same || effects.clip.is_some() {
-                    effects
-                } else {
-                    DisplayEffects {
-                        clip: Some(rounded_clip((rect.width, rect.height), round)),
-                        ..effects
-                    }
-                };
                 items.push(DisplayItem::Image(
                     ImagePlacement {
                         rect,
@@ -6040,10 +6050,11 @@ fn paint_fragment(
                         meta: None,
                         intrinsic_width: img.width(),
                         intrinsic_height: img.height(),
-                        corner_radius: if same { round[0] } else { 0.0 },
+                        corner_radius: 0.0,
                         effects: effects.into_arc(),
                         z_index: style.z_index,
                     }
+                    .with_corner_radii(round)
                     .with_image_rendering(style.images.rendering()),
                 ));
             }
@@ -6129,22 +6140,23 @@ fn paint_fragment(
                     } else {
                         (dx, dy, dw, dh)
                     };
+                    let rect = Rect {
+                        x: tx,
+                        y: ty,
+                        width: tw,
+                        height: th,
+                    };
                     let effects = DisplayEffects {
                         transform: segment_transform(tx, ty),
                         clip: style.clip_path.clone(),
                         clip_center_px: style.clip_center_px,
+                        reference_box: reference(rect),
                         filter: style.filter.clone(),
                         blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
                         mask: style.mask_gradient.as_deref().cloned(),
                         mask_image: mask_image.cloned(),
                         mask_luminance: style.mask_luminance,
                         ..DisplayEffects::default()
-                    };
-                    let rect = Rect {
-                        x: tx,
-                        y: ty,
-                        width: tw,
-                        height: th,
                     };
                     items.push(match frame {
                         BorderFrame::Picture(img) => DisplayItem::Image(
@@ -6158,6 +6170,7 @@ fn paint_fragment(
                                     link: None,
                                     rendering: Default::default(),
                                     chapter: None,
+                                    corners: None,
                                 })),
                                 intrinsic_width: img.width(),
                                 intrinsic_height: img.height(),
@@ -6220,6 +6233,10 @@ fn paint_fragment(
         };
         for (piece, color) in ring.pieces() {
             let mut round = 0.0;
+            let own_shape = matches!(
+                piece,
+                round_border::Piece::Polygon(_) | round_border::Piece::Clipped(..)
+            );
             let (rect, clip) = match piece {
                 round_border::Piece::Rect((rx, ry, rw, rh)) => {
                     (Rect::new(rx, ry, rw, rh), style.clip_path.clone())
@@ -6246,6 +6263,12 @@ fn paint_fragment(
                 corner_radii: [round; 4],
                 effects: DisplayEffects {
                     transform: segment_transform(rx, ry),
+                    // 切り抜きが箱の `clip-path`（切れ端の形でない）とマスクは、枠の箱で解く。
+                    reference_box: if own_shape {
+                        None
+                    } else {
+                        reference(Rect::new(rx, ry, rect.width, rect.height))
+                    },
                     clip,
                     filter: style.filter.clone(),
                     blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
@@ -7478,6 +7501,7 @@ fn image_item(
             link: link.clone(),
             rendering: Default::default(),
             chapter: None,
+            corners: None,
         })),
         intrinsic_width: img.width(),
         intrinsic_height: img.height(),
@@ -8135,6 +8159,7 @@ impl Generator<'_, '_, '_> {
                 link: link.cloned(),
                 rendering: style.images.rendering(),
                 chapter: None,
+                corners: None,
             })),
         }
     }
@@ -9649,6 +9674,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) chapter_cut_off: bool,
     /// 重ねた背景の後ろの層を、上限で描かなかった。
     pub(crate) background_layers_left_out: bool,
+    /// グラデーションの色の止まりを、上限で切った。
+    pub(crate) gradient_stops_left_out: bool,
     /// 升の数の上限を超える表を、セルごとの枠で描いた。
     pub(crate) table_over_slots: bool,
     pub(crate) table_over_columns: bool,
@@ -19125,9 +19152,11 @@ fn layout_chapters(
             ..LayoutOutcome::default()
         };
     }
+    let gradient_stops_left_out = gradients_cut(&pages);
     LayoutOutcome {
         pages,
         cut,
+        gradient_stops_left_out,
         match_work_spent,
         rules_left_out: state.rules_left_out.get(),
         counter_names_left_out: state.counter_names_left_out.get(),
@@ -20283,6 +20312,8 @@ fn flow_text(
             Vec::new()
         };
         let mut columns_done = 0.0;
+        // 段の組ごとに置いた背景。箱の長さが分かった後で、割合の位置と大きさを解き直す。
+        let mut column_backs = Vec::new();
         let mut idx = 0usize;
         while idx < lines.len() {
             let ends: Vec<usize> = if uneven {
@@ -20450,7 +20481,7 @@ fn flow_text(
                 if let Some(st) = style_ref {
                     let images = box_images(st, book, bg_cache);
                     let piece = (x0, y0, x1 - x0, y1 - y0);
-                    // 段組みは後のページの長さがまだ分からないので、前の分だけを足す。
+                    // 段組みは後のページの長さがまだ分からないので、前の分だけで置き、後で解き直す。
                     let whole = unbroken(st, piece, vertical, (columns_done, 0.0));
                     rects = paint_fragment(
                         st,
@@ -20463,6 +20494,9 @@ fn flow_text(
                         images.border.as_ref(),
                         images.mask.as_ref(),
                     );
+                    if st.backgrounds.is_some() {
+                        column_backs.push((paged.pages.len(), piece, columns_done, rects.clone()));
+                    }
                 } else {
                     if let Some(color) = *background {
                         rects.push(DisplayItem::Rect(RectPlacement::new(
@@ -20488,6 +20522,26 @@ fn flow_text(
             columns_done += (flow.cursor - start_cursor).max(0.0);
             if idx < lines.len() {
                 break_page!(paged, flow, cx);
+            }
+        }
+        if let Some(st) = style_ref.filter(|_| column_backs.len() > 1) {
+            let images = box_images(st, book, bg_cache);
+            for (page, piece, done, placed) in column_backs {
+                let length = if vertical { piece.2 } else { piece.3 };
+                let after = (columns_done - done - length).max(0.0);
+                let fresh = paint_fragment(
+                    st,
+                    piece.0,
+                    piece.1,
+                    piece.2,
+                    piece.3,
+                    unbroken(st, piece, vertical, (done, after)),
+                    &images.background,
+                    images.border.as_ref(),
+                    images.mask.as_ref(),
+                );
+                let page = paged.pages.get_mut(page).unwrap_or(&mut paged.page);
+                refit_backgrounds(page.items.open(), &placed, &fresh);
             }
         }
     } else {
@@ -21655,6 +21709,7 @@ fn flow_container(
                                 link: link.clone(),
                                 rendering: Default::default(),
                                 chapter: None,
+                                corners: None,
                             })),
                             intrinsic_width: img.width(),
                             intrinsic_height: img.height(),

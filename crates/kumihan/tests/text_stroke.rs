@@ -287,6 +287,15 @@ fn background_clip_text_does_not_hide_the_text() {
         RED
     );
     assert_eq!(glyph_color("color:transparent;background-clip:text"), BLUE);
+    assert_eq!(
+        glyph_color("color:transparent;-webkit-background-clip:text"),
+        BLUE
+    );
+    // The later of the two names wins.
+    assert_eq!(
+        glyph_color("color:transparent;-webkit-background-clip:text;background-clip:border-box").a,
+        0
+    );
 }
 
 #[test]

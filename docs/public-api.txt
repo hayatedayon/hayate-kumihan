@@ -836,8 +836,10 @@ ImagePlacement | struct | {  ..private }
     .image_rendering:fn(self: &Self) -> ImageRendering
     .with_image_rendering:fn(self: Self, rendering: ImageRendering) -> Self
     .corner_radius:fn(self: &Self) -> f32
+    .corner_radii:fn(self: &Self) -> [f32; 4]
     .with_rect:fn(self: Self, rect: Rect) -> Self
     .with_corner_radius:fn(self: Self, radius: f32) -> Self
+    .with_corner_radii:fn(self: Self, radii: [f32; 4]) -> Self
     .href:fn(self: &Self) -> Option<&str>
     .alt:fn(self: &Self) -> &str
     .crop:fn(self: &Self) -> Option<Rect>
@@ -933,7 +935,7 @@ LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed
 LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, MathGlyphs, GlyphBounds, SelectorMatching, StyleRules, Svg, BackgroundLayers, TableSlots, TableColumns, SvgText, AccessibleNames, CssBytes, BaseReferences, FontBytes, DataFonts, FontFaces, TocEntries, MetadataEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames, InfoBytes }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, MathGlyphs, GlyphBounds, SelectorMatching, StyleRules, Svg, BackgroundLayers, GradientStops, TableSlots, TableColumns, SvgText, AccessibleNames, CssBytes, BaseReferences, FontBytes, DataFonts, FontFaces, TocEntries, MetadataEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames, InfoBytes }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 LineBox | struct | {  ..private }
@@ -1915,8 +1917,10 @@ display::ImagePlacement | struct | {  ..private }
     .image_rendering:fn(self: &Self) -> ImageRendering
     .with_image_rendering:fn(self: Self, rendering: ImageRendering) -> Self
     .corner_radius:fn(self: &Self) -> f32
+    .corner_radii:fn(self: &Self) -> [f32; 4]
     .with_rect:fn(self: Self, rect: Rect) -> Self
     .with_corner_radius:fn(self: Self, radius: f32) -> Self
+    .with_corner_radii:fn(self: Self, radii: [f32; 4]) -> Self
     .href:fn(self: &Self) -> Option<&str>
     .alt:fn(self: &Self) -> &str
     .crop:fn(self: &Self) -> Option<Rect>
