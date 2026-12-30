@@ -22128,6 +22128,9 @@ fn layout_chapters_inner(
             active_sheet.has_pseudo("before") || active_sheet.has_pseudo("after"),
         );
         debug_rss("blocks parsed");
+        for (name, url) in &elems.data_urls {
+            book.data_images.add_named(name, url);
+        }
         if elems.cut_off {
             run.state.chapter_cut_off.set(true);
         }

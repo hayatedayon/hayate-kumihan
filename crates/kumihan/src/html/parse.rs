@@ -696,7 +696,7 @@ pub(crate) fn root_elements(xhtml: &str) -> [ElemRef; 2] {
             interner.opt(attrs.class()),
             attrs.id().map(|v| Tag::from(v.as_ref())),
             OwnData {
-                style: attrs.style(),
+                style: attrs.style(&mut HashMap::new()),
                 epub_type: attrs.epub_type().map(Cow::into_owned),
                 href: None,
                 ..OwnData::default()
@@ -1129,7 +1129,10 @@ pub(super) fn parse_chapter_limited(
                     interner.opt(attrs.class()),
                     attrs.id().map(|v| Tag::from(v.as_ref())),
                     OwnData {
-                        style: based_style(elems.base.as_deref(), attrs.style()),
+                        style: based_style(
+                            elems.base.as_deref(),
+                            attrs.style(&mut elems.data_urls),
+                        ),
                         epub_type: attrs.epub_type().map(Cow::into_owned),
                         href: None,
                         ..OwnData::default()
@@ -1338,7 +1341,10 @@ pub(super) fn parse_chapter_limited(
                                 interner.opt(attrs.class()),
                                 attrs.id().map(|v| Tag::from(v.as_ref())),
                                 OwnData {
-                                    style: based_style(elems.base.as_deref(), attrs.style()),
+                                    style: based_style(
+                                        elems.base.as_deref(),
+                                        attrs.style(&mut elems.data_urls),
+                                    ),
                                     epub_type: attrs.epub_type().map(Cow::into_owned),
                                     href: None,
                                     ..OwnData::default()
@@ -1392,7 +1398,10 @@ pub(super) fn parse_chapter_limited(
                         interner.opt(attrs.class()),
                         attrs.id().map(|v| Tag::from(v.as_ref())),
                         OwnData {
-                            style: based_style(elems.base.as_deref(), attrs.style()),
+                            style: based_style(
+                                elems.base.as_deref(),
+                                attrs.style(&mut elems.data_urls),
+                            ),
                             epub_type: attrs.epub_type().map(Cow::into_owned),
                             href: None,
                             ..OwnData::default()
@@ -1419,7 +1428,10 @@ pub(super) fn parse_chapter_limited(
                 attrs.id().map(|v| Tag::from(v.as_ref())),
                 OwnData {
                     // 閉じタグの属性は使わないので、書き換えない。
-                    style: based_style(elems.base.as_deref().filter(|_| !closing), attrs.style()),
+                    style: based_style(
+                        elems.base.as_deref().filter(|_| !closing),
+                        attrs.style(&mut elems.data_urls),
+                    ),
                     epub_type: attrs.epub_type().map(Cow::into_owned),
                     href: if name == "a" { attrs.href() } else { None },
                     ..OwnData::default()

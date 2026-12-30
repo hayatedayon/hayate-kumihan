@@ -5,6 +5,11 @@ use crate::{Engine, Item, LayoutSettings, LayoutWarningKind};
 
 /// `tEXt` の区画で大きくした、1×1 の PNG。
 fn large_png() -> Vec<u8> {
+    png_with_text(20_000)
+}
+
+/// `tEXt` の区画に 2 バイトの組を `pairs` 個入れた、1×1 の PNG。
+fn png_with_text(pairs: usize) -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         out.extend_from_slice(kind);
@@ -16,7 +21,7 @@ fn large_png() -> Vec<u8> {
     }
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     chunk(&mut out, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]);
-    chunk(&mut out, b"tEXt", &[b'k', 0].repeat(20_000));
+    chunk(&mut out, b"tEXt", &[b'k', 0].repeat(pairs));
     let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::Write::write_all(&mut enc, &[0, 0]).unwrap();
     chunk(&mut out, b"IDAT", &enc.finish().unwrap());
@@ -124,6 +129,31 @@ fn a_long_data_url_is_read_whole_where_a_picture_can_be_named() {
         ),
     ];
     for (what, body) in cases {
+        let (found, warnings) = pictures(&body);
+        assert!(found > 0, "{what}: no picture, {warnings:?}");
+        assert!(warnings.is_empty(), "{what}: {warnings:?}");
+    }
+}
+
+#[test]
+fn a_picture_past_the_destination_limit_is_read_from_a_style() {
+    // base64 で 4 MiB を超える絵。`style` に書いたままでは、上限で切れる。
+    let png = png_with_text(2_000_000);
+    let url = format!("data:image/png;base64,{}", base64(&png));
+    assert!(url.len() > 4 * 1024 * 1024);
+    let style = "width:50px;height:50px;background-image:url";
+    for (what, body) in [
+        ("quoted", format!("<div style=\"{style}('{url}')\">a</div>")),
+        (
+            "bare",
+            format!("<div style=\"{style}({url});color:red\">a</div>"),
+        ),
+        (
+            "with a base",
+            format!("<base href=\"x/\"/><div style=\"{style}({url})\">a</div>"),
+        ),
+        ("root", format!("</body><body style=\"{style}({url})\">a")),
+    ] {
         let (found, warnings) = pictures(&body);
         assert!(found > 0, "{what}: no picture, {warnings:?}");
         assert!(warnings.is_empty(), "{what}: {warnings:?}");

@@ -8284,7 +8284,7 @@ pub(crate) fn font_face_data_urls(css: &str) -> Vec<(std::ops::Range<usize>, Cow
 
 /// 値の中の `url(data:…)` を短い名前に置き換える。宣言の値は当たる要素ごとに写すので、
 /// 長いままにしない。置き換えた URL は `found` に控える。`data:` が無ければ `None`。
-fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<String> {
+pub(crate) fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<String> {
     let as_urls = if value.contains('(') {
         image_set::data_strings_as_urls(value)
     } else {

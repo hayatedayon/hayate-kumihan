@@ -39,6 +39,8 @@ impl Row {
 #[derive(Debug, Clone, Default)]
 pub struct ElemTable {
     rows: Vec<Row>,
+    /// `style` の属性で名前に置き換えた `data:` の URL。名前から引く。
+    pub(crate) data_urls: std::collections::HashMap<String, std::sync::Arc<str>>,
     /// 行が持つ文字列と属性の入れ物の合計（バイト）。
     heap: usize,
     /// `ruby` の中の要素の範囲。`ruby` の行の番号で引く。`::before`・`::after` のある本の組版の

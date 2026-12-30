@@ -1,6 +1,8 @@
 //! タグ・属性・コメント・実体参照を文字の並びから読む。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::*;
 
@@ -305,9 +307,18 @@ impl<'a> ElemAttrs<'a> {
         self.id.or(self.xml_id).map(attr_value)
     }
 
-    pub(super) fn style(&self) -> Option<String> {
-        self.style
-            .map(|v| value_within(v, MAX_DESTINATION_VALUE_BYTES).into_owned())
+    /// `style` の値。上限より長ければ、`url(data:…)` を名前に置き換えてから切る。置き換えた URL は
+    /// `named` に足す。
+    pub(super) fn style(&self, named: &mut HashMap<String, Arc<str>>) -> Option<String> {
+        let raw = self.style?;
+        if raw.len() <= MAX_DESTINATION_VALUE_BYTES {
+            return Some(value_within(raw, MAX_DESTINATION_VALUE_BYTES).into_owned());
+        }
+        let full = value_within(raw, MAX_DATA_URL_VALUE_BYTES);
+        let mut value =
+            crate::css::name_data_urls(&full, named).unwrap_or_else(|| full.into_owned());
+        value.truncate(value.floor_char_boundary(MAX_DESTINATION_VALUE_BYTES));
+        Some(value)
     }
 
     pub(super) fn epub_type(&self) -> Option<Cow<'a, str>> {
