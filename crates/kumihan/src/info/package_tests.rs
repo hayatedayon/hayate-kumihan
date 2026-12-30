@@ -173,9 +173,9 @@ fn chapters_match_the_book_with_svg_items() {
 <item id="gone" href="gone.xhtml" media-type="application/xhtml+xml"/>"#,
         r#"<itemref idref="p"/><itemref idref="nope"/><itemref idref="a"/><itemref idref="png"/><itemref idref="q"/><itemref idref="gone"/><itemref idref="s"/>"#,
     );
-    // The raster image takes a spine position but is not a chapter, and
-    // neither is the item whose document is not in the archive.
-    assert_eq!(spine_indices, [0, 1, 3, 5]);
+    // A picture or a document that is not in the archive is a chapter too,
+    // one that cannot be read.
+    assert_eq!(spine_indices, [0, 1, 2, 3, 4, 5]);
 }
 
 #[cfg(feature = "comic")]

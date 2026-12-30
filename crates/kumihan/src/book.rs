@@ -145,6 +145,9 @@ pub(crate) struct ChapterPart {
 /// spine に直に置いた絵を章にした版の番号。
 pub(crate) const PICTURE_CHAPTERS_SINCE: u32 = 2;
 
+/// 本文を読めない章も章の列に残すようにした版の番号。
+pub(crate) const UNREADABLE_CHAPTERS_SINCE: u32 = 2;
+
 /// 章の作られ方と出どころの印。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ChapterMarks {
@@ -157,6 +160,9 @@ pub(crate) struct ChapterMarks {
     /// 章の本文を収めた ZIP の項目の、索引の CRC と申告の大きさ。EPUB の章にだけあり、ページ割りの
     /// 保存の鍵が、本文の代わりに使う。
     pub(crate) entry_stamp: Option<(u32, u64)>,
+    /// 本文を読めない章の、失敗の種類。章の番号がどの開き方でも同じになるように、章は列に残し、
+    /// 本文を読む時にこの失敗を返す。
+    pub(crate) unreadable: Option<ErrorKind>,
 }
 
 /// Spine `page-progression-direction`: which way pages turn.
@@ -1032,7 +1038,7 @@ pub enum BookWarningKind {
     /// A part of the book is of a kind this library does not read, such as a
     /// picture format it does not know, and is left out. A chapter of an EPUB
     /// that declares a font with `@font-face` inside its `body` says this too:
-    /// that font is not loaded.
+    /// the chapter is laid out, but that font is not loaded.
     ResourceUnsupported,
     /// A style sheet that a chapter links or imports could not be read, so the
     /// chapter is typeset without it.
@@ -2823,6 +2829,9 @@ impl<'a> Chapter<'a> {
     pub(crate) fn shared_xhtml(self) -> Result<Arc<String>> {
         #[cfg(test)]
         read_fault::check(self.href(), read_fault::Part::Xhtml)?;
+        if let Some(kind) = self.part().marks.unreadable {
+            return Err(Error::new(kind, "the chapter of the book cannot be read"));
+        }
         Ok(Arc::clone(&self.part().xhtml))
     }
 

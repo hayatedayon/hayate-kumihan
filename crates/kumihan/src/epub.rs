@@ -5,7 +5,10 @@
 //! lives in [`crate::css`]; this module only extracts raw material.
 
 use crate::book::prepare::{self, scan_epub_types, SheetRead};
-use crate::book::{resolve_toc, BookParts, ChapterMarks, ChapterPart, PICTURE_CHAPTERS_SINCE};
+use crate::book::{
+    resolve_toc, BookParts, ChapterMarks, ChapterPart, PICTURE_CHAPTERS_SINCE,
+    UNREADABLE_CHAPTERS_SINCE,
+};
 use crate::data_url::sha1;
 use crate::formats::{is_picture_media, picture_xhtml};
 use crate::resource::{Heads, Held};
@@ -611,53 +614,66 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         } else {
             Err(Error::missing("spine image"))
         };
-        if read.is_err() {
-            let kind = match unread_kind(&mut zip, &entry.href, MAX_ENTRY_BYTES) {
-                BookWarningKind::ResourceMissing => BookWarningKind::ChapterMissing,
-                other => other,
-            };
-            warnings.push(kind, Some(&entry.href));
-        }
-        if let Ok(xhtml) = read {
-            total_chapter_bytes += xhtml.len();
-            if total_chapter_bytes > options.chapter_byte_limit() {
-                return Err(Error::limit_exceeded("total chapter size"));
+        // 読めない章も章の列に残し、番号がずれないようにする。
+        let (xhtml, unreadable) = match read {
+            Ok(xhtml) => (xhtml, None),
+            Err(error) => {
+                let kind = match unread_kind(&mut zip, &entry.href, MAX_ENTRY_BYTES) {
+                    BookWarningKind::ResourceMissing => BookWarningKind::ChapterMissing,
+                    other => other,
+                };
+                warnings.push(kind, Some(&entry.href));
+                // 開いた後に読み直すことは無いので、一時の失敗の種類は残さない。
+                let kind = match error.kind() {
+                    crate::ErrorKind::Io => crate::ErrorKind::Corrupt,
+                    kind => kind,
+                };
+                (String::new(), Some(kind))
             }
-            let (semantic_types, types_left_out) = scan_epub_types(&xhtml);
-            if types_left_out {
-                warnings.push(
-                    BookWarningKind::LimitReached(crate::Limit::MetadataEntries),
-                    None,
-                );
-            }
-            // 絵の章の本文は `href` から作るので、項目の印は持たない。
-            let entry_stamp = (!entry.picture)
-                .then(|| zip.index_for_name(&entry.href))
-                .flatten()
-                .and_then(|at| zip.by_index_data(at).ok())
-                .map(|found| (found.crc32(), found.size()));
-            let marks = ChapterMarks {
-                entry_stamp,
-                svg_text: entry.svg,
-                picture: entry.picture,
-                added_in: if entry.picture {
-                    PICTURE_CHAPTERS_SINCE
-                } else {
-                    0
-                },
-            };
-            chapters.push(ChapterPart {
-                marks,
-                href: entry.href,
-                xhtml: xhtml.into(),
-                semantic_types,
-                linear: entry.linear,
-                spine_index: entry.spine_index,
-                idref: Some(entry.idref),
-                continued: false,
-                itemref_id: entry.itemref_id,
-            });
+        };
+        total_chapter_bytes += xhtml.len();
+        if total_chapter_bytes > options.chapter_byte_limit() {
+            return Err(Error::limit_exceeded("total chapter size"));
         }
+        let (semantic_types, types_left_out) = scan_epub_types(&xhtml);
+        if types_left_out {
+            warnings.push(
+                BookWarningKind::LimitReached(crate::Limit::MetadataEntries),
+                None,
+            );
+        }
+        // 絵の章の本文は `href` から作るので、項目の印は持たない。読めない章に印を付けると、
+        // 読めた時と保存の鍵が同じになる。
+        let entry_stamp = (!entry.picture && unreadable.is_none())
+            .then(|| zip.index_for_name(&entry.href))
+            .flatten()
+            .and_then(|at| zip.by_index_data(at).ok())
+            .map(|found| (found.crc32(), found.size()));
+        let added_in = if unreadable.is_some() {
+            UNREADABLE_CHAPTERS_SINCE
+        } else if entry.picture {
+            PICTURE_CHAPTERS_SINCE
+        } else {
+            0
+        };
+        let marks = ChapterMarks {
+            entry_stamp,
+            unreadable,
+            svg_text: entry.svg,
+            picture: entry.picture,
+            added_in,
+        };
+        chapters.push(ChapterPart {
+            marks,
+            href: entry.href,
+            xhtml: xhtml.into(),
+            semantic_types,
+            linear: entry.linear,
+            spine_index: entry.spine_index,
+            idref: Some(entry.idref),
+            continued: false,
+            itemref_id: entry.itemref_id,
+        });
     }
 
     // Per-chapter stylesheets: linked sheets and <style>
@@ -2796,6 +2812,27 @@ mod security_tests {
         assert!(retry.is_none());
     }
 
+    /// 索引の CRC と大きさが同じでも、本文を読めない章のある本は、読めた本と鍵を分ける。
+    #[test]
+    fn a_book_with_an_unreadable_chapter_has_its_own_key() {
+        let good = one_chapter_epub("<html><body><p>あい</p></body></html>");
+        let mut broken = good.clone();
+        let name = b"fault-key.xhtml";
+        let at = (0..good.len() - 30)
+            .find(|&at| good[at..].starts_with(b"PK\x03\x04") && good[at + 30..].starts_with(name))
+            .unwrap();
+        let extra = usize::from(u16::from_le_bytes([good[at + 28], good[at + 29]]));
+        broken[at + 30 + name.len() + extra] ^= 0xff;
+        let good = open_bytes("key.epub", &good).unwrap();
+        let broken = open_bytes("key.epub", &broken).unwrap();
+        assert!(good.chapter(0).unwrap().xhtml().is_ok());
+        assert!(broken.chapter(0).unwrap().xhtml().is_err());
+        assert_ne!(
+            crate::cache::book_cache_key(&good),
+            crate::cache::book_cache_key(&broken)
+        );
+    }
+
     /// 鍵が索引の CRC に頼れるのは、章を読む時に CRC を確かめるから。CRC を 0 と書いた項目は読めない。
     #[test]
     fn a_chapter_whose_entry_says_a_wrong_crc_is_not_read() {
@@ -2815,8 +2852,11 @@ mod security_tests {
             }
         }
         assert_eq!(cleared, 2);
-        let book = open_bytes("crc.epub", &bytes);
-        assert!(book.map_or(true, |book| book.chapter_len() == 0));
+        let book = open_bytes("crc.epub", &bytes).unwrap();
+        // 章は列に残り、本文を読むと失敗する。
+        assert_eq!(book.chapter_len(), 1);
+        assert!(book.chapter(0).unwrap().xhtml().is_err());
+        assert!(!book.warnings().is_empty());
     }
 
     /// 章の `<style>` は、頭に書けば本の向きに入り、`body` の中に書けばその章の CSS にだけ入る。

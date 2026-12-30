@@ -54,16 +54,15 @@ pub(super) fn read<R: Read + Seek>(
     // The stylesheets are not read, so only what the package alone settles is said.
     let vertical = crate::direction::is_vertical(false, rtl_spine, metadata.language.as_deref());
 
-    // The chapters the full opening would list: those whose document is in the
-    // archive, which the central directory says without reading them.
-    let mut chapters = spine_chapter_entries(
+    // The chapters the full opening lists: every one of the reading order, the
+    // ones that cannot be read too.
+    let chapters = spine_chapter_entries(
         &opf_path,
         &manifest,
         spine
             .iter()
             .map(|(idref, linear, _properties, id)| (idref.as_str(), *linear, id.as_deref())),
     );
-    chapters.retain(|entry| zip.index_for_name(&entry.href).is_some());
     if chapters.len() > MAX_CHAPTERS {
         return Err(Error::limit_exceeded("chapter count"));
     }

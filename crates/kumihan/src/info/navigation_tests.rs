@@ -204,13 +204,16 @@ mod epub {
         let navigation = info.navigation().unwrap();
         assert_eq!(navigation.toc()[0].label, "一");
         assert_eq!(navigation.toc()[1].level, 1);
-        assert_eq!(navigation.toc()[2].chapter_index, Some(2));
+        assert_eq!(navigation.toc()[2].chapter_index, Some(3));
         let spine: Vec<_> = navigation
             .chapters()
             .iter()
             .map(|c| (c.spine_index(), c.linear()))
             .collect();
-        assert_eq!(spine, [(0, true), (1, true), (3, false), (4, true)]);
+        assert_eq!(
+            spine,
+            [(0, true), (1, true), (2, true), (3, false), (4, true)]
+        );
         assert_eq!(navigation.landmarks().len(), 3);
         assert_eq!(navigation.page_list().len(), 2);
         assert_eq!(navigation.guide().len(), 2);

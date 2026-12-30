@@ -72,7 +72,8 @@ pub(crate) struct PreparedCss {
 
 /// 章の `<link>`・`<style>`・`@import` をたどり、章ごとの CSS をつなぐ。
 ///
-/// `read` は本の中のパスのシートを引くだけで、同じパスには 1 度しか呼ばない。読んだシートは
+/// `read` は本の中のパスのシートを引くだけ。頭からも本文からも同じパスには 1 度しか呼ばないが、
+/// 本文で読んだシートを後の章の頭がもう 1 度読むことはある。頭で読んだシートは
 /// `css_files` に足す（`@font-face` の解決で使う）。`css_files` にもうあるシートは引かない。
 /// `<style>` と、ここで引いたシートが `data:` で持つ字体は `data_fonts` に控える。本の字体に足すのは
 /// 呼ぶ側。
@@ -390,7 +391,13 @@ pub(crate) fn chapter_css(
         !matched.contains(href) && !unmatched.contains(href) && may_declare_fonts(css)
     });
     // 本文で宣言した字体は、そのシートが本の CSS に無ければ登録されない。
-    let registered: HashSet<&str> = css_files.iter().map(|(href, _)| href.as_str()).collect();
+    // 条件の合わない `media` でしか頭が指さないシートも、登録しない。
+    let skipped_sheets = &unmatched - &matched;
+    let registered: HashSet<&str> = css_files
+        .iter()
+        .map(|(href, _)| href.as_str())
+        .filter(|href| !skipped_sheets.contains(*href))
+        .collect();
     for (chapter, sheets) in body_faces {
         let left_out = sheets.iter().any(|sheet| {
             sheet
@@ -401,6 +408,7 @@ pub(crate) fn chapter_css(
             warnings.push(BookWarningKind::ResourceUnsupported, Some(chapter));
         }
     }
+    font_orders.skipped = skipped_sheets;
     // `<style>` の字体の宣言は、シートの後ろに足す。同じ指定の字体はシートが先、次に前の章。
     css_files.append(&mut style_faces.files);
 
@@ -419,7 +427,6 @@ pub(crate) fn chapter_css(
     for (href, kind) in &skipped {
         warnings.push(*kind, Some(href));
     }
-    font_orders.skipped = &unmatched - &matched;
     Ok(PreparedCss {
         chapter_css,
         vertical,

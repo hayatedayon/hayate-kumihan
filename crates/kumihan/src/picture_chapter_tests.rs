@@ -179,7 +179,9 @@ fn what_a_picture_item_falls_back_to_decides_the_chapter() {
         ],
     ));
     let hrefs: Vec<&str> = book.chapters.iter().map(|c| c.href.as_str()).collect();
-    assert_eq!(hrefs, ["O/x.xhtml", "O/b.png"]);
+    assert_eq!(hrefs, ["O/x.xhtml", "O/b.png", "O/missing.png"]);
+    // 本に無い画像の章は、列に残るが読めない。
+    assert!(book.chapter(2).unwrap().xhtml().is_err());
     let kinds: Vec<_> = book.warnings().iter().map(|w| w.kind).collect();
     assert!(
         kinds.contains(&crate::BookWarningKind::ResourceUnsupported)

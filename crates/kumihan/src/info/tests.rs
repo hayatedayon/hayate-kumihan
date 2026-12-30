@@ -348,7 +348,7 @@ mod zips {
         );
         for (what, options) in limited(u64::MAX) {
             let book = options.open_bytes(&bytes, Format::Epub).expect(what);
-            assert_eq!(book.chapters.len(), 2, "{what}");
+            assert_eq!(book.chapters.len(), 3, "{what}");
         }
     }
 
@@ -398,7 +398,7 @@ mod zips {
         let info = info_of(&bytes, Format::Epub);
         assert_eq!(info.title(), "棚の本");
         assert_eq!(info.metadata().creators, ["著者"]);
-        assert_eq!(info.chapter_count(), Some(2));
+        assert_eq!(info.chapter_count(), Some(3));
         assert_eq!(info.writing_mode(), None);
         // The spine gives no direction.
         assert_eq!(info.page_progression(), None);

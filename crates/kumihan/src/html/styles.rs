@@ -32,7 +32,7 @@ pub(crate) struct StyleRefs {
 /// `cleaned` は本文を読むのと同じ下ごしらえを通した字で、同じ区切り方で読む。
 ///
 /// 頭は `body` の開きタグまで。`body` の無い文書、根が `svg` の文書、頭に土台を置く `<base>` の
-/// ある章は、全部の参照を頭に数える。
+/// ある章は、全部の参照を頭に数える。頭と本文を分けて使うのは EPUB だけ。
 ///
 /// 土台は、同じ読みで見つけた章の `<base>`（[`Base::find`] と同じ物）で、参照には当てていない。
 pub(crate) fn style_refs_prepared(chapter_href: &str, cleaned: &str, max: usize) -> StyleRefs {

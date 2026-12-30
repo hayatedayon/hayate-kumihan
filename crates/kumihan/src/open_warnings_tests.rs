@@ -120,7 +120,13 @@ fn a_chapter_and_resources_the_book_does_not_hold_are_told() {
         r#"<itemref idref="d"/>"#,
         &[],
     ));
-    assert_eq!(book.chapters.len(), 1);
+    // 本に無い章も列に残り、本文を読むと失敗する。
+    assert_eq!(book.chapters.len(), 2);
+    let missing = book
+        .chapters()
+        .find(|chapter| chapter.href() == "d.xhtml")
+        .unwrap();
+    assert!(missing.xhtml().is_err());
     let mut got = said(&book);
     got.sort_by_key(|(_, href)| href.map(str::to_string));
     assert_eq!(
