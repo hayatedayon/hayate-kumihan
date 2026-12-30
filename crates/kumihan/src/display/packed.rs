@@ -268,6 +268,62 @@ thread_local! {
     static REWRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// 直前の字が入った組の書式と、交わる向きの位置・大きさ。同じ書式の字が続く間は、
+/// これと比べるだけで区切りと組が決まる。
+#[derive(Clone, Copy)]
+struct Recent {
+    font_id: FontId,
+    effects: usize,
+    weight: FontWeight,
+    font_size: u32,
+    cross: u32,
+    cross_size: u32,
+    z_index: i32,
+    color: u32,
+    draw: u8,
+    kind: u8,
+    pair: u8,
+}
+
+impl Recent {
+    fn of(g: &GlyphPlacement, cross: f32, cross_size: f32, pair: u8) -> Self {
+        Self {
+            font_id: g.font_id,
+            effects: address(&g.effects),
+            weight: g.weight,
+            font_size: g.font_size.to_bits(),
+            cross: cross.to_bits(),
+            cross_size: cross_size.to_bits(),
+            z_index: g.z_index,
+            color: color_bits(g.color),
+            draw: g.draw & !CONTINUES_CLUSTER,
+            kind: g.kind as u8,
+            pair,
+        }
+    }
+
+    /// `g` が同じ組に入るか。字ごとに呼ぶので、分岐せずに違うビットを集めて 1 度で見る。
+    /// 欄は `Style::fits` と同じ。
+    #[inline]
+    fn fits(&self, g: &GlyphPlacement, cross: f32, cross_size: f32) -> bool {
+        let differing = (g.font_size.to_bits() ^ self.font_size)
+            | (cross.to_bits() ^ self.cross)
+            | (cross_size.to_bits() ^ self.cross_size)
+            | (color_bits(g.color) ^ self.color)
+            | (g.z_index ^ self.z_index) as u32
+            | u32::from((g.draw & !CONTINUES_CLUSTER) ^ self.draw)
+            | u32::from(g.kind as u8 ^ self.kind);
+        differing == 0
+            && g.font_id == self.font_id
+            && g.weight == self.weight
+            && address(&g.effects) == self.effects
+    }
+}
+
+fn color_bits(c: Color) -> u32 {
+    u32::from_ne_bytes([c.r, c.g, c.b, c.a])
+}
+
 /// 詰めている間の引き方と、今の区切り。
 #[derive(Default)]
 struct Packer {
@@ -278,6 +334,7 @@ struct Packer {
     /// `char_base`（区切りの最初の字の番号）から 16 ビットで回して引いた値。
     min: u32,
     max: u32,
+    recent: Option<Recent>,
     /// 前の字の大きさの番号。
     extent: usize,
     /// 大きさのビットから、表の番号 + 1 を引く枠。0 は空。
@@ -315,12 +372,13 @@ impl Packed {
             images: Vec::new(),
         };
         let mut packer = Packer::default();
-        for (at, item) in items.into_iter().enumerate() {
+        // 項目は大きいので、値で取り出さずに借りて読む。
+        for (at, item) in items.iter().enumerate() {
             let at = at as u32;
             match item {
-                DisplayItem::Glyph(g) => out.push_glyph(&mut packer, &g, vertical),
+                DisplayItem::Glyph(g) => out.push_glyph(&mut packer, g, vertical),
                 DisplayItem::Rect(r) => out.push_rect_item(&mut packer, at, r),
-                DisplayItem::Image(image) => out.images.push((at, image)),
+                DisplayItem::Image(image) => out.images.push((at, image.clone())),
             }
         }
         out.close_segment(&packer);
@@ -343,32 +401,45 @@ impl Packed {
             (g.x, g.y, g.cell_w, g.cell_h)
         };
         let len = g.char_len.min(LONG_LEN);
-        let pair = match self.join(packer, g, cross, cross_size) {
-            Some(pair) => pair,
-            None => {
-                self.close_segment(packer);
-                let style = self.style(packer, g);
-                self.segments.push(Segment {
-                    first: number,
-                    char_base: g.char_offset,
-                    cross: [cross, 0.0],
-                    cross_size: [cross_size, 0.0],
-                    style: [style, 0],
-                    long_len: 0,
-                    flags: if vertical { VERTICAL } else { 0 },
-                });
-                packer.min = g.char_offset;
-                packer.max = g.char_offset;
-                0
-            }
+        // 同じ組に字が続く間は、直前の字の書式と番号の幅だけを見る。
+        let again = packer.recent.filter(|recent| {
+            len < LONG_LEN
+                && g.char_offset.saturating_add(u32::from(u16::MAX)) >= packer.max
+                && g.char_offset <= packer.min.saturating_add(u32::from(u16::MAX))
+                && recent.fits(g, cross, cross_size)
+        });
+        let pair = if let Some(recent) = again {
+            recent.pair
+        } else {
+            let pair = match self.join(packer, g, cross, cross_size) {
+                Some(pair) => pair,
+                None => {
+                    self.close_segment(packer);
+                    let style = self.style(packer, g);
+                    self.segments.push(Segment {
+                        first: number,
+                        char_base: g.char_offset,
+                        cross: [cross, 0.0],
+                        cross_size: [cross_size, 0.0],
+                        style: [style, 0],
+                        long_len: 0,
+                        flags: if vertical { VERTICAL } else { 0 },
+                    });
+                    packer.min = g.char_offset;
+                    packer.max = g.char_offset;
+                    0
+                }
+            };
+            packer.recent = Some(Recent::of(g, cross, cross_size, pair));
+            pair
         };
-        let segment = self.segments.len() - 1;
-        let segment = &mut self.segments[segment];
         if len == LONG_LEN {
-            segment.long_len = g.char_len;
+            let last = self.segments.len() - 1;
+            self.segments[last].long_len = g.char_len;
         }
+        let char_base = self.segments[self.segments.len() - 1].char_base;
         // 字の番号は下がることもある（右から左の行など）ので、差はここでは回して持つ。
-        let char_delta = g.char_offset.wrapping_sub(segment.char_base) as u16;
+        let char_delta = g.char_offset.wrapping_sub(char_base) as u16;
         packer.min = packer.min.min(g.char_offset);
         packer.max = packer.max.max(g.char_offset);
         let extent_index = self.extent_index(packer, number, extent);
@@ -486,13 +557,13 @@ impl Packed {
             })
     }
 
-    fn push_rect_item(&mut self, packer: &mut Packer, item: u32, r: RectPlacement) {
+    fn push_rect_item(&mut self, packer: &mut Packer, item: u32, r: &RectPlacement) {
         let effects = r.effects.as_deref().map_or(0, |e| {
             let mut hasher = packer.rect_styles.hasher().build_hasher();
             hash_bits(e, &mut hasher);
             hasher.finish()
         });
-        let new = RectStyle::of(&r);
+        let new = RectStyle::of(r);
         let found = packer.rect_styles.entry((new.key(), effects)).or_default();
         let style = found
             .iter()
