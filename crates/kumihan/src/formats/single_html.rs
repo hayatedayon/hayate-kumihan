@@ -287,7 +287,8 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
         .unwrap_or_else(|| title_hint.to_string());
     // 本文だけを取り出して章を作るので、`<base>` はここで読む。保存した頁の本の外を指す `<base>` は、
     // 横に保存した画像や字体には使わず、リンクにだけ当てる。
-    let (styles, base) = style_refs_prepared("index.html", &cleaned, usize::MAX);
+    let found = style_refs_prepared("index.html", &cleaned, usize::MAX);
+    let (styles, base) = (found.refs, found.base);
     let mut left = Allowance::new(html.len());
     let mut base_left_out = base == Some(Base::LeftOut);
     let (inside, outside) = match base {

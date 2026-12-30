@@ -1030,7 +1030,9 @@ pub enum BookWarningKind {
     /// read, and is left out.
     ResourceUnreadable,
     /// A part of the book is of a kind this library does not read, such as a
-    /// picture format it does not know, and is left out.
+    /// picture format it does not know, and is left out. A chapter of an EPUB
+    /// that declares a font with `@font-face` inside its `body` says this too:
+    /// that font is not loaded.
     ResourceUnsupported,
     /// A style sheet that a chapter links or imports could not be read, so the
     /// chapter is typeset without it.
@@ -1994,6 +1996,12 @@ impl Book {
     /// `writing-mode`, or the OPF (or WebPub manifest) declares
     /// right-to-left progression and the book's language is not one written
     /// right to left. [`Book::with_language`] does not change it.
+    ///
+    /// In an EPUB, a `<style>` or `<link>` inside the `body` of a chapter
+    /// styles that chapter only: it does not decide how the book is set, and
+    /// a font it declares is loaded only when the manifest lists the sheet
+    /// that declares it. A `<base>` inside the `body` does not move what the
+    /// `head` links to.
     pub fn writing_mode(&self) -> WritingMode {
         if self.vertical {
             WritingMode::Vertical

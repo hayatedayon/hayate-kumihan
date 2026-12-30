@@ -814,7 +814,7 @@ fn the_parse_takes_the_base_that_base_find_takes() {
         assert_eq!(parsed.elems.base.as_deref(), base.as_ref(), "{chapter}");
         // 本を開くときの読みも、同じ土台を返す。
         let cleaned = prepare(&chapter);
-        let opened = style_refs_prepared(CHAPTER, &cleaned, 8).1;
+        let opened = style_refs_prepared(CHAPTER, &cleaned, 8).base;
         assert_eq!(opened, Base::find(CHAPTER, &cleaned), "{chapter}");
         found += usize::from(base.is_some());
     }

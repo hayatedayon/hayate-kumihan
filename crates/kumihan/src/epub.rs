@@ -671,6 +671,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         &mut data_fonts,
         &mut warnings,
         &mut |href| read_sheet(&mut zip, href),
+        true,
     )?;
     css_vertical |= prepared.vertical;
     data_fonts.add_to(&mut fonts, &mut warnings);
@@ -2816,6 +2817,164 @@ mod security_tests {
         assert_eq!(cleared, 2);
         let book = open_bytes("crc.epub", &bytes);
         assert!(book.map_or(true, |book| book.chapter_len() == 0));
+    }
+
+    /// 章の `<style>` は、頭に書けば本の向きに入り、`body` の中に書けばその章の CSS にだけ入る。
+    #[test]
+    fn a_style_in_the_body_stays_in_its_chapter() {
+        const VERTICAL: &str = "<style>p { writing-mode: vertical-rl }</style>";
+        let open = |xhtml: String| open_bytes("body.epub", &one_chapter_epub(&xhtml)).unwrap();
+        let in_head = open(format!(
+            "<html><head>{VERTICAL}</head><body><p>あ</p></body></html>"
+        ));
+        let in_body = open(format!("<html><body>{VERTICAL}<p>あ</p></body></html>"));
+        assert!(in_head.vertical);
+        assert!(!in_body.vertical);
+        for book in [in_head, in_body] {
+            assert!(book.chapter_css[0]
+                .as_deref()
+                .unwrap()
+                .contains("vertical-rl"));
+        }
+        // `body` の無い文書と、根が `svg` の文書は、全部を頭に数える。
+        let no_body = open(format!("<html>{VERTICAL}<p>あ</p></html>"));
+        assert!(no_body.vertical);
+        let svg = open(format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><body/>{VERTICAL}</svg>"
+        ));
+        assert!(svg.vertical);
+    }
+
+    /// 章と、足す項目を持つ EPUB。章は `c0.xhtml` から。
+    fn epub_of(chapters: &[&str], files: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let mut manifest = String::new();
+        let mut spine = String::new();
+        for i in 0..chapters.len() {
+            manifest += &format!(
+                "<item id=\"c{i}\" href=\"c{i}.xhtml\" media-type=\"application/xhtml+xml\"/>"
+            );
+            spine += &format!("<itemref idref=\"c{i}\"/>");
+        }
+        for (i, (name, media, _)) in files.iter().enumerate() {
+            if !media.is_empty() {
+                manifest += &format!("<item id=\"f{i}\" href=\"{name}\" media-type=\"{media}\"/>");
+            }
+        }
+        let opf = format!(
+            "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">\
+             <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>頭</dc:title></metadata>\
+             <manifest>{manifest}</manifest><spine>{spine}</spine></package>"
+        );
+        let names: Vec<String> = (0..chapters.len()).map(|i| format!("c{i}.xhtml")).collect();
+        let mut entries = vec![
+            ("META-INF/container.xml", CONTAINER.into()),
+            ("content.opf", opf.into_bytes()),
+        ];
+        entries.extend(
+            names
+                .iter()
+                .zip(chapters)
+                .map(|(name, xhtml)| (name.as_str(), xhtml.as_bytes().to_vec())),
+        );
+        entries.extend(files.iter().map(|(name, _, data)| (*name, data.to_vec())));
+        epub_bytes(&entries)
+    }
+
+    const VERTICAL_SHEET: &[u8] = b"p { writing-mode: vertical-rl }";
+
+    /// DOCTYPE と XML 宣言は根の要素でないので、`svg` の文書は `body` という名の要素があっても
+    /// 全部が頭。
+    #[test]
+    fn a_declaration_in_front_of_svg_does_not_make_a_body() {
+        for before in [
+            "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"svg11.dtd\">",
+            "<?xml version=\"1.0\"?>",
+        ] {
+            let svg = format!(
+                "{before}<svg xmlns=\"http://www.w3.org/2000/svg\"><body/>\
+                 <style>p {{ writing-mode: vertical-rl }}</style></svg>"
+            );
+            let book = open_bytes("svg.epub", &epub_of(&[&svg], &[])).unwrap();
+            assert!(book.vertical, "{before}");
+        }
+    }
+
+    /// 同じシートを、前の章は本文で、後の章は頭で指す。後の章の分は本の向きに入る。
+    #[test]
+    fn the_same_sheet_in_the_head_of_a_later_chapter_counts() {
+        const LINK: &str = "<link rel=\"stylesheet\" href=\"v.css\"/>";
+        let in_body = format!("<html><body>{LINK}<p>あ</p></body></html>");
+        let in_head = format!("<html><head>{LINK}</head><body><p>い</p></body></html>");
+        let files: &[(&str, &str, &[u8])] = &[("v.css", "", VERTICAL_SHEET)];
+        let one = open_bytes("one.epub", &epub_of(&[&in_body], files)).unwrap();
+        assert!(!one.vertical);
+        let both = open_bytes("both.epub", &epub_of(&[&in_body, &in_head], files)).unwrap();
+        assert!(both.vertical);
+    }
+
+    /// `body` より後ろの `<base>` は、頭の `<link>` の指し先を変えない。本文の `<link>` には効く。
+    #[test]
+    fn a_base_in_the_body_does_not_move_the_sheets_of_the_head() {
+        let xhtml = "<html><head><link rel=\"stylesheet\" href=\"a.css\"/></head><body>\
+                     <base href=\"sub/\"/><link rel=\"stylesheet\" href=\"b.css\"/></body></html>";
+        let files: &[(&str, &str, &[u8])] = &[
+            ("a.css", "", VERTICAL_SHEET),
+            ("sub/a.css", "", b"p { color: red }"),
+            ("sub/b.css", "", b"p { color: blue }"),
+        ];
+        let book = open_bytes("base.epub", &epub_of(&[xhtml], files)).unwrap();
+        assert!(book.vertical);
+        let css = book.chapter_css[0].as_deref().unwrap();
+        assert!(
+            css.contains("vertical-rl") && css.contains("blue"),
+            "{}",
+            &**css
+        );
+    }
+
+    /// `body` の中の `@font-face` は、そのシートがマニフェストにある時だけ本の字体の宣言になる。
+    /// ほかは章ごとに 1 回知らせる。
+    #[test]
+    fn a_font_declared_in_the_body_is_told_unless_the_manifest_lists_its_sheet() {
+        use crate::BookWarningKind::ResourceUnsupported;
+        const URL: &str = "<style>@font-face { font-family: A; src: url(a.ttf) }</style>";
+        const DATA: &str =
+            "<style>@font-face { font-family: D; src: url(data:font/ttf;base64,AAEAAA==) }</style>";
+        const LINK: &str = "<link rel=\"stylesheet\" href=\"f.css\"/>";
+        const SHEET: &[u8] = b"@font-face { font-family: L; src: url(a.ttf) }";
+        let open = |head: &str, body: &str, media: &str| {
+            let xhtml = format!("<html><head>{head}</head><body>{body}<p>あ</p></body></html>");
+            let files: &[(&str, &str, &[u8])] = &[("f.css", media, SHEET)];
+            open_bytes("face.epub", &epub_of(&[&xhtml], files)).unwrap()
+        };
+        let declared = |book: &Book, family: &str| {
+            let named = format!("font-family: {family};");
+            book.css_files().iter().any(|(_, css)| css.contains(&named))
+        };
+        let told = |book: &Book| {
+            book.warnings()
+                .iter()
+                .filter(|w| w.kind == ResourceUnsupported && w.href.as_deref() == Some("c0.xhtml"))
+                .count()
+        };
+        for (style, family) in [(URL, "A"), (DATA, "D")] {
+            let in_head = open(style, "", "");
+            assert!(declared(&in_head, family) || family == "D");
+            assert_eq!(told(&in_head), 0, "{family}");
+            let in_body = open("", &format!("{style}{style}"), "");
+            assert!(!declared(&in_body, family));
+            assert_eq!(told(&in_body), 1, "{family}");
+        }
+        let listed = open("", LINK, "text/css");
+        assert!(declared(&listed, "L"));
+        assert_eq!(told(&listed), 0);
+        let unlisted = open("", LINK, "");
+        assert!(!declared(&unlisted, "L"));
+        assert_eq!(told(&unlisted), 1);
+        // 字体を宣言していない `<style>` は、逆斜線があっても知らせない。
+        let plain = "<style>@media all { p::before { content: \"\\201C\" } } \
+                     /* @font-face */</style>";
+        assert_eq!(told(&open("", plain, "")), 0);
     }
 
     #[test]

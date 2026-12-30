@@ -77,12 +77,18 @@ pub(crate) struct PreparedCss {
 /// `<style>` と、ここで引いたシートが `data:` で持つ字体は `data_fonts` に控える。本の字体に足すのは
 /// 呼ぶ側。
 /// 合計の上限と、読めなかったシートの知らせはここで扱う。
+///
+/// `body_apart` なら、`body` の中の `<link>`・`<style>` は、その章の CSS にだけ足す。縦書きの判定と
+/// 字体の宣言の並びには入れず、そこで読んだシートと字体は `css_files`・`data_fonts` に足さない
+/// （`css_files` に初めからあるシートの字体は、今までどおり登録される）。登録されない
+/// `@font-face` を持つ章は知らせる。章を読まずに本を開いても、同じ答えにするための決まり。
 pub(crate) fn chapter_css(
     chapters: &[ChapterPart],
     css_files: &mut Vec<(String, String)>,
     data_fonts: &mut DataFonts,
     warnings: &mut Warnings,
     read: &mut dyn FnMut(&str) -> SheetRead,
+    body_apart: bool,
 ) -> Result<PreparedCss> {
     let mut chapter_css: Vec<Option<Arc<str>>> = Vec::with_capacity(chapters.len());
     let mut vertical = false;
@@ -91,6 +97,14 @@ pub(crate) fn chapter_css(
         .iter()
         .map(|(href, css)| (href.clone(), Ok(css.clone())))
         .collect();
+    // `body` の中からだけ引いたシート。頭の読みの結果に混ざらないように、別に覚える。
+    let mut body_cache: HashMap<String, std::result::Result<String, BookWarningKind>> =
+        HashMap::new();
+    let mut body_linked_bytes = 0usize;
+    // `body` の `<style>` の `data:` を名前にするだけの入れ物。字体は持たない。
+    let mut body_fonts = DataFonts::new(0, 0);
+    // `body` の中で字体を宣言していた章と、そのシート。`None` は `<style>`。
+    let mut body_faces: Vec<(&str, Arc<[Option<String>]>)> = Vec::new();
     // 章が読む CSS の合計（異なるファイルごとに 1 回数える）と、章ごとにつないだ
     // CSS の合計。どちらも上限を超えたら、それ以降の章は本全体の CSS だけで組む。
     let mut linked_css_bytes = 0usize;
@@ -103,12 +117,12 @@ pub(crate) fn chapter_css(
     // 同じ参照の並びを持つ章は、つないだ CSS も同じになる。全部の章が同じ大きな CSS を
     // `<link>` する本で、章ごとに読み直し・つなぎ直し・空白の除去を繰り返さないよう、
     // 1 度つないだ結果を覚えておく。
-    let mut joined_cache: HashMap<(Option<String>, Vec<StyleRef>), JoinedChapterCss> =
+    let mut joined_cache: HashMap<(Option<String>, Vec<StyleRef>, usize), JoinedChapterCss> =
         HashMap::new();
     for (chapter_index, chapter) in chapters.iter().enumerate() {
         crate::cancel::check()?;
         // 1 つ多く読んで、上限で切ったかを知る。
-        let (mut refs, base_left_out) = based_style_refs(chapter, MAX_CHAPTER_STYLE_REFS + 1);
+        let (mut refs, head, base_left_out) = based_style_refs(chapter, MAX_CHAPTER_STYLE_REFS + 1);
         if base_left_out {
             let kind = BookWarningKind::LimitReached(crate::Limit::BaseReferences);
             warnings.push(kind, Some(&chapter.href));
@@ -136,7 +150,12 @@ pub(crate) fn chapter_css(
                 .rfind('/')
                 .map(|pos| chapter.href[..pos].to_string())
         };
-        let cache_key = (scope, refs);
+        let head = if body_apart {
+            head.min(refs.len())
+        } else {
+            refs.len()
+        };
+        let cache_key = (scope, refs, head);
         if let Some(known) = joined_cache.get(&cache_key) {
             vertical |= known.vertical;
             if known.too_deep {
@@ -148,11 +167,16 @@ pub(crate) fn chapter_css(
                         <= MAX_TOTAL_CHAPTER_CSS_BYTES =>
                 {
                     chapter_css_bytes += known.len;
-                    font_orders
-                        .chapters
-                        .insert(chapter.href.clone(), Arc::clone(&known.order));
+                    if head > 0 {
+                        font_orders
+                            .chapters
+                            .insert(chapter.href.clone(), Arc::clone(&known.order));
+                    }
                     let shared = chapter_css[source].clone();
                     chapter_css.push(shared);
+                    if !known.body_faces.is_empty() {
+                        body_faces.push((&chapter.href, Arc::clone(&known.body_faces)));
+                    }
                 }
                 _ => {
                     warnings.push(past_budget, Some(&chapter.href));
@@ -165,11 +189,23 @@ pub(crate) fn chapter_css(
         let mut joined = String::new();
         let mut too_deep = false;
         let mut order: Vec<Declaration> = Vec::new();
-        for style_ref in refs {
+        // 頭の参照をつないだ長さ。
+        let mut head_len = None;
+        let mut faces_in_body = Vec::new();
+        for (at, style_ref) in refs.iter().enumerate() {
+            let in_body = at >= head;
+            if in_body && head_len.is_none() {
+                head_len = Some(joined.len());
+            }
             let (css_text, base_href, media) = match style_ref {
                 StyleRef::Inline { css, media } => {
                     let mut css = css.clone();
-                    data_fonts.take_style(&chapter.href, &mut css);
+                    let fonts = if in_body {
+                        &mut body_fonts
+                    } else {
+                        &mut *data_fonts
+                    };
+                    fonts.take_style(&chapter.href, &mut css);
                     (css, chapter.href.clone(), media.clone())
                 }
                 StyleRef::Link { href, media } => {
@@ -178,14 +214,24 @@ pub(crate) fn chapter_css(
                     }
                     let media = media.clone();
                     let full = resolve(&chapter.href, href);
-                    let text = load_sheet(
-                        read,
-                        &mut raw_cache,
-                        css_files,
-                        &mut linked_css_bytes,
-                        data_fonts,
-                        &full,
-                    );
+                    let text = if in_body {
+                        load_body_sheet(
+                            read,
+                            &raw_cache,
+                            &mut body_cache,
+                            &mut body_linked_bytes,
+                            &full,
+                        )
+                    } else {
+                        load_sheet(
+                            read,
+                            &mut raw_cache,
+                            css_files,
+                            &mut linked_css_bytes,
+                            data_fonts,
+                            &full,
+                        )
+                    };
                     match text {
                         Some(css) => (css, full, media),
                         None => continue,
@@ -193,6 +239,15 @@ pub(crate) fn chapter_css(
                 }
             };
             let mut load = |href: &str| -> Option<String> {
+                if in_body {
+                    return load_body_sheet(
+                        read,
+                        &raw_cache,
+                        &mut body_cache,
+                        &mut body_linked_bytes,
+                        href,
+                    );
+                }
                 load_sheet(
                     read,
                     &mut raw_cache,
@@ -204,7 +259,7 @@ pub(crate) fn chapter_css(
             };
             let applies = media.as_deref().is_none_or(media_may_match);
             let inline = matches!(style_ref, StyleRef::Inline { .. });
-            if !inline {
+            if !inline && !in_body {
                 let set = if applies {
                     &mut matched
                 } else {
@@ -221,6 +276,12 @@ pub(crate) fn chapter_css(
                 &mut load,
                 &mut too_deep,
                 &mut |href, css, holds| {
+                    if in_body {
+                        if holds && applies && declares_fonts(css) {
+                            faces_in_body.push(Some(href.to_string()));
+                        }
+                        return;
+                    }
                     let holds = holds && applies;
                     let set = if holds { &mut matched } else { &mut unmatched };
                     set.insert(href.to_string());
@@ -230,7 +291,11 @@ pub(crate) fn chapter_css(
                     }
                 },
             );
-            if applies {
+            if applies && in_body && declares_fonts(&css_text) {
+                let sheet = matches!(style_ref, StyleRef::Link { .. });
+                faces_in_body.push(sheet.then(|| base_href.clone()));
+            }
+            if applies && !in_body {
                 match style_ref {
                     StyleRef::Link { .. } => {
                         let known_as = &mut font_orders.declarations;
@@ -265,10 +330,16 @@ pub(crate) fn chapter_css(
         if too_deep {
             warnings.push(too_many, Some(&chapter.href));
         }
-        let vertical_here = crate::direction::declares_vertical(&joined);
+        // 上限で切った時は、頭の分より短いことがある。
+        let mut head_end = head_len.unwrap_or(joined.len()).min(joined.len());
+        while !joined.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let vertical_here = crate::direction::declares_vertical(&joined[..head_end]);
         vertical |= vertical_here;
         let len = joined.len();
         let order: Arc<[Declaration]> = order.into();
+        let faces_in_body: Arc<[Option<String>]> = faces_in_body.into();
         // 章ごとの写しは章の数だけ持つので、合計が上限を超える章は持たない。
         if chapter_css_bytes.saturating_add(len) > MAX_TOTAL_CHAPTER_CSS_BYTES {
             warnings.push(past_budget, Some(&chapter.href));
@@ -281,6 +352,7 @@ pub(crate) fn chapter_css(
                     too_deep,
                     source: None,
                     order,
+                    body_faces: faces_in_body,
                 },
             );
             continue;
@@ -292,9 +364,15 @@ pub(crate) fn chapter_css(
             _ => joined.into(),
         };
         chapter_css.push(Some(joined));
-        font_orders
-            .chapters
-            .insert(chapter.href.clone(), Arc::clone(&order));
+        if !faces_in_body.is_empty() {
+            body_faces.push((&chapter.href, Arc::clone(&faces_in_body)));
+        }
+        // 頭に参照の無い章は、本全体の宣言の並びでは CSS を持たない章と同じに扱う。
+        if head > 0 {
+            font_orders
+                .chapters
+                .insert(chapter.href.clone(), Arc::clone(&order));
+        }
         joined_cache.insert(
             cache_key,
             JoinedChapterCss {
@@ -303,6 +381,7 @@ pub(crate) fn chapter_css(
                 too_deep,
                 source: Some(chapter_index),
                 order,
+                body_faces: faces_in_body,
             },
         );
     }
@@ -310,6 +389,18 @@ pub(crate) fn chapter_css(
     font_orders.unlinked = css_files.iter().any(|(href, css)| {
         !matched.contains(href) && !unmatched.contains(href) && may_declare_fonts(css)
     });
+    // 本文で宣言した字体は、そのシートが本の CSS に無ければ登録されない。
+    let registered: HashSet<&str> = css_files.iter().map(|(href, _)| href.as_str()).collect();
+    for (chapter, sheets) in body_faces {
+        let left_out = sheets.iter().any(|sheet| {
+            sheet
+                .as_deref()
+                .is_none_or(|sheet| !registered.contains(sheet))
+        });
+        if left_out {
+            warnings.push(BookWarningKind::ResourceUnsupported, Some(chapter));
+        }
+    }
     // `<style>` の字体の宣言は、シートの後ろに足す。同じ指定の字体はシートが先、次に前の章。
     css_files.append(&mut style_faces.files);
 
@@ -318,7 +409,13 @@ pub(crate) fn chapter_css(
         .into_iter()
         .filter_map(|(href, sheet)| Some((href, sheet.err()?)))
         .collect();
+    skipped.extend(
+        body_cache
+            .into_iter()
+            .filter_map(|(href, sheet)| Some((href, sheet.err()?))),
+    );
     skipped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    skipped.dedup_by(|a, b| a.0 == b.0);
     for (href, kind) in &skipped {
         warnings.push(*kind, Some(href));
     }
@@ -328,6 +425,28 @@ pub(crate) fn chapter_css(
         vertical,
         font_orders,
     })
+}
+
+/// `body` の中から引くシート。頭で読んだ物があればそれを使う。無ければ読むが、本の CSS と字体には
+/// 足さない。読んだ量は `body` の分だけで、同じ上限まで。
+fn load_body_sheet(
+    read: &mut dyn FnMut(&str) -> SheetRead,
+    raw_cache: &HashMap<String, std::result::Result<String, BookWarningKind>>,
+    body_cache: &mut HashMap<String, std::result::Result<String, BookWarningKind>>,
+    body_bytes: &mut usize,
+    href: &str,
+) -> Option<String> {
+    if let Some(cached) = raw_cache.get(href).or_else(|| body_cache.get(href)) {
+        return cached.clone().ok();
+    }
+    load_sheet(
+        read,
+        body_cache,
+        &mut Vec::new(),
+        body_bytes,
+        &mut DataFonts::new(0, 0),
+        href,
+    )
 }
 
 /// 章が読む CSS を、同じファイルは 1 度だけ読んで返す。読んだ量の合計が
@@ -377,6 +496,11 @@ fn load_sheet(
     }
     raw_cache.insert(href.to_string(), loaded.clone());
     loaded.ok()
+}
+
+/// `@font-face` が本当にあるか。[`may_declare_fonts`] は前ふるいで、無い CSS にも真を返す。
+fn declares_fonts(css: &str) -> bool {
+    may_declare_fonts(css) && !crate::css::StyleSheet::font_faces_of(css).is_empty()
 }
 
 /// `css` に `@font-face` の規則がありうるか。名前は大文字でも、エスケープでも書ける。
@@ -519,23 +643,29 @@ struct JoinedChapterCss {
     source: Option<usize>,
     /// `@font-face` の宣言の並び。
     order: Arc<[Declaration]>,
+    /// `body` の中で字体を宣言していたシート。`None` は `<style>`。
+    body_faces: Arc<[Option<String>]>,
 }
 
-/// 章の `<link>` と `<style>`。章に `<base>` があれば、参照に当てる。真は、`<base>` が上限を超えて、
-/// 当てなかった参照がある。本文の参照が上限より多く増える章も真になる。
-fn based_style_refs(chapter: &ChapterPart, max: usize) -> (Vec<StyleRef>, bool) {
+/// 章の `<link>` と `<style>` と、そのうち頭にある物の数。
+///
+/// 章に `<base>` があれば、参照に当てる。`body` より後ろにしか無い `<base>` は、本文の参照にだけ
+/// 当てる。真は、`<base>` が上限を超えて、当てなかった参照がある。本文の参照が上限より多く増える章も
+/// 真になる。
+fn based_style_refs(chapter: &ChapterPart, max: usize) -> (Vec<StyleRef>, usize, bool) {
     let cleaned = prepare(&chapter.xhtml);
-    let (mut refs, base) = style_refs_prepared(&chapter.href, &cleaned, max);
-    let Some(base) = base else {
-        return (refs, false);
+    let found = style_refs_prepared(&chapter.href, &cleaned, max);
+    let (mut refs, head, base_from) = (found.refs, found.head, found.base_from);
+    let Some(base) = found.base else {
+        return (refs, head, false);
     };
     // 本文が土台を使わない章では、`<link>` と `<style>` にも当てない。
     let base = base.for_text(&cleaned);
     if base == Base::LeftOut {
-        return (refs, true);
+        return (refs, head, true);
     }
     let mut left = Allowance::new(chapter.xhtml.len());
-    for style_ref in &mut refs {
+    for style_ref in refs.iter_mut().skip(base_from) {
         match style_ref {
             StyleRef::Link { href, .. } => {
                 if let Cow::Owned(changed) = base.resource_within(href, &mut left) {
@@ -549,7 +679,7 @@ fn based_style_refs(chapter: &ChapterPart, max: usize) -> (Vec<StyleRef>, bool) 
             }
         }
     }
-    (refs, left.used_up || base == Base::LeftOut)
+    (refs, head, left.used_up || base == Base::LeftOut)
 }
 
 /// コメントと文字列の外の、最初の `@import` の位置。

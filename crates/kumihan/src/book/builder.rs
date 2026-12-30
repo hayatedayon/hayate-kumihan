@@ -538,6 +538,7 @@ impl BookBuilder {
                 Some(css) => SheetRead::Found(css.clone()),
                 None => SheetRead::Missing,
             },
+            false,
         )?;
         parts.chapter_css = prepared.chapter_css;
         parts.font_orders = prepared.font_orders;
