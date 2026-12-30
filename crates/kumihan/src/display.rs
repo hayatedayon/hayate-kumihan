@@ -51,7 +51,7 @@ pub use view::{Glyph, GlyphRun, Item, Items, RectView};
 /// ```
 /// use hayate_kumihan::{Color, Page, Rect, RectPlacement};
 ///
-/// let mut page = Page::new(600.0, 800.0).with_background(Some(Color::rgb(250, 248, 240)));
+/// let mut page = Page::new((600.0, 800.0)).with_background(Some(Color::rgb(250, 248, 240)));
 /// page.push_rect(RectPlacement::new(Rect::new(0.0, 0.0, 600.0, 4.0), Color::rgb(0, 0, 0)));
 /// assert_eq!(page.items().count(), 1);
 /// assert_eq!((page.width(), page.height()), (600.0, 800.0));
@@ -60,7 +60,7 @@ pub use view::{Glyph, GlyphRun, Item, Items, RectView};
 /// The fields are private:
 ///
 /// ```compile_fail
-/// let mut page = hayate_kumihan::Page::new(600.0, 800.0);
+/// let mut page = hayate_kumihan::Page::new((600.0, 800.0));
 /// page.width = 300.0;
 /// ```
 ///
@@ -722,6 +722,20 @@ pub struct Point {
     pub y: f32,
 }
 
+impl<T> From<(T, T)> for Size<T> {
+    /// The size of `width` by `height`.
+    fn from((width, height): (T, T)) -> Self {
+        Self { width, height }
+    }
+}
+
+impl Point {
+    /// The point at (`x`, `y`).
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
 impl From<(f32, f32)> for Point {
     /// The point at (`x`, `y`).
     fn from((x, y): (f32, f32)) -> Self {
@@ -735,7 +749,8 @@ impl Page {
     /// Add to it with [`push_rect`](Page::push_rect) and
     /// [`push_image`](Page::push_image), and set the rest with the `with_*`
     /// methods.
-    pub fn new(width: f32, height: f32) -> Self {
+    pub fn new(size: impl Into<Size>) -> Self {
+        let Size { width, height } = size.into();
         Self {
             width,
             height,
@@ -975,7 +990,8 @@ impl Page {
     /// but on a ruby reading or an emphasis mark gives the link of the text it
     /// annotates. A ruby is taken as one unit: where only part of its base
     /// is a link, a point anywhere on its reading gives that link.
-    pub fn link_at_point(&self, x: f32, y: f32) -> Option<&LinkArea> {
+    pub fn link_at_point(&self, point: impl Into<Point>) -> Option<&LinkArea> {
+        let Point { x, y } = point.into();
         let on = |x, y| {
             self.links
                 .iter()
@@ -1072,7 +1088,7 @@ impl Page {
     /// use hayate_kumihan::display::ItemMut;
     /// use hayate_kumihan::{Color, Page, Rect, RectPlacement};
     ///
-    /// let mut page = Page::new(600.0, 800.0);
+    /// let mut page = Page::new((600.0, 800.0));
     /// page.push_rect(RectPlacement::new(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(0, 0, 0)));
     /// page.for_each_item_mut(|item| {
     ///     if let ItemMut::Rect(rect) = item {
@@ -1258,7 +1274,8 @@ impl Page {
     /// The line whose [box](LineBox::rect) holds the point, the one placed
     /// last when several do, or else the nearest line. `None` on a page with
     /// no lines.
-    pub fn line_at_point(&self, x: f32, y: f32) -> Option<&LineBox> {
+    pub fn line_at_point(&self, point: impl Into<Point>) -> Option<&LineBox> {
+        let Point { x, y } = point.into();
         let mut under = self.lines.iter().filter(|l| l.rect.contains((x, y)));
         if let Some(first) = under.next() {
             let Some(second) = under.next() else {
@@ -2224,7 +2241,8 @@ impl Page {
     ///
     /// This is a place between characters. For the character under the point,
     /// use [`Page::char_at_point`].
-    pub fn position_at_point(&self, x: f32, y: f32) -> Option<BookPosition> {
+    pub fn position_at_point(&self, point: impl Into<Point>) -> Option<BookPosition> {
+        let Point { x, y } = point.into();
         if !self.text_layers.is_empty() {
             return self.layer_position_at_point(x, y);
         }
@@ -2387,7 +2405,8 @@ impl Page {
     /// with `visibility: hidden`, in a margin, in the space between lines or
     /// letters of the text, and on a list marker. Where the nearest character
     /// is wanted, use [`Page::position_at_point`].
-    pub fn char_at_point(&self, x: f32, y: f32) -> Option<ChapterRange> {
+    pub fn char_at_point(&self, point: impl Into<Point>) -> Option<ChapterRange> {
+        let Point { x, y } = point.into();
         if !self.text_layers.is_empty() {
             return self.layer_char_at_point(x, y);
         }
@@ -2822,12 +2841,13 @@ impl Page {
 
     /// Topmost image drawn at the point (see [`ImagePlacement::contains`]), for
     /// tap-to-zoom. `None` when the point is not on an image.
-    pub fn image_at_point(&self, x: f32, y: f32) -> Option<&ImagePlacement> {
+    pub fn image_at_point(&self, point: impl Into<Point>) -> Option<&ImagePlacement> {
+        let point = point.into();
         self.items
             .source()
             .images()
             .rev()
-            .find(|img| img.contains(x, y))
+            .find(|img| img.contains(point))
     }
 }
 
@@ -4400,8 +4420,9 @@ impl ImagePlacement {
     /// True when the point is inside the placed rectangle, or, for an image
     /// drawn with a `transform`, inside the rectangle around its transformed
     /// corners, as for a [`LinkArea`].
-    pub fn contains(&self, x: f32, y: f32) -> bool {
-        transformed_bounds(self.rect, self.effects().transform).contains((x, y))
+    pub fn contains(&self, point: impl Into<Point>) -> bool {
+        let point = point.into();
+        transformed_bounds(self.rect, self.effects().transform).contains((point.x, point.y))
     }
 
     /// Width / height of the intrinsic image.
@@ -4424,7 +4445,11 @@ impl ImagePlacement {
     /// `max_w` x `max_h` viewport (zoom-to-fit). Above 1.0 the
     /// image would be upscaled; hosts that avoid that clamp to
     /// 1.0 themselves.
-    pub fn fit_scale(&self, max_w: f32, max_h: f32) -> f32 {
+    pub fn fit_scale(&self, max: impl Into<Size>) -> f32 {
+        let Size {
+            width: max_w,
+            height: max_h,
+        } = max.into();
         if self.intrinsic_width == 0 || self.intrinsic_height == 0 {
             return 1.0;
         }
@@ -4433,8 +4458,9 @@ impl ImagePlacement {
 
     /// Display size when zoomed to fit a viewport, keeping the
     /// aspect ratio.
-    pub fn fit_size(&self, max_w: f32, max_h: f32) -> Size {
-        let scale = self.fit_scale(max_w, max_h);
+    pub fn fit_size(&self, max: impl Into<Size>) -> Size {
+        let max = max.into();
+        let scale = self.fit_scale(max);
         Size::new(
             self.intrinsic_width as f32 * scale,
             self.intrinsic_height as f32 * scale,
@@ -5076,7 +5102,8 @@ impl ImageHandle {
     /// # Errors
     ///
     /// As [`decode`](ImageHandle::decode).
-    pub fn decode_at(&self, width: u32, height: u32) -> crate::Result<Arc<DecodedImage>> {
+    pub fn decode_at(&self, size: impl Into<Size<u32>>) -> crate::Result<Arc<DecodedImage>> {
+        let Size { width, height } = size.into();
         check_size(width, height)?;
         self.pixels(Some((width, height)))
     }
@@ -5098,11 +5125,11 @@ impl ImageHandle {
     /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when a
     /// width or height is 0, and otherwise as
     /// [`decode`](ImageHandle::decode).
-    pub fn decode_scaled(
-        &self,
-        max_width: u32,
-        max_height: u32,
-    ) -> crate::Result<Arc<DecodedImage>> {
+    pub fn decode_scaled(&self, max: impl Into<Size<u32>>) -> crate::Result<Arc<DecodedImage>> {
+        let Size {
+            width: max_width,
+            height: max_height,
+        } = max.into();
         check_size(max_width, max_height)?;
         let own = (self.inner.width, self.inner.height);
         let size = fitted(own, (max_width, max_height));
@@ -5145,11 +5172,11 @@ impl ImageHandle {
     /// # Errors
     ///
     /// As [`decode_scaled`](ImageHandle::decode_scaled).
-    pub fn decode_halved(
-        &self,
-        max_width: u32,
-        max_height: u32,
-    ) -> crate::Result<Arc<DecodedImage>> {
+    pub fn decode_halved(&self, max: impl Into<Size<u32>>) -> crate::Result<Arc<DecodedImage>> {
+        let Size {
+            width: max_width,
+            height: max_height,
+        } = max.into();
         check_size(max_width, max_height)?;
         let (width, height) = (self.inner.width, self.inner.height);
         if let ImageData::Encoded(bytes, orientation, _) = &self.inner.data {
@@ -5257,7 +5284,8 @@ impl ImageHandle {
     /// For an SVG it adds up the
     /// pixels of the result, the images it decodes, its parsing, its shapes,
     /// text and dashed lines and the area its shapes and filters paint.
-    pub fn decode_cost(&self, width: u32, height: u32) -> u64 {
+    pub fn decode_cost(&self, size: impl Into<Size<u32>>) -> u64 {
+        let Size { width, height } = size.into();
         match &self.inner.data {
             ImageData::Svg(svg, _) => svg.decode_cost(width, height),
             ImageData::Decoded(_) => 0,
@@ -5460,11 +5488,12 @@ pub enum GradientKind {
 }
 
 impl Gradient {
-    /// The colour at the point `(fx, fy)`, given as fractions of the box (0.0 to 1.0 on both axes).
+    /// The colour at the point `at`, given as fractions of the box (0.0 to 1.0 on both axes).
     ///
     /// The stops are searched by their positions, so the answer is unspecified
     /// when [`stops`](Self::stops) is not in ascending order.
-    pub fn sample(&self, fx: f32, fy: f32) -> Color {
+    pub fn sample(&self, at: impl Into<Point>) -> Color {
+        let Point { x: fx, y: fy } = at.into();
         if self.stops.is_empty() {
             return Color::TRANSPARENT;
         }
@@ -5627,7 +5656,15 @@ pub enum ClipPath {
 }
 impl ClipPath {
     /// Whether the point `(px, py)` is inside the shape, for an element box at `(x, y)` of size `w` x `h`.
-    pub fn contains(&self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool {
+    pub fn contains(&self, rect: Rect, point: impl Into<Point>) -> bool {
+        let point = point.into();
+        let Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        } = rect;
+        let Point { x: px, y: py } = point;
         match self {
             ClipPath::Inset {
                 top,
@@ -6044,7 +6081,7 @@ mod tests {
             end,
             flags: 0,
         };
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         page.lines = vec![line(0.0, 0, 8), line(10.0, 4, 12)];
         let of = |offset| {
             page.line_of(BookPosition::new(0, CharOffset::new(offset)))
@@ -6076,7 +6113,9 @@ mod tests {
         .into_iter()
         .map(|(x, y)| (px(x), px(y)))
         .collect();
-        let inside = |clip: ClipPath| clip.contains(0.0, 0.0, 100.0, 100.0, 50.0, 50.0);
+        let inside = |clip: ClipPath| {
+            clip.contains(Rect::new(0.0, 0.0, 100.0, 100.0), Point::new(50.0, 50.0))
+        };
         assert!(inside(ClipPath::Polygon(star.clone())));
         assert!(!inside(ClipPath::EvenOddPolygon(star)));
     }
@@ -6134,7 +6173,7 @@ mod tests {
             transform: Some(Transform([0.0, 1.0, -1.0, 0.0, 30.0, -4.0])),
             ..Default::default()
         }));
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         *page.items = vec![DisplayItem::Image(placed)];
         page.scale_translate(2.0, 5.0, 7.0);
         assert_eq!(
@@ -6146,7 +6185,7 @@ mod tests {
     /// その場の書き換えでは、項目の数と順、リンク、本文の範囲が変わらない。
     #[test]
     fn changing_items_in_place_keeps_their_number_and_order() {
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         *page.items = vec![
             DisplayItem::Image(image(0.0, 0.0, 0, 1)),
             DisplayItem::Rect(RectPlacement::new(
@@ -6187,9 +6226,9 @@ mod tests {
     /// リンクの矩形の中だけに当たり、重なる所は後に足したものに当たる。
     #[test]
     fn a_point_on_overlapping_links_hits_the_later_one() {
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         page.links = vec![link(0.0, 0.0, "a"), link(10.0, 10.0, "b")];
-        let href = |x, y| page.link_at_point(x, y).map(|l| l.target.href());
+        let href = |x, y| page.link_at_point((x, y)).map(|l| l.target.href());
         assert_eq!(href(0.0, 0.0), Some("a"));
         assert_eq!(href(15.0, 15.0), Some("b"));
         assert_eq!(href(29.9, 29.9), Some("b"));
@@ -6202,12 +6241,12 @@ mod tests {
     /// 重なる画像では、`items` の後ろ（上に描かれるもの）に当たる。
     #[test]
     fn a_point_on_overlapping_images_hits_the_one_painted_on_top() {
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         *page.items = vec![
             DisplayItem::Image(image(0.0, 0.0, 0, 1)),
             DisplayItem::Image(image(10.0, 10.0, 0, 2)),
         ];
-        let id = |p: &Page, x, y| p.image_at_point(x, y).map(|i| i.image.id());
+        let id = |p: &Page, x, y| p.image_at_point((x, y)).map(|i| i.image.id());
         let (below, above) = (ImageId::of_bytes(&[1]), ImageId::of_bytes(&[2]));
         assert_eq!(id(&page, 15.0, 15.0), Some(above));
         assert_eq!(id(&page, 5.0, 5.0), Some(below));
@@ -6218,7 +6257,7 @@ mod tests {
     /// 描く順は `z_index` の小さい順で、同じ値は組んだ順のまま。
     #[test]
     fn sorting_by_paint_order_is_stable() {
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         let order = [(0.0, 2), (1.0, 0), (2.0, 2), (3.0, -1), (4.0, 0)];
         page.items = order
             .iter()

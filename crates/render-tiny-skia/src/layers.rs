@@ -10,7 +10,7 @@ use super::{
     stopped, Area, FaceReach, Piece, Renderer, Step, MAX_LAYER_PIXELS,
 };
 use hayate_kumihan::{
-    ClipPath, DisplayEffects, ErrorKind, FilterFn, Fonts, Layer, Rect, Transform,
+    ClipPath, DisplayEffects, ErrorKind, FilterFn, Fonts, Layer, Point, Rect, Transform,
 };
 use std::iter::Peekable;
 
@@ -689,11 +689,16 @@ impl Renderer {
                         let cy = (at.1 - area.y0) as usize + y;
                         alpha = alpha * u32::from(coverage.data()[cy * whole.0 + cx]) / 255;
                     }
-                    (None, Some(clip)) if !clip.contains(bx, by, bw, bh, px, py) => alpha = 0,
+                    (None, Some(clip))
+                        if !clip.contains(Rect::new(bx, by, bw, bh), Point::new(px, py)) =>
+                    {
+                        alpha = 0
+                    }
                     _ => {}
                 }
                 if let Some(mask) = &effects.mask {
-                    let m = mask.sample((px - bx) / bw.max(1.0), (py - by) / bh.max(1.0));
+                    let m =
+                        mask.sample(Point::new((px - bx) / bw.max(1.0), (py - by) / bh.max(1.0)));
                     alpha = alpha * mask_share(luminance, [m.r, m.g, m.b, m.a]) / 255;
                 }
                 if let Some((mask, (left, top))) = &stretched {
@@ -811,7 +816,7 @@ mod tests {
 
     #[test]
     fn a_drawing_is_given_up_inside_a_layer() {
-        let mut page = Page::new(64.0, 256.0);
+        let mut page = Page::new((64.0, 256.0));
         for y in [0.0, 100.0] {
             page.push_rect(RectPlacement::new(
                 Rect::new(0.0, y, 64.0, 90.0),

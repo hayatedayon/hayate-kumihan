@@ -4172,7 +4172,7 @@ mod layout_tests {
         let settings = small_settings();
         let book = Book::from_html("<html><body><p>あ</p></body></html>", "t").unwrap();
         let page = |chapter_index: usize, start: usize, end: usize| {
-            let mut page = Page::new(100.0, 100.0);
+            let mut page = Page::new((100.0, 100.0));
             page.chapter_index = chapter_index;
             page.char_start = CharOffset::new(start);
             page.char_end = CharOffset::new(end);
@@ -4217,7 +4217,7 @@ mod layout_tests {
         let settings = small_settings();
         let book = Book::from_html("<html><body><p>あ</p></body></html>", "t").unwrap();
         let blank = |start: usize| {
-            let mut page = Page::new(100.0, 100.0);
+            let mut page = Page::new((100.0, 100.0));
             page.char_start = CharOffset::new(start);
             page.char_end = CharOffset::new(start);
             page
@@ -5881,14 +5881,14 @@ mod layout_tests {
         // Point in the top half of the cell: caret before the glyph;
         // bottom half: after it (vertical flow runs downwards).
         assert_eq!(
-            page.position_at_point(third.x + 1.0, third.y + 1.0),
+            page.position_at_point((third.x + 1.0, third.y + 1.0)),
             Some(BookPosition::new(
                 0,
                 CharOffset::new(third.char_offset as usize)
             ))
         );
         assert_eq!(
-            page.position_at_point(third.x + 1.0, third.y + third.cell_h - 1.0),
+            page.position_at_point((third.x + 1.0, third.y + third.cell_h - 1.0)),
             Some(BookPosition::new(
                 0,
                 CharOffset::new(third.char_offset as usize + 1)
@@ -6599,15 +6599,15 @@ mod layout_tests {
         assert_eq!((img.intrinsic_width, img.intrinsic_height), (1, 1));
         // Tap-to-zoom hit test.
         let hit = page
-            .image_at_point(
+            .image_at_point((
                 img.rect.x + img.rect.width / 2.0,
                 img.rect.y + img.rect.height / 2.0,
-            )
+            ))
             .expect("image hit");
         assert_eq!(hit.href(), img.href());
-        assert!(page.image_at_point(1.0, 1.0).is_none());
+        assert!(page.image_at_point((1.0, 1.0)).is_none());
         assert_eq!(
-            img.fit_size(100.0, 50.0),
+            img.fit_size((100.0, 50.0)),
             crate::display::Size::new(50.0, 50.0)
         );
     }

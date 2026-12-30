@@ -142,14 +142,14 @@ fn a_transformed_image_is_hit_where_it_is_drawn() {
         let at = drawn(image.rect(), image.effects().transform);
         assert!((at.x - image.rect().x - 100.0).abs() < 0.05, "{at:?}");
         let (inside, before) = ((at.x + 20.0, at.y + 20.0), image.rect());
-        assert!(image.contains(inside.0, inside.1), "vertical={vertical}");
-        assert!(page.image_at_point(inside.0, inside.1).is_some());
+        assert!(image.contains(inside), "vertical={vertical}");
+        assert!(page.image_at_point((inside.0, inside.1)).is_some());
         assert!(
-            !image.contains(before.x + 20.0, before.y + 20.0),
+            !image.contains((before.x + 20.0, before.y + 20.0)),
             "vertical={vertical}: the place it is not drawn at"
         );
         assert!(page
-            .image_at_point(before.x + 20.0, before.y + 20.0)
+            .image_at_point((before.x + 20.0, before.y + 20.0))
             .is_none());
     }
 }
@@ -206,7 +206,9 @@ fn a_caret_is_found_where_the_character_is_drawn() {
                         (cell.width * part, cell.height / 2.0)
                     };
                     let p = m.apply((lx, ly));
-                    let got = page.position_at_point(cell.x + p.x, cell.y + p.y).unwrap();
+                    let got = page
+                        .position_at_point((cell.x + p.x, cell.y + p.y))
+                        .unwrap();
                     assert_eq!(
                         got.char_offset.get(),
                         g.text_range().start().get() + after,

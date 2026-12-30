@@ -39,7 +39,7 @@ fn input_types_are_built_from_default_and_assignment() {
 
 #[test]
 fn output_types_a_test_needs_to_build_have_a_way() {
-    let page = Page::new(600.0, 800.0).with_range(ChapterRange::new(
+    let page = Page::new((600.0, 800.0)).with_range(ChapterRange::new(
         2,
         TextRange::new(CharOffset::new(0), CharOffset::new(3)),
     ));
@@ -75,7 +75,7 @@ fn an_enum_match_needs_a_wildcard_arm() {
     let error: Error = std::io::Error::from(std::io::ErrorKind::NotFound).into();
     assert_eq!(describe_kind(error.kind()), "io");
     assert_eq!(describe_kind(ErrorKind::NoFonts), "something else");
-    let page = Page::new(1.0, 1.0);
+    let page = Page::new((1.0, 1.0));
     assert!(flat(&page).into_iter().map(describe_item).next().is_none());
 }
 

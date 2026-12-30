@@ -968,7 +968,7 @@ fn a_position_on_a_text_page_goes_round_trip() {
         assert_eq!(page.range(), whole(index));
         let cell = glyph(&laid, letter);
         let at = page
-            .position_at_point(cell.x + cell.width * 0.25, cell.y + cell.height * 0.25)
+            .position_at_point((cell.x + cell.width * 0.25, cell.y + cell.height * 0.25))
             .expect("a caret");
         assert_eq!(at, BookPosition::new(index, CharOffset::new(2)));
         let rects = page.rects_for_range(ChapterRange::new(
@@ -1510,7 +1510,7 @@ fn a_positioned_box_is_set_in_its_own_direction() {
             };
             assert_eq!((i.x - a.x, i.y - a.y), (dx, dy), "{page} {body}");
             // 当たり判定と選択の矩形も、箱の向きで決まる。
-            let after = layout.page.position_at_point(end.0, end.1).unwrap();
+            let after = layout.page.position_at_point((end.0, end.1)).unwrap();
             assert_eq!(after.char_offset.get(), 2, "{page} {body}");
             let both = TextRange::new(CharOffset::new(0), CharOffset::new(2));
             let rects = layout
@@ -1598,7 +1598,7 @@ fn each_page_of_a_spread_keeps_its_own_direction_for_hit_testing() {
             cell.x + cell.width * after.0,
             cell.y + cell.height * after.1,
         );
-        let hit = laid.page.position_at_point(at.0, at.1).unwrap();
+        let hit = laid.page.position_at_point((at.0, at.1)).unwrap();
         assert_eq!(hit.char_offset.get(), 2, "{c}");
     }
 }
@@ -2314,7 +2314,7 @@ fn the_link_drawn_later_wins_where_two_overlap() {
     let at = |x, y| {
         layout
             .page
-            .link_at_point(x, y)
+            .link_at_point((x, y))
             .map(|link| link.target().clone())
     };
     let outside = LinkTarget::External {

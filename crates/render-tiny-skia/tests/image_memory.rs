@@ -63,7 +63,7 @@ fn a_large_opaque_file_drawn_small_is_not_decoded_to_its_full_size() {
     let mut file = Cursor::new(Vec::new());
     rgb.write_to(&mut file, image::ImageFormat::Jpeg).unwrap();
     drop(rgb);
-    let mut page = Page::new(100.0, 100.0);
+    let mut page = Page::new((100.0, 100.0));
     page.push_image(ImagePlacement::new(
         Rect::new(0.0, 0.0, 100.0, 100.0),
         ImageHandle::from_encoded(file.into_inner()).unwrap(),

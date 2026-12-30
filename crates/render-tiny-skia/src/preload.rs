@@ -271,7 +271,7 @@ impl Renderer {
     /// use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
     ///
     /// # fn main() -> hayate_kumihan::Result<()> {
-    /// let next = Page::new(100.0, 100.0);
+    /// let next = Page::new((100.0, 100.0));
     /// let options = RenderOptions::new(2.0);
     /// let renderer = Arc::new(Mutex::new(Renderer::new()));
     ///
@@ -466,7 +466,7 @@ mod tests {
     fn visited_by_preloading(count: u16) -> u64 {
         use hayate_kumihan::display::{ImagePlacement, Rect};
 
-        let mut page = Page::new(10.0, 10.0);
+        let mut page = Page::new((10.0, 10.0));
         for n in 0..count {
             let [low, high] = n.to_le_bytes();
             let mut pixel = tiny_skia::Pixmap::new(1, 1).unwrap();
@@ -493,7 +493,7 @@ mod tests {
     fn pixel_page(n: &[u16]) -> Page {
         use hayate_kumihan::display::{ImagePlacement, Rect};
 
-        let mut page = Page::new(10.0, 10.0);
+        let mut page = Page::new((10.0, 10.0));
         for n in n {
             let [low, high] = n.to_le_bytes();
             let mut pixel = tiny_skia::Pixmap::new(1, 1).unwrap();
@@ -638,7 +638,7 @@ mod tests {
             .unwrap()
             .encode_png()
             .unwrap();
-        let mut page = Page::new(10.0, 10.0);
+        let mut page = Page::new((10.0, 10.0));
         page.push_image(ImagePlacement::new(
             Rect::new(0.0, 0.0, 10.0, 10.0),
             ImageHandle::from_encoded(file).unwrap(),
@@ -668,12 +668,12 @@ mod tests {
 
         let pixels = DecodedImage::new(1, 1, vec![255; 4]).unwrap();
         let file = tiny_skia::Pixmap::new(4, 4).unwrap().encode_png().unwrap();
-        let mut next = Page::new(10.0, 10.0);
+        let mut next = Page::new((10.0, 10.0));
         next.push_image(ImagePlacement::new(
             Rect::new(0.0, 0.0, 10.0, 10.0),
             ImageHandle::from_encoded(file).unwrap(),
         ));
-        let mut shown = Page::new(10.0, 10.0);
+        let mut shown = Page::new((10.0, 10.0));
         shown.push_image(ImagePlacement::new(
             Rect::new(0.0, 0.0, 10.0, 10.0),
             ImageHandle::from_decoded(pixels),

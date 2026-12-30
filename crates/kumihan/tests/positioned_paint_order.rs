@@ -146,10 +146,10 @@ fn a_point_where_boxes_overlap_answers_with_what_is_on_top() {
             assert_eq!(top, under, "the two glyphs overlap, vertical={vertical}");
             let (x, y) = (top.x + top.width * 0.25, top.y + top.height * 0.25);
             assert_eq!(
-                page.position_at_point(x, y),
+                page.position_at_point((x, y)),
                 Some(BookPosition::new(0, CharOffset::new(0)))
             );
-            let link = page.link_at_point(x, y).unwrap();
+            let link = page.link_at_point((x, y)).unwrap();
             assert!(format!("{:?}", link.target()).contains("http://b/"));
         }
     }
@@ -220,7 +220,7 @@ fn a_link_in_a_stacked_box_of_the_flow_is_on_top() {
         let (top, under) = (cell('か'), cell('う'));
         assert_eq!(top, under, "the two glyphs overlap: {body}");
         let (x, y) = (top.x + top.width * 0.5, top.y + top.height * 0.5);
-        let link = page.link_at_point(x, y).unwrap();
+        let link = page.link_at_point((x, y)).unwrap();
         assert!(
             format!("{:?}", link.target()).contains("http://a/"),
             "{body}"

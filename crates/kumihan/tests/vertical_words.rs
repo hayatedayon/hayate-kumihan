@@ -264,14 +264,14 @@ fn lines_and_taps_follow_a_split_word() {
                 split_seen = true;
                 let c = hyphen.cell();
                 let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0);
-                let line = page.line_at_point(x, y).expect("line");
+                let line = page.line_at_point((x, y)).expect("line");
                 let inside: Vec<Glyph<'_>> = glyphs(page)
                     .filter(|g| g.source_char().is_ascii_alphabetic())
                     .filter(|g| (g.cell().x - c.x).abs() < 1.0)
                     .collect();
                 let end = inside.iter().map(|g| g.text_range().end()).max().unwrap();
                 assert_eq!(line.range().range().end(), end, "height {height}");
-                let at = page.position_at_point(x, y).expect("position");
+                let at = page.position_at_point((x, y)).expect("position");
                 assert_eq!(at.char_offset, end, "height {height}");
                 // 行末のハイフンは本文の字を持たないので、次の行は同じ位置から始まる。
                 let index = page.line_index_of(at).expect("index");

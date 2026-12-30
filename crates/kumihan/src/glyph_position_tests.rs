@@ -402,7 +402,7 @@ fn hits_points_selections_and_page_text_agree_with_the_page_after_preformatted_t
                 };
                 let start = g.char_offset as usize;
                 assert_eq!(
-                    page.position_at_point(x, y),
+                    page.position_at_point((x, y)),
                     Some(BookPosition::new(0, CharOffset::new(start)))
                 );
                 let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
@@ -771,9 +771,9 @@ fn a_described_formula_is_one_character_for_the_caret_and_selection() {
         let at = |part: f32| {
             let along = from + (to - from) * part;
             let position = if vertical {
-                page.position_at_point(across.x + across.width / 2.0, along)
+                page.position_at_point((across.x + across.width / 2.0, along))
             } else {
-                page.position_at_point(along, across.y + across.height / 2.0)
+                page.position_at_point((along, across.y + across.height / 2.0))
             };
             position.unwrap().char_offset.get()
         };

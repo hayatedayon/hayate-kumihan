@@ -137,7 +137,7 @@ fn a_spread_of_typeset_pages_does_not_split_by_the_other_page() {
     assert_eq!(ligatures.len(), 2);
     for cell in ligatures {
         for share in [0.1, 0.9] {
-            let hit = page.char_at_point(cell.x + cell.width * share, cell.y + cell.height / 2.0);
+            let hit = page.char_at_point((cell.x + cell.width * share, cell.y + cell.height / 2.0));
             let range = hit.unwrap().range();
             assert_eq!((range.start().get(), range.end().get()), (0, 3), "{share}");
         }

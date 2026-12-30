@@ -628,7 +628,7 @@ fn layers_past_the_pages_they_may_cover_are_left_out() {
             })
             .expect("the gradient")
     };
-    let mut page = Page::new(600.0, 800.0);
+    let mut page = Page::new((600.0, 800.0));
     let mut fill = |gradient| {
         let mut rect = RectPlacement::new(Rect::new(0.0, 0.0, 600.0, 800.0), Color::BLACK);
         rect.effects_mut().gradient = gradient;

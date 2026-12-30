@@ -1,7 +1,7 @@
 //! 木と組んだページを結ぶ口。ページの字は、行と一緒に 1 回だけなめる（`Page::walk_chars`）。
 
 use super::{A11yDirection, A11yNode, A11yTree};
-use crate::display::{Page, PlacedChars, Rect};
+use crate::display::{Page, PlacedChars, Point, Rect};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::FlowDirection;
 
@@ -274,8 +274,9 @@ impl A11yTree {
     /// the reading of a ruby gives the node of its base. `None` where there is no
     /// character, and on a page of another chapter. On a character that is in
     /// no node, the node around it.
-    pub fn node_at_point(&self, page: &Page, x: f32, y: f32) -> Option<A11yNode<'_>> {
-        let at = page.char_at_point(x, y)?;
+    pub fn node_at_point(&self, page: &Page, point: impl Into<Point>) -> Option<A11yNode<'_>> {
+        let point = point.into();
+        let at = page.char_at_point(point)?;
         if at.chapter_index() != self.chapter_index {
             return None;
         }
@@ -481,11 +482,11 @@ mod tests {
         for run in &runs {
             let rect = run.rect();
             let found = tree
-                .node_at_point(&pages[0], rect.x + 1.0, rect.y + rect.height / 2.0)
+                .node_at_point(&pages[0], (rect.x + 1.0, rect.y + rect.height / 2.0))
                 .expect("a node");
             assert_eq!(found.index(), run.node());
         }
-        assert!(tree.node_at_point(&pages[0], -5.0, -5.0).is_none());
+        assert!(tree.node_at_point(&pages[0], (-5.0, -5.0)).is_none());
     }
 
     #[test]
@@ -566,8 +567,10 @@ mod tests {
         let found = tree
             .node_at_point(
                 &pages[0],
-                reading.x + reading.width / 2.0,
-                reading.y + reading.height / 2.0,
+                (
+                    reading.x + reading.width / 2.0,
+                    reading.y + reading.height / 2.0,
+                ),
             )
             .expect("a node");
         assert_eq!(found.role(), A11yRole::Ruby);
@@ -717,7 +720,7 @@ mod tests {
     fn a_spread_of_two_chapters_answers_for_the_chapter_of_the_tree() {
         let (tree, pages) = laid(false, "<p>あいうえお</p>", &small());
         let (_, mut other) = band_of(1, "<p>かきく</p>");
-        let mut spread = Page::new(480.0, 240.0);
+        let mut spread = Page::new((480.0, 240.0));
         spread.append_spread_page(pages[0].clone());
         spread.append_spread_page(other.remove(0));
         let on: Vec<usize> = tree.nodes_on(&spread).map(|n| n.index()).collect();
@@ -766,8 +769,8 @@ mod tests {
         let first = TextRange::new(CharOffset::new(0), CharOffset::new(1));
         let drawn = page.rects_for_range(ChapterRange::new(1, first))[0];
         let (x, y) = (drawn.x + drawn.width / 2.0, drawn.y + drawn.height / 2.0);
-        assert!(page.char_at_point(x, y).is_some());
-        assert!(tree.node_at_point(page, x, y).is_none());
+        assert!(page.char_at_point((x, y)).is_some());
+        assert!(tree.node_at_point(page, (x, y)).is_none());
     }
 
     #[test]
@@ -790,7 +793,7 @@ mod tests {
             edges: [0.2, 0.4, 0.6, 0.8].map(share).to_vec().into(),
             edge_starts: Box::new([0]),
         };
-        let mut page = Page::new(200.0, 200.0);
+        let mut page = Page::new((200.0, 200.0));
         page.add_text_layer(
             std::sync::Arc::new(map),
             Rect::new(0.0, 0.0, 200.0, 200.0),
@@ -1071,10 +1074,10 @@ mod tests {
     #[test]
     fn a_page_without_text_has_nothing() {
         let (tree, _) = laid(false, "<p>あ</p>", &small());
-        let empty = Page::new(240.0, 240.0);
+        let empty = Page::new((240.0, 240.0));
         let mut runs = Vec::new();
         tree.line_runs_on(&empty, &mut runs);
         assert!(runs.is_empty());
-        assert!(tree.node_at_point(&empty, 1.0, 1.0).is_none());
+        assert!(tree.node_at_point(&empty, (1.0, 1.0)).is_none());
     }
 }

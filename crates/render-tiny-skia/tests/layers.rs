@@ -28,7 +28,7 @@ fn rect(page: &mut Page, x: f32, y: f32, w: f32, h: f32, color: Color) {
 
 /// Two squares that overlap, in one layer over the whole page.
 fn overlapping(effects: GroupEffects) -> Page {
-    let mut page = Page::new(100.0, 100.0);
+    let mut page = Page::new((100.0, 100.0));
     rect(&mut page, 10.0, 10.0, 40.0, 40.0, RED);
     rect(&mut page, 30.0, 30.0, 40.0, 40.0, BLUE);
     page.layer_for_tests(0..2, Rect::new(0.0, 0.0, 100.0, 100.0), None, effects)
@@ -154,7 +154,7 @@ fn a_cancelled_drawing_with_layers_gives_no_picture() {
 /// colour stays.
 #[test]
 fn a_blend_mode_over_nothing_in_a_layer_keeps_its_colour() {
-    let mut page = Page::new(100.0, 100.0);
+    let mut page = Page::new((100.0, 100.0));
     rect(&mut page, 10.0, 10.0, 40.0, 40.0, BLUE);
     let mut multiply = GroupEffects::default();
     multiply.blend_mode = Some(BlendMode::Multiply);
@@ -246,7 +246,7 @@ fn past_the_limit_a_shaped_clip_cuts_to_the_rectangle_around_it() {
         (px(30.0), px(50.0)),
     ]);
     for clip in [circle, diamond] {
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         rect(&mut page, 0.0, 0.0, 100.0, 100.0, BLUE);
         let mut effects = GroupEffects::default();
         effects.clip = Some(clip);
@@ -354,7 +354,7 @@ fn tiles_of_nested_layers_have_the_pixels_of_the_whole_page() {
 
 /// A page of `side` x `side` with `layers` layers, each over all of it.
 fn deep(side: f32, layers: usize) -> Page {
-    let mut page = Page::new(side, side);
+    let mut page = Page::new((side, side));
     rect(&mut page, 0.0, 0.0, side, side, RED);
     for _ in 0..layers {
         page.layer_for_tests(0..1, Rect::new(0.0, 0.0, side, side), None, faded(0.9))
@@ -417,11 +417,11 @@ fn gradient_mask() -> Gradient {
 fn as_on_an_item(on_item: impl Fn(&mut DisplayEffects), on_layer: GroupEffects) -> Rendered {
     let frame = Rect::new(10.0, 10.0, 64.0, 48.0);
     let color = Color::rgb(200, 120, 40);
-    let mut alone = Page::new(100.0, 100.0);
+    let mut alone = Page::new((100.0, 100.0));
     let mut placement = RectPlacement::new(frame, color);
     on_item(placement.effects_mut());
     alone.push_rect(placement);
-    let mut layered = Page::new(100.0, 100.0);
+    let mut layered = Page::new((100.0, 100.0));
     layered.push_rect(RectPlacement::new(frame, color));
     layered
         .layer_for_tests(0..1, frame, None, on_layer)
@@ -518,7 +518,7 @@ fn the_edges_of_a_turned_clip_are_smoothed() {
     let (sin, cos) = 0.3f32.sin_cos();
     let turn = Transform([cos, sin, -sin, cos, 20.0, -10.0]);
     for clip in [inset(0.0), inset(8.0), diamond] {
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         rect(&mut page, 0.0, 0.0, 100.0, 100.0, BLUE);
         let mut effects = GroupEffects::default();
         effects.clip = Some(clip);
@@ -544,7 +544,7 @@ fn the_edges_of_a_turned_clip_are_smoothed() {
 
 #[test]
 fn layers_out_of_a_window_are_counted_as_on_the_page() {
-    let mut page = Page::new(200.0, 200.0);
+    let mut page = Page::new((200.0, 200.0));
     rect(&mut page, 10.0, 10.0, 40.0, 40.0, RED);
     rect(&mut page, 120.0, 120.0, 40.0, 40.0, BLUE);
     let mut deepest = GroupEffects::default();

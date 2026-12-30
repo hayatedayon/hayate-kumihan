@@ -101,7 +101,7 @@ fn check_page(name: &str, index: usize, page: &Page, problems: &mut Vec<String>)
             } else {
                 (cell.x + cell.width * part, y)
             };
-            let Some(position) = page.position_at_point(px, py) else {
+            let Some(position) = page.position_at_point((px, py)) else {
                 continue;
             };
             let offset = position.char_offset;
@@ -118,7 +118,7 @@ fn check_page(name: &str, index: usize, page: &Page, problems: &mut Vec<String>)
                         && (c.y..=c.y + c.height).contains(&center.1)
                 })
                 .count();
-            let again = page.position_at_point(center.0, center.1);
+            let again = page.position_at_point(center);
             if cells_there < 2 && again != Some(position) {
                 problems.push(format!(
                     "{at}: 字 {:?} の位置 {offset:?} が、キャレット {caret:?} からは {again:?}",

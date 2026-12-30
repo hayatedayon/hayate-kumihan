@@ -505,7 +505,7 @@ mod tests {
             page.has_text(),
             page.has_backdrop_filters(),
             page.images().collect::<Vec<_>>(),
-            page.position_at_point(40.0, 40.0),
+            page.position_at_point((40.0, 40.0)),
         )
     }
 

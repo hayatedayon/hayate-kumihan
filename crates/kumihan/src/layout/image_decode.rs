@@ -685,11 +685,11 @@ mod tests {
             assert_eq!((whole.width, whole.height), (width, height), "{name}");
             let held = ImageHandle::from_decoded(copy_of(&whole));
             for max in [(1, 1), (5, 4), (width, height)] {
-                let scaled = handle.decode_scaled(max.0, max.1).expect(name);
-                let expected = held.decode_scaled(max.0, max.1).expect(name);
+                let scaled = handle.decode_scaled((max.0, max.1)).expect(name);
+                let expected = held.decode_scaled((max.0, max.1)).expect(name);
                 assert!(scaled.data == expected.data, "scaled {name} {max:?}");
-                let halved = handle.decode_halved(max.0, max.1).expect(name);
-                let expected = held.decode_halved(max.0, max.1).expect(name);
+                let halved = handle.decode_halved((max.0, max.1)).expect(name);
+                let expected = held.decode_halved((max.0, max.1)).expect(name);
                 assert!(halved.data == expected.data, "halved {name} {max:?}");
             }
         }
@@ -785,11 +785,11 @@ mod tests {
                 let held = ImageHandle::from_decoded(copy_of(&whole));
                 for max in [(1, 1), (2, 3), (4, 4), (8, 9), (16, 100), (width, height)] {
                     assert_eq!(
-                        handle.decode_scaled(max.0, max.1).expect("scaled").data,
-                        held.decode_scaled(max.0, max.1).expect("scaled").data,
+                        handle.decode_scaled((max.0, max.1)).expect("scaled").data,
+                        held.decode_scaled((max.0, max.1)).expect("scaled").data,
                         "scaled {at} {width}x{height} {max:?}"
                     );
-                    let halved = handle.decode_halved(max.0, max.1).expect("halved");
+                    let halved = handle.decode_halved((max.0, max.1)).expect("halved");
                     let mut expected = Arc::clone(&whole);
                     while expected.width > max.0 || expected.height > max.1 {
                         expected = Arc::new(expected.halved().expect("half"));
@@ -1009,12 +1009,12 @@ mod tests {
             let rgba = DecodedImage::new(whole.width, whole.height, whole.to_rgba().into_owned());
             let held = ImageHandle::from_decoded(rgba.expect("pixels"));
             for max in [(1, 1), (5, 4), (16, 9), (100, 100)] {
-                let scaled = handle.decode_scaled(max.0, max.1).expect(&name);
-                let expected = held.decode_scaled(max.0, max.1).expect(&name);
+                let scaled = handle.decode_scaled((max.0, max.1)).expect(&name);
+                let expected = held.decode_scaled((max.0, max.1)).expect(&name);
                 assert!(scaled.format == PixelFormat::Gray8, "scaled {name} {max:?}");
                 assert!(*scaled.to_rgba() == expected.data, "scaled {name} {max:?}");
-                let halved = handle.decode_halved(max.0, max.1).expect(&name);
-                let expected = held.decode_halved(max.0, max.1).expect(&name);
+                let halved = handle.decode_halved((max.0, max.1)).expect(&name);
+                let expected = held.decode_halved((max.0, max.1)).expect(&name);
                 assert!(halved.format == PixelFormat::Gray8, "halved {name} {max:?}");
                 assert!(*halved.to_rgba() == expected.data, "halved {name} {max:?}");
             }

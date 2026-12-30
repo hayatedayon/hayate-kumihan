@@ -4,7 +4,7 @@ use hayate_kumihan::{Color, Item, Page, Rect, RectPlacement};
 
 #[test]
 fn a_copy_of_a_highlight_is_an_ordinary_rectangle() {
-    let mut first = Page::new(100.0, 100.0);
+    let mut first = Page::new((100.0, 100.0));
     first.insert_behind_text(vec![RectPlacement::new(
         Rect::new(10.0, 10.0, 20.0, 20.0),
         Color::rgb(255, 230, 0),
@@ -13,7 +13,7 @@ fn a_copy_of_a_highlight_is_an_ordinary_rectangle() {
         panic!("the highlight is a rectangle");
     };
 
-    let mut second = Page::new(100.0, 100.0);
+    let mut second = Page::new((100.0, 100.0));
     second.push_rect(highlight.to_placement());
     second.clear_highlights();
     assert_eq!(second.items().count(), 1);

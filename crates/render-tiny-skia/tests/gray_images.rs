@@ -75,7 +75,7 @@ fn a_placed_gray_image_draws_as_the_same_picture_in_colour() {
             for rendering in [ImageRendering::Auto, ImageRendering::Pixelated] {
                 for scale in [0.5, 1.0, 2.0] {
                     let drawn = |image: &ImageHandle| {
-                        let mut page = Page::new(200.0, 160.0);
+                        let mut page = Page::new((200.0, 160.0));
                         page.push_image(
                             ImagePlacement::new(rect, image.clone())
                                 .with_image_rendering(rendering),
@@ -125,7 +125,7 @@ fn forms(width: u32, height: u32) -> [(&'static str, [Vec<u8>; 2]); 3] {
 /// A page with `image` in two boxes, the second with a mask of the same
 /// picture that reaches past its box.
 fn page_of(image: &ImageHandle) -> Page {
-    let mut page = Page::new(200.0, 120.0);
+    let mut page = Page::new((200.0, 120.0));
     page.push_image(ImagePlacement::new(
         Rect::new(2.0, 3.0, 67.0, 45.0),
         image.clone(),

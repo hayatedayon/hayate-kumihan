@@ -495,7 +495,7 @@ mod tests {
             edges: edges.into(),
             edge_starts: Box::new([0]),
         };
-        let mut layer = Page::new(WIDTH, HEIGHT);
+        let mut layer = Page::new((WIDTH, HEIGHT));
         layer.vertical = vertical;
         layer.char_end = page.char_end;
         layer.add_text_layer(Arc::new(map), Rect::new(0.0, 0.0, WIDTH, HEIGHT), 0);
@@ -546,13 +546,13 @@ mod tests {
             }
             for (x, y) in points {
                 assert_eq!(
-                    layer.position_at_point(x, y),
-                    glyphs.position_at_point(x, y),
+                    layer.position_at_point((x, y)),
+                    glyphs.position_at_point((x, y)),
                     "{vertical} ({x}, {y})"
                 );
                 assert_eq!(
-                    layer.char_at_point(x, y),
-                    glyphs.char_at_point(x, y),
+                    layer.char_at_point((x, y)),
+                    glyphs.char_at_point((x, y)),
                     "{vertical} ({x}, {y})"
                 );
             }
@@ -613,7 +613,7 @@ mod tests {
                     assert!(near(a, b), "{turn:?} {at}: {a:?} {b:?}");
                     // 字の枠の中の点は、その字を指す。
                     let centre = (a.x + a.width / 2.0, a.y + a.height / 2.0);
-                    let found = turned.char_at_point(centre.0, centre.1).unwrap();
+                    let found = turned.char_at_point((centre.0, centre.1)).unwrap();
                     assert_eq!(found.range().start().get(), at, "{turn:?}");
                 }
             }
@@ -640,11 +640,11 @@ mod tests {
             edges: vec![(UNIT / 2.0) as u16, (UNIT / 2.0) as u16, UNIT as u16].into(),
             edge_starts: Box::new([0]),
         };
-        let mut page = Page::new(WIDTH, HEIGHT);
+        let mut page = Page::new((WIDTH, HEIGHT));
         page.char_end = CharOffset::new(3);
         page.add_text_layer(Arc::new(map), Rect::new(0.0, 0.0, WIDTH, HEIGHT), 0);
         for x in 0..220 {
-            let hit = page.char_at_point(x as f32, 10.0);
+            let hit = page.char_at_point((x as f32, 10.0));
             assert_ne!(hit.map(|r| r.range().start().get()), Some(1), "{x}");
         }
     }

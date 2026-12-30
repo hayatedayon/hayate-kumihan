@@ -46,7 +46,7 @@ pub fn run(args: &Args) -> Result<()> {
     let (Some(from), Some(to)) = (ends.get(ends.len() / 4), ends.get(ends.len() / 2)) else {
         return Ok(());
     };
-    let at = |x: f32, y: f32| page.position_at_point(x, y);
+    let at = |x: f32, y: f32| page.position_at_point((x, y));
     let (Some(a), Some(b)) = (
         at(from.x + 1.0, from.y + from.height / 2.0),
         at(to.x + to.width - 1.0, to.y + to.height / 2.0),

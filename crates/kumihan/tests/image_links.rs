@@ -107,7 +107,7 @@ fn assert_every_image_is_linked(label: &str, pages: &[Page], images: usize) {
                 "{label}: no link area {r:?}, got {:?}",
                 page.links()
             );
-            let hit = page.link_at_point(r.x + r.width / 2.0, r.y + r.height / 2.0);
+            let hit = page.link_at_point((r.x + r.width / 2.0, r.y + r.height / 2.0));
             assert_eq!(
                 hit.map(|l| l.target().href()),
                 Some(TARGET),
@@ -230,7 +230,8 @@ fn an_image_in_another_link_is_not_covered_by_the_link_around_it() {
     for vertical in [false, true] {
         let pages = lay(&body, vertical);
         let image = pages[0].images().next().unwrap().rect();
-        let hit = pages[0].link_at_point(image.x + image.width / 2.0, image.y + image.height / 2.0);
+        let hit =
+            pages[0].link_at_point((image.x + image.width / 2.0, image.y + image.height / 2.0));
         assert_eq!(hit.map(|l| l.target().href()), Some(TARGET));
     }
 }
@@ -425,7 +426,7 @@ fn a_link_in_an_inline_svg_wins_over_the_link_around_the_svg() {
     let image = pages[0].images().next().unwrap().rect();
     let at = |x: f32, y: f32| {
         pages[0]
-            .link_at_point(image.x + x * image.width, image.y + y * image.height)
+            .link_at_point((image.x + x * image.width, image.y + y * image.height))
             .map(|l| l.target().href())
     };
     assert_eq!(at(0.4, 0.3), Some(TARGET));
@@ -441,7 +442,7 @@ fn text_in_a_link_of_an_inline_svg_is_an_area() {
         let image = pages[0].images().next().unwrap().rect();
         let at = |x: f32, y: f32| {
             pages[0]
-                .link_at_point(image.x + x * image.width, image.y + y * image.height)
+                .link_at_point((image.x + x * image.width, image.y + y * image.height))
                 .map(|l| l.target().href().to_string())
         };
         (pages[0].links().len(), at(0.3, 0.45), at(0.9, 0.9))
@@ -465,7 +466,7 @@ fn text_in_a_link_of_an_inline_svg_is_an_area() {
 /// 絵の中の点（割合）を押したときの行き先。
 #[cfg(feature = "svg")]
 fn at_part(page: &Page, image: Rect, x: f32, y: f32) -> Option<&str> {
-    page.link_at_point(image.x + x * image.width, image.y + y * image.height)
+    page.link_at_point((image.x + x * image.width, image.y + y * image.height))
         .map(|l| l.target().href())
 }
 

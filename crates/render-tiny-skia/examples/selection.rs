@@ -18,9 +18,9 @@ pub fn run(args: &Args) -> Result<()> {
     let line = page.lines().get(page.lines().len() / 2);
     let at = line.ok_or("the page has no line")?.text_rect();
     let (x, y) = (at.x + at.width / 2.0, at.y + at.height / 2.0);
-    let line = page.line_at_point(x, y).ok_or("no line here")?;
+    let line = page.line_at_point((x, y)).ok_or("no line here")?;
     println!("line: {}", session.book().text_in(line.range())?);
-    let position = page.position_at_point(x, y).ok_or("no character here")?;
+    let position = page.position_at_point((x, y)).ok_or("no character here")?;
 
     // 長押しは語、もう 1 度の長押しは文を選ぶ。
     let word = session.book().word_range_at(position)?.ok_or("no word")?;

@@ -468,7 +468,7 @@ fn a_page_longer_than_a_pixmap_is_drawn_in_windows() {
 #[test]
 fn sizes_that_cannot_be_drawn_are_errors() {
     let mut renderer = Renderer::new();
-    let page = Page::new(100.0, 100.0);
+    let page = Page::new((100.0, 100.0));
     let kind = |renderer: &mut Renderer, page: &Page, options: RenderOptions| {
         renderer
             .render(page, &options)
@@ -509,7 +509,7 @@ fn sizes_that_cannot_be_drawn_are_errors() {
     assert_eq!(
         kind(
             &mut renderer,
-            &Page::new(f32::NAN, 10.0),
+            &Page::new((f32::NAN, 10.0)),
             RenderOptions::new(1.0)
         ),
         Err(ErrorKind::InvalidInput)
@@ -518,7 +518,7 @@ fn sizes_that_cannot_be_drawn_are_errors() {
         assert_eq!(
             kind(
                 &mut renderer,
-                &Page::new(side, 10.0),
+                &Page::new((side, 10.0)),
                 RenderOptions::new(1.0)
             ),
             Err(ErrorKind::LimitExceeded),
@@ -526,7 +526,7 @@ fn sizes_that_cannot_be_drawn_are_errors() {
         );
     }
     // Items with sizes that are not numbers, or past any page.
-    let mut odd = Page::new(100.0, 100.0);
+    let mut odd = Page::new((100.0, 100.0));
     for v in [
         f32::NAN,
         f32::INFINITY,
@@ -586,7 +586,7 @@ fn a_page_is_drawn_after_its_engine_is_dropped() {
     assert!(after.report().is_clean());
     assert_eq!(after.report().items_skipped(), 0);
     assert_eq!(before.into_pixmap(), after.into_pixmap());
-    assert!(Page::new(10.0, 10.0).fonts().is_none());
+    assert!(Page::new((10.0, 10.0)).fonts().is_none());
 }
 
 /// Every glyph, rectangle and image of `items`, one at a time, as its debug

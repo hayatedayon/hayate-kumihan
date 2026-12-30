@@ -73,17 +73,17 @@ fn a_raster_image_gives_its_file_and_shrinks_with_its_ratio() {
     assert_eq!(encoded.media_type, "image/png");
     assert_eq!(encoded.exif_orientation, 1);
 
-    let small = image.decode_scaled(10, 10).unwrap();
+    let small = image.decode_scaled((10, 10)).unwrap();
     assert_eq!(size(&small), (10, 5));
     assert_eq!(&small.to_rgba()[..4], [200, 100, 50, 255]);
-    assert_eq!(size(&image.decode_scaled(100, 4).unwrap()), (8, 4));
+    assert_eq!(size(&image.decode_scaled((100, 4)).unwrap()), (8, 4));
     // An image that fits is not enlarged, and a side never goes to 0.
-    assert_eq!(size(&image.decode_scaled(100, 100).unwrap()), (40, 20));
-    assert_eq!(size(&image.decode_scaled(1, 100).unwrap()), (1, 1));
+    assert_eq!(size(&image.decode_scaled((100, 100)).unwrap()), (40, 20));
+    assert_eq!(size(&image.decode_scaled((1, 100)).unwrap()), (1, 1));
     for (width, height) in [(0, 5), (5, 0)] {
-        let error = image.decode_scaled(width, height).unwrap_err();
+        let error = image.decode_scaled((width, height)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        let error = image.decode_at(width, height).unwrap_err();
+        let error = image.decode_at((width, height)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }
@@ -95,7 +95,7 @@ fn a_turned_file_says_how_it_is_turned() {
     let encoded = image.encoded().unwrap().unwrap();
     assert_eq!(encoded.media_type, "image/jpeg");
     assert_eq!(encoded.exif_orientation, 6);
-    assert_eq!(size(&image.decode_scaled(4, 4).unwrap()), (2, 4));
+    assert_eq!(size(&image.decode_scaled((4, 4)).unwrap()), (2, 4));
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn a_handle_made_from_pixels_has_no_file_but_shrinks() {
     let pixels = DecodedImage::new(4, 4, [60, 40, 20, 128].repeat(16)).unwrap();
     let image = ImageHandle::from_decoded(pixels);
     assert!(image.encoded().unwrap().is_none());
-    let small = image.decode_scaled(2, 2).unwrap();
+    let small = image.decode_scaled((2, 2)).unwrap();
     assert_eq!(size(&small), (2, 2));
     assert_eq!(&small.to_rgba()[..4], [60, 40, 20, 128]);
 }
@@ -123,7 +123,7 @@ fn an_svg_gives_its_text_and_is_drawn_at_the_smaller_size() {
     let encoded = images[0].encoded().unwrap().unwrap();
     assert_eq!(&*encoded.bytes, file.as_bytes());
     assert_eq!(encoded.media_type, "image/svg+xml");
-    let small = images[0].decode_scaled(20, 20).unwrap();
+    let small = images[0].decode_scaled((20, 20)).unwrap();
     assert_eq!(size(&small), (20, 10));
     assert_eq!(&small.to_rgba()[..4], [255, 0, 0, 255]);
 

@@ -1182,7 +1182,7 @@ mod tests {
     }
 
     fn render(size: (f32, f32), placed: Vec<ImagePlacement>) -> tiny_skia::Pixmap {
-        let mut page = Page::new(size.0, size.1);
+        let mut page = Page::new((size.0, size.1));
         for image in placed {
             page.push_image(image);
         }
@@ -1416,7 +1416,7 @@ mod tests {
     #[test]
     fn a_mask_drawn_at_another_size_is_mixed_like_an_image() {
         let masked = |mask: ImageHandle, width: f32| {
-            let mut page = Page::new(width, width);
+            let mut page = Page::new((width, width));
             let mut rect = hayate_kumihan::RectPlacement::new(
                 Rect::new(0.0, 0.0, width, width),
                 hayate_kumihan::Color::rgb(255, 0, 0),

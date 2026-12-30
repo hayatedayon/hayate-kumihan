@@ -102,7 +102,7 @@ fn a_drawing_that_paints_over_itself_is_drawn_smaller_not_refused() {
         pixels.width()
     );
     // 出来上がりの画素と中身の解析を除けば、1 枚は予算 1 つ分に収まる。
-    assert!(image.decode_cost(1000, 1000) < (512 + 80) << 20);
+    assert!(image.decode_cost((1000, 1000)) < (512 + 80) << 20);
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn a_size_of_another_ratio_is_held_to_the_same_least_area() {
     let intrinsic = image.decode().unwrap();
     let most = u64::from(intrinsic.width()) * u64::from(intrinsic.height());
     // 幅を 4 倍、高さを 4 分の 1 にしても、塗る面積は増えない。
-    let wide = image.decode_at(4000, 250).unwrap();
+    let wide = image.decode_at((4000, 250)).unwrap();
     let area = u64::from(wide.width()) * u64::from(wide.height());
     assert!(area <= most.max(1_000 * 1_000 / 16), "{area} {most}");
 }

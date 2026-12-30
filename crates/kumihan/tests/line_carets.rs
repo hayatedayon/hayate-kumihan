@@ -62,7 +62,7 @@ fn a_caret_stands_on_each_blank_line() {
                 }
                 // 行の中のどこを指しても、その空行の位置。
                 let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-                assert_eq!(page.position_at_point(x, y), Some(at(offset)));
+                assert_eq!(page.position_at_point((x, y)), Some(at(offset)));
             }
         }
     }
@@ -111,9 +111,9 @@ fn line_at_point_gives_the_line_drawn_on_top() {
     for rect in [top, under] {
         assert!(rect.y <= y && y < rect.y + rect.height, "重なる");
     }
-    let hit = page.line_at_point(top.x + 1.0, y).unwrap();
+    let hit = page.line_at_point((top.x + 1.0, y)).unwrap();
     assert_eq!(hit, &lines[0]);
-    let position = page.position_at_point(top.x + 1.0, y).unwrap();
+    let position = page.position_at_point((top.x + 1.0, y)).unwrap();
     assert_eq!(page.line_of(position), Some(hit));
 }
 
@@ -173,7 +173,7 @@ fn a_blank_line_outside_the_range_of_its_page_takes_no_position() {
             // 範囲の外の空行を指しても、空行を作った改行の位置は返らない。
             for (n, line) in lines.iter().enumerate().filter(|(n, _)| *n != text) {
                 let r = line.rect();
-                let hit = page.position_at_point(r.x + r.width / 2.0, r.y + r.height / 2.0);
+                let hit = page.position_at_point((r.x + r.width / 2.0, r.y + r.height / 2.0));
                 assert!(
                     hit.is_none_or(|p| (first..=end).contains(&p.char_offset.get())),
                     "{context} 行 {n}"
@@ -224,7 +224,11 @@ fn a_blank_line_between_joined_pages_takes_a_caret() {
                     assert_eq!((caret.y, caret.height), (rect.y, rect.height), "{context}");
                 }
                 let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-                assert_eq!(page.position_at_point(x, y), Some(at(offset)), "{context}");
+                assert_eq!(
+                    page.position_at_point((x, y)),
+                    Some(at(offset)),
+                    "{context}"
+                );
             }
         }
     }
@@ -260,7 +264,7 @@ fn a_blank_line_of_a_kept_newline_takes_a_caret_on_the_line() {
                         assert_eq!((caret.y, caret.height), (rect.y, rect.height), "{context}");
                     }
                     let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-                    assert_eq!(page.position_at_point(x, y), Some(next), "{context}");
+                    assert_eq!(page.position_at_point((x, y)), Some(next), "{context}");
                 }
             }
         }
@@ -284,7 +288,7 @@ fn consecutive_blank_lines_of_a_pre_take_their_own_positions() {
             assert_eq!(page.caret_rect_on(line, at(offset)), Some(caret));
             let rect = line.rect();
             let (x, y) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-            assert_eq!(page.position_at_point(x, y), Some(at(offset)));
+            assert_eq!(page.position_at_point((x, y)), Some(at(offset)));
         }
     }
 }

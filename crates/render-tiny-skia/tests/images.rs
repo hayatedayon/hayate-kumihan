@@ -633,7 +633,7 @@ fn the_cost_of_an_svg_counts_its_text_its_shapes_and_its_dashes() {
     let cost = |body: &str| {
         let (image, warnings) = lay_out_svg(&svg_with(body));
         assert_eq!(warnings, 0, "{body:.60}");
-        image.expect("the SVG is placed").decode_cost(16, 16)
+        image.expect("the SVG is placed").decode_cost((16, 16))
     };
     // 1,000 letters: 12 KiB each, and not only the 16 bytes a byte of the file.
     let text = format!("<text y='20' font-size='4'>{}</text>", "a".repeat(1000));
@@ -1259,7 +1259,7 @@ fn drawing_one_page_of_a_spread_again_keeps_the_other() {
 
 #[test]
 fn pages_without_preloaded_images_stay_protected_only_up_to_half() {
-    let none = Page::new(10.0, 10.0);
+    let none = Page::new((10.0, 10.0));
     let mut renderer = one_at_a_time(4);
     let at = RenderOptions::new(1.0);
     assert!(renderer.plan_preload(&none, &at).unwrap().is_empty());

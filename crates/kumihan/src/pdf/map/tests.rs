@@ -588,9 +588,9 @@ fn a_scanned_page_answers_over_its_picture() {
     let at = |offset| BookPosition::new(0, CharOffset::new(offset));
     let cell = page.rects_for_range(BookRange::new(at(0), at(1)))[0];
     let point = (cell.x + cell.width * 0.2, cell.y + cell.height / 2.0);
-    let hit = page.char_at_point(point.0, point.1).unwrap();
+    let hit = page.char_at_point((point.0, point.1)).unwrap();
     assert_eq!(hit.range().start().get(), 0, "{cell:?}");
-    assert_eq!(page.position_at_point(point.0, point.1), Some(at(0)));
+    assert_eq!(page.position_at_point((point.0, point.1)), Some(at(0)));
 }
 
 /// 字を組む口の絵のページでも、検索・点・CFI・読み上げの位置が絵の上の字に重なる。
@@ -620,7 +620,7 @@ fn positions_of_a_scanned_page_make_the_round_trip() {
     assert!((cell.x - 50.0).abs() < 0.5, "{cell:?}");
     assert!((cell.width - 25.0).abs() < 0.5, "{cell:?}");
     let start = page
-        .position_at_point(cell.x + 1.0, cell.y + cell.height / 2.0)
+        .position_at_point((cell.x + 1.0, cell.y + cell.height / 2.0))
         .unwrap();
     assert_eq!(start, range.start());
     let cfi = book.cfi_for_position(start).unwrap().unwrap();
@@ -677,7 +677,7 @@ fn a_spread_of_two_scans_keeps_its_chapters_apart() {
         assert_eq!(rects.len(), 1, "{word}: {rects:?}");
         let cell = rects[0];
         let found = page
-            .position_at_point(cell.x + 1.0, cell.y + cell.height / 2.0)
+            .position_at_point((cell.x + 1.0, cell.y + cell.height / 2.0))
             .unwrap();
         assert_eq!((found.chapter_index, found.char_offset.get()), (chapter, 0));
         lefts.push(cell.x);
@@ -824,7 +824,7 @@ fn positions_follow_the_page_when_it_is_moved_or_scaled() {
     assert!(near(scaled.x, moved.x * 2.0 + 1.0) && near(scaled.width, moved.width * 2.0));
     assert!(near(scaled.y, moved.y * 2.0 + 3.0) && near(scaled.height, moved.height * 2.0));
     let point = (scaled.x + 1.0, scaled.y + scaled.height / 2.0);
-    assert_eq!(page.position_at_point(point.0, point.1), Some(at(0)));
+    assert_eq!(page.position_at_point((point.0, point.1)), Some(at(0)));
 }
 
 /// 続きが多いページでも、範囲とキャレットは、途中の続きから読んで同じ字を答える。
@@ -862,7 +862,7 @@ fn ranges_and_carets_are_read_from_the_middle_of_many_runs() {
             continue;
         }
         let point = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
-        let hit = page.char_at_point(point.0, point.1).unwrap();
+        let hit = page.char_at_point((point.0, point.1)).unwrap();
         assert_eq!(hit.range().start().get(), offset);
         let caret = page.caret_rect(at(offset)).unwrap();
         assert!(

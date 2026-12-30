@@ -475,7 +475,7 @@ fn line_boxes_of_a_paragraph_meet_without_overlapping() {
     for line in lines {
         let r = line.rect();
         let hit = pages[0]
-            .line_at_point(r.x + 1.0, r.y + r.height / 2.0)
+            .line_at_point((r.x + 1.0, r.y + r.height / 2.0))
             .unwrap();
         assert_eq!(hit.rect(), r);
     }

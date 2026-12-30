@@ -1007,7 +1007,7 @@ mod tests {
     use crate::display::Page;
 
     fn page(chapter_index: usize, start: usize, end: usize) -> Page {
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         page.chapter_index = chapter_index;
         page.char_start = CharOffset::new(start);
         page.char_end = CharOffset::new(end);

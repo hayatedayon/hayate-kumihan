@@ -220,7 +220,7 @@ fn a_turned_page_says_which_way_it_runs() {
         PageFlow::VERTICAL_LR,
         PageFlow::SIDEWAYS_LR,
     ] {
-        assert_eq!(Page::new(10.0, 20.0).with_flow(flow).flow(), flow);
+        assert_eq!(Page::new((10.0, 20.0)).with_flow(flow).flow(), flow);
     }
 }
 
@@ -289,14 +289,14 @@ fn assert_turns_with_the_page(original: &Page, turn: PageTurn) {
             let point = (cell.x + cell.width * fx, cell.y + cell.height * fy);
             let there = moved(turn, point, original);
             assert_eq!(
-                original.position_at_point(point.0, point.1),
-                turned.position_at_point(there.0, there.1),
+                original.position_at_point((point.0, point.1)),
+                turned.position_at_point((there.0, there.1)),
                 "{turn:?} {:?} {point:?}",
                 g.source_char()
             );
             assert_eq!(
-                original.char_at_point(point.0, point.1),
-                turned.char_at_point(there.0, there.1),
+                original.char_at_point((point.0, point.1)),
+                turned.char_at_point((there.0, there.1)),
                 "{turn:?} {point:?}"
             );
         }
@@ -384,13 +384,13 @@ fn the_letters_of_a_ligature_turn_with_the_page() {
             );
             let there = moved(turn, point, &original);
             assert_eq!(
-                original.char_at_point(point.0, point.1),
-                turned.char_at_point(there.0, there.1),
+                original.char_at_point((point.0, point.1)),
+                turned.char_at_point((there.0, there.1)),
                 "{turn:?} {point:?}"
             );
             assert_eq!(
-                original.position_at_point(point.0, point.1),
-                turned.position_at_point(there.0, there.1),
+                original.position_at_point((point.0, point.1)),
+                turned.position_at_point((there.0, there.1)),
                 "{turn:?} {point:?}"
             );
         }

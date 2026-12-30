@@ -2069,7 +2069,7 @@ impl BookSession {
             .unwrap_or_default();
         if pages.is_empty() {
             // 本の CSS を読み直さない（組版が落ちた原因かもしれない）ので、設定の余白だけにする。
-            let mut blank = Page::new(settings.page_width, settings.page_height);
+            let mut blank = Page::new((settings.page_width, settings.page_height));
             blank.content = layout::content_rect_of_settings(settings, book.is_vertical());
             pages.push(blank);
         }

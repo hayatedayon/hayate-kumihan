@@ -287,7 +287,7 @@ fn the_with_methods_take_a_value_or_none_for_what_can_be_left_unset() {
     let options = options.with_max_chapters(None).with_password(None);
     assert_eq!((options.max_chapters, options.password), (None, None));
 
-    let page = Page::new(10.0, 10.0).with_background(Color::BLACK);
+    let page = Page::new((10.0, 10.0)).with_background(Color::BLACK);
     assert_eq!(page.background(), Some(Color::BLACK));
     assert_eq!(page.with_background(None).background(), None);
 }

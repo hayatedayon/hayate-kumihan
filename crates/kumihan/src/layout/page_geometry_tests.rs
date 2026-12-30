@@ -168,7 +168,7 @@ fn the_content_rectangle_moves_with_the_page() {
     page.translate(5.0, -5.0);
     assert_eq!(page.content_rect(), Rect::new(45.0, 5.0, 540.0, 860.0));
     assert_eq!(
-        Page::new(100.0, 200.0).content_rect(),
+        Page::new((100.0, 200.0)).content_rect(),
         Rect::new(0.0, 0.0, 100.0, 200.0)
     );
     let scroll = session

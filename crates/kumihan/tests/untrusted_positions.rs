@@ -250,7 +250,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = call!(
                 seen,
                 "A11yTree.node_at_point",
-                tree.node_at_point(page, n as f32, -(n as f32))
+                tree.node_at_point(page, (n as f32, -(n as f32)))
             );
         }
         let _ = call!(
@@ -791,10 +791,10 @@ fn points_and_fractions_of_any_value_are_taken_without_panicking() {
         let _ = book.position_at_fraction_with(x, NonLinear::InFlow, &Default::default());
         for y in numbers {
             for page in &pages {
-                let _ = page.position_at_point(x, y);
-                let _ = page.char_at_point(x, y);
-                let _ = page.link_at_point(x, y);
-                let _ = page.line_at_point(x, y);
+                let _ = page.position_at_point((x, y));
+                let _ = page.char_at_point((x, y));
+                let _ = page.link_at_point((x, y));
+                let _ = page.line_at_point((x, y));
             }
         }
     }

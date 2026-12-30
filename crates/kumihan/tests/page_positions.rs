@@ -92,12 +92,12 @@ fn assert_marks_give_their_base(pages: &[Page], marks: &str, base: &str) -> usiz
             }
             let (x, y) = center(g);
             assert_eq!(
-                page.char_at_point(x, y),
+                page.char_at_point((x, y)),
                 Some(expected),
                 "{}",
                 g.source_char()
             );
-            let at = page.position_at_point(x, y).unwrap();
+            let at = page.position_at_point((x, y)).unwrap();
             assert!(
                 at >= expected.start() && at <= expected.end(),
                 "{}: {at:?} not in {expected:?}",
@@ -164,7 +164,7 @@ fn a_point_on_an_emphasis_mark_gives_the_character_it_marks() {
             .filter(|g| g.role() == GlyphRole::Annotation)
             .map(|g| {
                 let (x, y) = center(g);
-                page.char_at_point(x, y).unwrap()
+                page.char_at_point((x, y)).unwrap()
             })
             .collect();
         assert_eq!(
@@ -211,7 +211,7 @@ fn the_gap_between_the_letters_of_a_spread_reading_is_part_of_it() {
             .collect();
         let ((ax, ay), (bx, by)) = (center(marks[0]), center(marks[1]));
         assert_eq!(
-            page.char_at_point((ax + bx) / 2.0, (ay + by) / 2.0),
+            page.char_at_point(((ax + bx) / 2.0, (ay + by) / 2.0)),
             Some(base_range(std::slice::from_ref(page), "大丈夫")),
         );
     }
@@ -227,7 +227,7 @@ fn warichu_is_body_text_under_a_point() {
         for g in glyphs(page) {
             let (x, y) = center(g);
             assert_eq!(
-                page.char_at_point(x, y),
+                page.char_at_point((x, y)),
                 Some(ChapterRange::new(0, g.text_range()))
             );
         }
@@ -244,7 +244,7 @@ fn a_point_on_the_reading_of_a_link_is_on_the_link() {
         let mut seen = 0;
         for g in glyphs(page).filter(|g| g.role() == GlyphRole::Annotation) {
             let (x, y) = center(g);
-            assert!(page.link_at_point(x, y).is_some(), "{}", g.source_char());
+            assert!(page.link_at_point((x, y)).is_some(), "{}", g.source_char());
             seen += 1;
         }
         assert_eq!(seen, 2);
@@ -259,7 +259,7 @@ fn a_point_on_the_reading_of_a_link_is_on_the_link() {
             let (x, y) = center(g);
             let linked = g.source_char() != 'か' && g.source_char() != 'わ';
             assert_eq!(
-                page.link_at_point(x, y).is_some(),
+                page.link_at_point((x, y)).is_some(),
                 linked,
                 "{}",
                 g.source_char()
@@ -299,7 +299,7 @@ fn a_cluster_drawn_with_two_glyphs_stays_on_one_line_and_is_one_range() {
                     continue;
                 }
                 let (x, y) = center(g);
-                assert_eq!(page.char_at_point(x, y), Some(both), "{before}");
+                assert_eq!(page.char_at_point((x, y)), Some(both), "{before}");
             }
         }
     }
@@ -319,7 +319,7 @@ fn a_point_on_a_glyph_gives_its_character_and_the_caret_beside_it() {
                 continue;
             }
             let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
-            let found = page.char_at_point(x, y);
+            let found = page.char_at_point((x, y));
             if g.role() == GlyphRole::Base {
                 assert_eq!(
                     found,
@@ -333,7 +333,7 @@ fn a_point_on_a_glyph_gives_its_character_and_the_caret_beside_it() {
                     (cell.x + cell.width / 4.0, y)
                 };
                 assert_eq!(
-                    page.position_at_point(qx, qy),
+                    page.position_at_point((qx, qy)),
                     Some(BookPosition::new(0, g.text_range().start()))
                 );
                 base += 1;
@@ -348,9 +348,9 @@ fn a_point_on_a_glyph_gives_its_character_and_the_caret_beside_it() {
         assert!(base >= 10, "{base}");
         assert!(annotations >= 5, "{annotations}");
         // 余白には字が無い。挿入位置は、いちばん近い字から決まる。
-        assert_eq!(page.char_at_point(1.0, 1.0), None);
-        assert!(page.position_at_point(1.0, 1.0).is_some());
-        assert_eq!(page.char_at_point(f32::NAN, f32::NAN), None);
+        assert_eq!(page.char_at_point((1.0, 1.0)), None);
+        assert!(page.position_at_point((1.0, 1.0)).is_some());
+        assert_eq!(page.char_at_point((f32::NAN, f32::NAN)), None);
     }
 }
 
@@ -382,7 +382,7 @@ fn a_point_on_a_ligature_gives_the_letter_under_it() {
         for (share, letter) in [(0.05, start), (0.95, end - 1)] {
             let range = TextRange::new(CharOffset::new(letter), CharOffset::new(letter + 1));
             assert_eq!(
-                page.char_at_point(cell.x + cell.width * share, cell.y + cell.height / 2.0),
+                page.char_at_point((cell.x + cell.width * share, cell.y + cell.height / 2.0)),
                 Some(ChapterRange::new(0, range))
             );
         }
@@ -411,7 +411,7 @@ fn a_glyph_of_a_turned_box_is_found_where_it_is_drawn() {
             let (lx, ly) = (cell.width / 2.0, cell.height / 2.0);
             let (x, y) = (cell.x + a * lx + c * ly + e, cell.y + b * lx + d * ly + f);
             assert_eq!(
-                page.char_at_point(x, y),
+                page.char_at_point((x, y)),
                 Some(ChapterRange::new(0, g.text_range())),
                 "{turn} {}",
                 g.source_char()
@@ -469,8 +469,8 @@ fn text_hidden_with_visibility_cannot_be_pointed_at() {
         let mut seen = 0;
         for g in glyphs(page).filter(|g| "隠れた".contains(g.source_char())) {
             let (x, y) = center(g);
-            assert_eq!(page.char_at_point(x, y), None, "{}", g.source_char());
-            let at = page.position_at_point(x, y).unwrap().char_offset;
+            assert_eq!(page.char_at_point((x, y)), None, "{}", g.source_char());
+            let at = page.position_at_point((x, y)).unwrap().char_offset;
             assert!(
                 at.get() <= hidden.start().get() || at.get() >= hidden.end().get(),
                 "{at:?}"
@@ -492,7 +492,7 @@ fn text_that_is_only_transparent_can_still_be_pointed_at() {
     for g in glyphs(page) {
         let (x, y) = center(g);
         assert_eq!(
-            page.char_at_point(x, y),
+            page.char_at_point((x, y)),
             Some(ChapterRange::new(0, g.text_range()))
         );
     }
@@ -508,8 +508,8 @@ fn the_two_point_lookups_choose_the_same_box_where_boxes_overlap() {
     )[0];
     for g in glyphs(page) {
         let (x, y) = center(g);
-        let found = page.char_at_point(x, y).unwrap();
-        let at = page.position_at_point(x, y).unwrap();
+        let found = page.char_at_point((x, y)).unwrap();
+        let at = page.position_at_point((x, y)).unwrap();
         assert!(at >= found.start() && at <= found.end(), "{at:?} {found:?}");
     }
 }
@@ -523,7 +523,7 @@ fn a_reading_of_hidden_text_cannot_be_pointed_at() {
     let mut seen = 0;
     for g in glyphs(page).filter(|g| "海うみ".contains(g.source_char())) {
         let (x, y) = center(g);
-        assert_eq!(page.char_at_point(x, y), None, "{}", g.source_char());
+        assert_eq!(page.char_at_point((x, y)), None, "{}", g.source_char());
         seen += 1;
     }
     assert_eq!(seen, 3);

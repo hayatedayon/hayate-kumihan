@@ -57,7 +57,7 @@ impl Canvas {
                 Item::Image(image) => {
                     let to = image.rect();
                     // Pictures far larger than the page are decoded smaller.
-                    let source = image.image().decode_scaled(width as u32, height as u32)?;
+                    let source = image.image().decode_scaled((width as u32, height as u32))?;
                     // The crop is in pixels of the image, and the pixels decoded
                     // can be fewer (a heavy SVG).
                     let fx = source.width() as f32 / image.image().width() as f32;
@@ -253,7 +253,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for link in page.links() {
         let area = link.rect();
         let (x, y) = (area.x + area.width / 2.0, area.y + area.height / 2.0);
-        if let Some(found) = page.link_at_point(x, y) {
+        if let Some(found) = page.link_at_point((x, y)) {
             println!("link at ({x:.0}, {y:.0}): {}", found.target().href());
         }
     }

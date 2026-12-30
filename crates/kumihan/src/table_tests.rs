@@ -2455,7 +2455,7 @@ fn a_split_row_keeps_its_images_formulas_and_links_on_the_page() {
                     }
                     DisplayItem::Glyph(g) if g.ch == '番' => {
                         let at = (g.x + g.cell_w / 2.0, g.y + g.cell_h / 2.0);
-                        assert!(page.link_at_point(at.0, at.1).is_some(), "{at:?}");
+                        assert!(page.link_at_point((at.0, at.1)).is_some(), "{at:?}");
                     }
                     _ => {}
                 }

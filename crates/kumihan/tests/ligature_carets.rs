@@ -119,9 +119,9 @@ fn points_on_a_ligature_give_the_position_and_the_letter_under_them() {
     // 部分の左半分は前の位置、右半分は後ろの位置。
     for (share, offset, letter) in [(0.1, 0, 0), (0.55, 1, 0), (0.7, 1, 1), (0.95, 2, 1)] {
         let x = across(g, share);
-        assert_eq!(page.position_at_point(x, y), Some(at(offset)), "{share}");
+        assert_eq!(page.position_at_point((x, y)), Some(at(offset)), "{share}");
         assert_eq!(
-            page.char_at_point(x, y),
+            page.char_at_point((x, y)),
             Some(range(letter, letter + 1)),
             "{share}"
         );
@@ -129,7 +129,7 @@ fn points_on_a_ligature_give_the_position_and_the_letter_under_them() {
     for offset in 0..=2 {
         let caret = page.caret_rect(at(offset)).unwrap();
         assert_eq!(
-            page.position_at_point(caret.x, caret.y + caret.height / 2.0),
+            page.position_at_point((caret.x, caret.y + caret.height / 2.0)),
             Some(at(offset))
         );
     }
@@ -191,8 +191,8 @@ fn a_right_to_left_ligature_is_split_from_the_right() {
             close(alef[0].x, across(g, 0.0)) && close(alef[0].x + alef[0].width, across(g, share))
         );
         let y = g.cell().y + g.cell().height / 2.0;
-        assert_eq!(page.char_at_point(across(g, 0.05), y), Some(range(2, 3)));
-        assert_eq!(page.char_at_point(across(g, 0.95), y), Some(range(0, 2)));
+        assert_eq!(page.char_at_point((across(g, 0.05), y)), Some(range(2, 3)));
+        assert_eq!(page.char_at_point((across(g, 0.95), y)), Some(range(0, 2)));
     }
 }
 
@@ -232,7 +232,7 @@ fn a_sideways_ligature_in_vertical_writing_is_split_downwards() {
     let split = cell.y + cell.height * 600.0 / 900.0;
     assert!(close(page.caret_rect(at(1)).unwrap().y, split));
     let x = cell.x + cell.width / 2.0;
-    assert_eq!(page.position_at_point(x, split - 1.0), Some(at(1)));
+    assert_eq!(page.position_at_point((x, split - 1.0)), Some(at(1)));
     let second: Vec<Rect> = page.rects_for_range(range(1, 2));
     assert!(
         close(second[0].y, split) && close(second[0].y + second[0].height, cell.y + cell.height)
@@ -316,17 +316,17 @@ fn the_same_ligature_of_different_letters_is_split_by_its_own_letters() {
             }
             let y = g.cell().y + g.cell().height / 2.0;
             assert_eq!(
-                page.char_at_point(across(g, 0.9), y),
+                page.char_at_point((across(g, 0.9), y)),
                 Some(lam),
                 "{context}"
             );
             assert_eq!(
-                page.char_at_point(across(g, 0.1), y),
+                page.char_at_point((across(g, 0.1), y)),
                 Some(alef),
                 "{context}"
             );
             assert_eq!(
-                page.position_at_point(split + 0.5, y),
+                page.position_at_point((split + 0.5, y)),
                 Some(at(start + cut)),
                 "{context}"
             );
@@ -358,7 +358,7 @@ fn a_ligature_after_its_mark_glyph_is_split() {
     assert!(close(caret_x(&page, 2), across(g, 600.0 / 900.0)));
     assert!(close(caret_x(&page, 3), across(g, 1.0)));
     let y = g.cell().y + g.cell().height / 2.0;
-    assert_eq!(page.char_at_point(across(g, 0.9), y), Some(range(2, 3)));
+    assert_eq!(page.char_at_point((across(g, 0.9), y)), Some(range(2, 3)));
 }
 
 /// 縦中横の字は行の向きに並ばないので、同じ合字が立てて置かれていても分けない。
@@ -384,7 +384,7 @@ fn a_tate_chu_yoko_ligature_is_not_split() {
     let rects = page.rects_for_range(range(3, 4));
     assert_eq!(rects, [combined]);
     let (x, y) = (combined.x + combined.width * 0.9, combined.y + 1.0);
-    assert_eq!(page.char_at_point(x, y), Some(range(2, 4)));
+    assert_eq!(page.char_at_point((x, y)), Some(range(2, 4)));
 }
 
 /// 左から右の字でも、字間の後ろの空きは右端の部分に入る。

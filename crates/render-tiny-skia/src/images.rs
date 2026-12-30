@@ -684,8 +684,8 @@ fn fingerprint(image: &ImageHandle) -> u64 {
 /// 展開に引く量。SVG は出来上がりの画素でなく、描く仕事の見積もりを引く。
 pub(crate) fn decode_cost(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
     match size {
-        Some((width, height)) => image.decode_cost(width, height),
-        None => image.decode_cost(image.width(), image.height()),
+        Some((width, height)) => image.decode_cost((width, height)),
+        None => image.decode_cost((image.width(), image.height())),
     }
 }
 
@@ -703,7 +703,7 @@ pub(crate) fn decode(
     cancel: Option<&CancelToken>,
 ) -> Result<Arc<DecodedImage>, ErrorKind> {
     match size {
-        Some((width, height)) if image.is_scalable() => image.decode_at(width, height),
+        Some((width, height)) if image.is_scalable() => image.decode_at((width, height)),
         // 最初の半分だけは、ファイルから読む所で作る（全部の大きさの RGBA を作らない）。残りの
         // 段は、取り消しを見ながら描画器で作る。復号は途中で止まらないので、前後で見る。
         Some(size) => {
@@ -715,7 +715,7 @@ pub(crate) fn decode(
                 image.height().div_ceil(2).max(size.1),
             );
             let pixels = image
-                .decode_halved(first.0, first.1)
+                .decode_halved((first.0, first.1))
                 .map_err(|error| error.kind())?;
             if stopped(cancel) {
                 return Err(ErrorKind::Cancelled);
@@ -910,7 +910,7 @@ mod tests {
         assert_eq!(cache.held, 1024);
         assert_eq!(bytes_of_size(&gray, Some((24, 24))), 576);
         // 復号の予算（仕事の量）は、形に関わらず画素の数の 4 倍。
-        assert_eq!(gray.decode_cost(32, 32), 4096);
+        assert_eq!(gray.decode_cost((32, 32)), 4096);
         // 2 枚で 8192。8191 では 2 枚目を復号しない。
         let mut cache = ImageCache::new(1024, 8191);
         cache.begin();

@@ -129,7 +129,7 @@ A11yTree | struct | {  ..private }
     .nodes_on:fn(self: &Self, page: &Page) -> impl Iterator
     .line_runs_on:fn(self: &Self, page: &Page, out: &mut Vec<A11yLineRun>)
     .bounds_of:fn(self: &Self, page: &Page, node: usize, out: &mut Vec<Rect>)
-    .node_at_point:fn(self: &Self, page: &Page, x: f32, y: f32) -> Option<A11yNode<'_>>
+    .node_at_point:fn<impl Into<Point>>(self: &Self, page: &Page, point: impl Into) -> Option<A11yNode<'_>>
     .chapter_index:fn(self: &Self) -> usize
     .len:fn(self: &Self) -> usize
     .root:fn(self: &Self) -> A11yNode<'_>
@@ -484,7 +484,7 @@ ClipCoord | struct | { value: f32, percent: bool }
 ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipCoord, bottom: ClipCoord, left: ClipCoord, radius: f32}, Circle{radius: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Ellipse{rx: ClipCoord, ry: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Polygon(Vec<(ClipCoord, ClipCoord)>), EvenOddPolygon(Vec<(ClipCoord, ClipCoord)>), PageRect{x: f32, y: f32, w: f32, h: f32} }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-    .contains:fn(self: &Self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool
+    .contains:fn<impl Into<Point>>(self: &Self, rect: Rect, point: impl Into) -> bool
 Color | struct | { r: u8, g: u8, b: u8, a: u8 }
     traits: Clone, Copy, Debug, Default, Eq, From, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -779,7 +779,7 @@ GlyphRun | struct | {  ..private }
 Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-    .sample:fn(self: &Self, fx: f32, fy: f32) -> Color
+    .sample:fn<impl Into<Point>>(self: &Self, at: impl Into) -> Color
 GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32, cy: f32, radius: f32}, Conic{cx: f32, cy: f32, from_deg: f32} }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -824,12 +824,12 @@ ImageHandle | struct | {  ..private }
     .holds_pixels:fn(self: &Self) -> bool
     .is_scalable:fn(self: &Self) -> bool
     .cache_key:fn(self: &Self) -> ImageId
-    .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
-    .decode_scaled:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
-    .decode_halved:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
+    .decode_at:fn<impl Into<Size<u32>>>(self: &Self, size: impl Into) -> Result<Arc<DecodedImage>>
+    .decode_scaled:fn<impl Into<Size<u32>>>(self: &Self, max: impl Into) -> Result<Arc<DecodedImage>>
+    .decode_halved:fn<impl Into<Size<u32>>>(self: &Self, max: impl Into) -> Result<Arc<DecodedImage>>
     .self_contained_svg:fn(self: &Self, cancel: &CancelToken) -> Result<Option<SelfContainedSvg>>
     .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
-    .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
+    .decode_cost:fn<impl Into<Size<u32>>>(self: &Self, size: impl Into) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 ImageId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -857,11 +857,11 @@ ImagePlacement | struct | {  ..private }
     .crop:fn(self: &Self) -> Option<Rect>
     .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-    .contains:fn(self: &Self, x: f32, y: f32) -> bool
+    .contains:fn<impl Into<Point>>(self: &Self, point: impl Into) -> bool
     .aspect_ratio:fn(self: &Self) -> f32
     .is_upscaled:fn(self: &Self) -> bool
-    .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
-    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> Size
+    .fit_scale:fn<impl Into<Size>>(self: &Self, max: impl Into) -> f32
+    .fit_size:fn<impl Into<Size>>(self: &Self, max: impl Into) -> Size
 ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1034,7 +1034,7 @@ OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchor: An
 Page | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
-    .new:fn(width: f32, height: f32) -> Self
+    .new:fn<impl Into<Size>>(size: impl Into) -> Self
     .width:fn(self: &Self) -> f32
     .height:fn(self: &Self) -> f32
     .content_rect:fn(self: &Self) -> Rect
@@ -1051,7 +1051,7 @@ Page | struct | {  ..private }
     .resume_position:fn(self: &Self) -> Option<BookPosition>
     .writing_mode:fn(self: &Self) -> WritingMode
     .flow:fn(self: &Self) -> PageFlow
-    .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>
+    .link_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<&LinkArea>
     .with_range:fn(self: Self, range: ChapterRange) -> Self
     .with_writing_mode:fn(self: Self, mode: WritingMode) -> Self
     .with_flow:fn(self: Self, flow: PageFlow) -> Self
@@ -1063,7 +1063,7 @@ Page | struct | {  ..private }
     .retain_items:fn<impl FnMut(Item<'_>) -> bool>(self: &mut Self, keep: impl FnMut)
     .ink_bounds:fn(self: &Self) -> Option<Rect>
     .lines:fn(self: &Self) -> &[LineBox]
-    .line_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LineBox>
+    .line_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<&LineBox>
     .line_of:fn(self: &Self, at: BookPosition) -> Option<&LineBox>
     .line_index_of:fn(self: &Self, at: BookPosition) -> Option<usize>
     .caret_rect:fn(self: &Self, at: BookPosition) -> Option<Rect>
@@ -1074,15 +1074,15 @@ Page | struct | {  ..private }
     .range_of:fn(self: &Self, glyph: Glyph<'_>) -> ChapterRange
     .ranges:fn(self: &Self) -> Vec<ChapterRange>
     .has_text:fn(self: &Self) -> bool
-    .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
-    .char_at_point:fn(self: &Self, x: f32, y: f32) -> Option<ChapterRange>
+    .position_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<BookPosition>
+    .char_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<ChapterRange>
     .rects_for_range:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Vec<Rect>
     .highlight_rects:fn<impl Into<BookRange>>(self: &Self, range: impl Into, color: Color) -> Vec<RectPlacement>
     .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .clear_highlights:fn(self: &mut Self)
     .images:fn(self: &Self) -> impl Iterator
-    .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
+    .image_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<&ImagePlacement>
 PageFlow | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1151,6 +1151,7 @@ PixelFormat | enum [non_exhaustive] | { Rgba8Premultiplied, Gray8 }
 Point | struct | { x: f32, y: f32 }
     traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .new:fn(x: f32, y: f32) -> Self
 PorterDuff | enum [non_exhaustive] | { Clear, Src, Dest, DestOver, SrcIn, DestIn, SrcOut, DestOut, SrcAtop, DestAtop, Xor, Plus }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1253,7 +1254,7 @@ Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inse
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 Size | struct | { width: T, height: T }
-    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    traits: Clone, Copy, Debug, Default, Eq, From, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .new:fn(width: T, height: T) -> Self
 SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool, include_aria_hidden: bool }
@@ -1458,7 +1459,7 @@ assist::A11yTree | struct | {  ..private }
     .nodes_on:fn(self: &Self, page: &Page) -> impl Iterator
     .line_runs_on:fn(self: &Self, page: &Page, out: &mut Vec<A11yLineRun>)
     .bounds_of:fn(self: &Self, page: &Page, node: usize, out: &mut Vec<Rect>)
-    .node_at_point:fn(self: &Self, page: &Page, x: f32, y: f32) -> Option<A11yNode<'_>>
+    .node_at_point:fn<impl Into<Point>>(self: &Self, page: &Page, point: impl Into) -> Option<A11yNode<'_>>
     .chapter_index:fn(self: &Self) -> usize
     .len:fn(self: &Self) -> usize
     .root:fn(self: &Self) -> A11yNode<'_>
@@ -1822,7 +1823,7 @@ display::ClipCoord | struct | { value: f32, percent: bool }
 display::ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipCoord, bottom: ClipCoord, left: ClipCoord, radius: f32}, Circle{radius: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Ellipse{rx: ClipCoord, ry: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Polygon(Vec<(ClipCoord, ClipCoord)>), EvenOddPolygon(Vec<(ClipCoord, ClipCoord)>), PageRect{x: f32, y: f32, w: f32, h: f32} }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-    .contains:fn(self: &Self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool
+    .contains:fn<impl Into<Point>>(self: &Self, rect: Rect, point: impl Into) -> bool
 display::DecodedImage | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
@@ -1899,7 +1900,7 @@ display::GlyphRun | struct | {  ..private }
 display::Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-    .sample:fn(self: &Self, fx: f32, fy: f32) -> Color
+    .sample:fn<impl Into<Point>>(self: &Self, at: impl Into) -> Color
 display::GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial{cx: f32, cy: f32, radius: f32}, Conic{cx: f32, cy: f32, from_deg: f32} }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1920,12 +1921,12 @@ display::ImageHandle | struct | {  ..private }
     .holds_pixels:fn(self: &Self) -> bool
     .is_scalable:fn(self: &Self) -> bool
     .cache_key:fn(self: &Self) -> ImageId
-    .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
-    .decode_scaled:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
-    .decode_halved:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
+    .decode_at:fn<impl Into<Size<u32>>>(self: &Self, size: impl Into) -> Result<Arc<DecodedImage>>
+    .decode_scaled:fn<impl Into<Size<u32>>>(self: &Self, max: impl Into) -> Result<Arc<DecodedImage>>
+    .decode_halved:fn<impl Into<Size<u32>>>(self: &Self, max: impl Into) -> Result<Arc<DecodedImage>>
     .self_contained_svg:fn(self: &Self, cancel: &CancelToken) -> Result<Option<SelfContainedSvg>>
     .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
-    .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
+    .decode_cost:fn<impl Into<Size<u32>>>(self: &Self, size: impl Into) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 display::ImageId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -1950,11 +1951,11 @@ display::ImagePlacement | struct | {  ..private }
     .crop:fn(self: &Self) -> Option<Rect>
     .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-    .contains:fn(self: &Self, x: f32, y: f32) -> bool
+    .contains:fn<impl Into<Point>>(self: &Self, point: impl Into) -> bool
     .aspect_ratio:fn(self: &Self) -> f32
     .is_upscaled:fn(self: &Self) -> bool
-    .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
-    .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> Size
+    .fit_scale:fn<impl Into<Size>>(self: &Self, max: impl Into) -> f32
+    .fit_size:fn<impl Into<Size>>(self: &Self, max: impl Into) -> Size
 display::ImageRendering | enum [non_exhaustive] | { Auto, Pixelated }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -2001,7 +2002,7 @@ display::LinkTarget | enum [non_exhaustive] | { Internal{href: Arc<str>, chapter
 display::Page | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
-    .new:fn(width: f32, height: f32) -> Self
+    .new:fn<impl Into<Size>>(size: impl Into) -> Self
     .width:fn(self: &Self) -> f32
     .height:fn(self: &Self) -> f32
     .content_rect:fn(self: &Self) -> Rect
@@ -2018,7 +2019,7 @@ display::Page | struct | {  ..private }
     .resume_position:fn(self: &Self) -> Option<BookPosition>
     .writing_mode:fn(self: &Self) -> WritingMode
     .flow:fn(self: &Self) -> PageFlow
-    .link_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LinkArea>
+    .link_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<&LinkArea>
     .with_range:fn(self: Self, range: ChapterRange) -> Self
     .with_writing_mode:fn(self: Self, mode: WritingMode) -> Self
     .with_flow:fn(self: Self, flow: PageFlow) -> Self
@@ -2030,7 +2031,7 @@ display::Page | struct | {  ..private }
     .retain_items:fn<impl FnMut(Item<'_>) -> bool>(self: &mut Self, keep: impl FnMut)
     .ink_bounds:fn(self: &Self) -> Option<Rect>
     .lines:fn(self: &Self) -> &[LineBox]
-    .line_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LineBox>
+    .line_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<&LineBox>
     .line_of:fn(self: &Self, at: BookPosition) -> Option<&LineBox>
     .line_index_of:fn(self: &Self, at: BookPosition) -> Option<usize>
     .caret_rect:fn(self: &Self, at: BookPosition) -> Option<Rect>
@@ -2041,15 +2042,15 @@ display::Page | struct | {  ..private }
     .range_of:fn(self: &Self, glyph: Glyph<'_>) -> ChapterRange
     .ranges:fn(self: &Self) -> Vec<ChapterRange>
     .has_text:fn(self: &Self) -> bool
-    .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
-    .char_at_point:fn(self: &Self, x: f32, y: f32) -> Option<ChapterRange>
+    .position_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<BookPosition>
+    .char_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<ChapterRange>
     .rects_for_range:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> Vec<Rect>
     .highlight_rects:fn<impl Into<BookRange>>(self: &Self, range: impl Into, color: Color) -> Vec<RectPlacement>
     .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .clear_highlights:fn(self: &mut Self)
     .images:fn(self: &Self) -> impl Iterator
-    .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
+    .image_at_point:fn<impl Into<Point>>(self: &Self, point: impl Into) -> Option<&ImagePlacement>
 display::PageFlow | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -2071,6 +2072,7 @@ display::PixelFormat | enum [non_exhaustive] | { Rgba8Premultiplied, Gray8 }
 display::Point | struct | { x: f32, y: f32 }
     traits: Clone, Copy, Debug, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .new:fn(x: f32, y: f32) -> Self
 display::Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -2114,7 +2116,7 @@ display::Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Co
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 display::Size | struct | { width: T, height: T }
-    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    traits: Clone, Copy, Debug, Default, Eq, From, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .new:fn(width: T, height: T) -> Self
 display::StrokeOrder | enum [non_exhaustive] | { AboveFill, BelowFill }

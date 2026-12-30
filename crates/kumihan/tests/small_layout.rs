@@ -183,7 +183,7 @@ fn a_page_with_nothing_on_it_has_no_ink_bounds() {
     let page = engine.layout_text("", &settings).unwrap().page;
     assert!(flat(&page).is_empty());
     assert_eq!(page.ink_bounds(), None);
-    assert_eq!(Page::new(10.0, 10.0).ink_bounds(), None);
+    assert_eq!(Page::new((10.0, 10.0)).ink_bounds(), None);
 }
 
 #[test]

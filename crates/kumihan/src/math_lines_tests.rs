@@ -1174,7 +1174,7 @@ fn a_split_formula_with_alttext_puts_the_caret_and_selection_on_its_lines() {
             let at = from + (to - from) * part;
             let other = across(lines[line][0]);
             let (x, y) = if vertical { (other, at) } else { (at, other) };
-            page.position_at_point(x, y).unwrap()
+            page.position_at_point((x, y)).unwrap()
         };
         for part in [0.1, 0.9] {
             assert_eq!(pointed(0, part), start, "{vertical} {part}");
@@ -1222,7 +1222,7 @@ fn a_formula_with_a_one_character_alttext_is_one_character() {
     let middle = parts[0].cell().y + parts[0].cell().height / 2.0;
     for (part, offset) in [(0.25, 2), (0.75, 3)] {
         let at = page
-            .position_at_point(from + (to - from) * part, middle)
+            .position_at_point((from + (to - from) * part, middle))
             .unwrap();
         assert_eq!(at.char_offset.get(), offset, "{part}");
     }
@@ -2615,13 +2615,13 @@ fn every_part_of_a_stretched_fence_stands_for_the_same_character() {
     assert!(parts.len() > 3, "{}", parts.len());
     let cell = parts[0].cell();
     let range = page
-        .char_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+        .char_at_point((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
         .unwrap();
     let rects = page.rects_for_range(range);
     for part in &parts {
         let cell = part.cell();
         let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
-        assert_eq!(page.char_at_point(x, y), Some(range), "{cell:?}");
+        assert_eq!(page.char_at_point((x, y)), Some(range), "{cell:?}");
         assert!(
             rects
                 .iter()

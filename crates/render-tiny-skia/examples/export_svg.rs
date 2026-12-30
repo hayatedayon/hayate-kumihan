@@ -442,7 +442,7 @@ impl Document<'_> {
                     writeln!(
                         self.body,
                         r#"<path d="M{ox} {oy}L{ax} {ay}L{bx} {by}Z" {}/>"#,
-                        fill(gradient.sample(mx, my))
+                        fill(gradient.sample((mx, my)))
                     )?;
                 }
             }
@@ -458,7 +458,7 @@ impl Document<'_> {
                         r#"<ellipse cx="{ox}" cy="{oy}" rx="{}" ry="{}" {}/>"#,
                         outer * area.width,
                         outer * area.height,
-                        fill(gradient.sample(cx + middle, cy))
+                        fill(gradient.sample((cx + middle, cy)))
                     )?;
                 }
             }

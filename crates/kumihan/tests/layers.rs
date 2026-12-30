@@ -5,7 +5,7 @@ use hayate_kumihan::Color;
 use hayate_kumihan::{FilterFn, GroupEffects, Item, Page, Rect, RectPlacement};
 
 fn page(count: u32) -> Page {
-    let mut page = Page::new(400.0, 400.0);
+    let mut page = Page::new((400.0, 400.0));
     for i in 0..count {
         let x = (i * 10) as f32;
         page.push_rect(RectPlacement::new(

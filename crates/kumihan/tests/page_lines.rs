@@ -246,11 +246,11 @@ fn a_point_gives_the_line_holding_it_or_the_nearest_one() {
     let (first, second) = (&p.lines()[0], &p.lines()[1]);
     let inside = second.rect();
     assert_eq!(
-        p.line_at_point(inside.x + 1.0, inside.y + 1.0),
+        p.line_at_point((inside.x + 1.0, inside.y + 1.0)),
         Some(second)
     );
-    assert_eq!(p.line_at_point(0.0, 0.0), Some(first));
-    assert_eq!(p.line_at_point(0.0, 10_000.0), Some(second));
+    assert_eq!(p.line_at_point((0.0, 0.0)), Some(first));
+    assert_eq!(p.line_at_point((0.0, 10_000.0)), Some(second));
 }
 
 /// 位置を点から引き、キャレットの矩形の中心から引き直すと、同じ位置になる。
@@ -272,12 +272,12 @@ fn a_position_from_a_point_comes_back_from_the_caret() {
             for cell in cells {
                 for (fx, fy) in [(0.25, 0.25), (0.75, 0.75), (1.2, 0.5), (0.5, 1.2)] {
                     let (x, y) = (cell.x + cell.width * fx, cell.y + cell.height * fy);
-                    let offset = p.position_at_point(x, y).unwrap().char_offset;
+                    let offset = p.position_at_point((x, y)).unwrap().char_offset;
                     let caret = p.caret_rect(at(offset.get())).unwrap();
-                    let again = p.position_at_point(
+                    let again = p.position_at_point((
                         caret.x + caret.width / 2.0,
                         caret.y + caret.height / 2.0,
-                    );
+                    ));
                     assert_eq!(
                         again.map(|a| a.char_offset),
                         Some(offset),
@@ -291,9 +291,9 @@ fn a_position_from_a_point_comes_back_from_the_caret() {
 
 #[test]
 fn a_page_made_by_hand_has_no_lines() {
-    let p = Page::new(100.0, 100.0);
+    let p = Page::new((100.0, 100.0));
     assert!(p.lines().is_empty());
-    assert_eq!(p.line_at_point(1.0, 1.0), None);
+    assert_eq!(p.line_at_point((1.0, 1.0)), None);
     assert_eq!(p.line_of(at(0)), None);
     assert_eq!(p.caret_rect(at(0)), None);
 }
@@ -334,11 +334,11 @@ fn the_caret_stands_before_a_right_to_left_character_on_its_right() {
     let first = cells[0].1;
     let y = first.y + first.height / 2.0;
     assert_eq!(
-        p.position_at_point(first.x + first.width * 0.8, y),
+        p.position_at_point((first.x + first.width * 0.8, y)),
         Some(at(3))
     );
     assert_eq!(
-        p.position_at_point(first.x + first.width * 0.2, y),
+        p.position_at_point((first.x + first.width * 0.2, y)),
         Some(at(4))
     );
 }
@@ -469,7 +469,7 @@ fn the_lines_of_a_strip_follow_its_glyphs() {
                 };
                 let c = g.cell();
                 let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0);
-                let line = p.line_at_point(x, y).unwrap();
+                let line = p.line_at_point((x, y)).unwrap();
                 let range = line.range().range();
                 assert!(
                     range.contains(g.text_range().start()),
@@ -639,11 +639,11 @@ fn a_point_and_the_caret_agree_on_the_sides_of_a_character() {
                 if caret.width == 0.0 {
                     let middle = c.x + c.width / 2.0;
                     let x = middle + toward(caret.x, middle) * c.width * share;
-                    p.position_at_point(x, c.y + c.height / 2.0)
+                    p.position_at_point((x, c.y + c.height / 2.0))
                 } else {
                     let middle = c.y + c.height / 2.0;
                     let y = middle + toward(caret.y, middle) * c.height * share;
-                    p.position_at_point(c.x + c.width / 2.0, y)
+                    p.position_at_point((c.x + c.width / 2.0, y))
                 }
             };
             let what = format!("{body} {offset} {caret:?} {c:?}");

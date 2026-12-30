@@ -3387,7 +3387,10 @@ impl Renderer {
             }
             for y in 0..if coverage.is_some() { 0 } else { ch } {
                 for x in 0..cw {
-                    if !clip.contains(bx, by, bw, bh, (cx + x) as f32 + ox, (cy + y) as f32 + oy) {
+                    if !clip.contains(
+                        Rect::new(bx, by, bw, bh),
+                        ((cx + x) as f32 + ox, (cy + y) as f32 + oy),
+                    ) {
                         pixels[y * cw + x][3] = 0;
                         shadow_layer[y * cw + x][3] = 0;
                     }
@@ -3402,7 +3405,7 @@ impl Renderer {
                 for x in 0..cw {
                     let fx = ((cx + x) as f32 + ox - bx) / bw.max(1.0);
                     let fy = ((cy + y) as f32 + oy - by) / bh.max(1.0);
-                    let m = mask.sample(fx, fy);
+                    let m = mask.sample((fx, fy));
                     let factor = mask_share(luminance, [m.r, m.g, m.b, m.a]);
                     let idx = y * cw + x;
                     pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
@@ -3567,7 +3570,7 @@ fn draw_rect(
             by_column.extend(
                 columns
                     .iter()
-                    .map(|fx| fx.map_or(Color::TRANSPARENT, |fx| gradient.sample(fx, 0.5))),
+                    .map(|fx| fx.map_or(Color::TRANSPARENT, |fx| gradient.sample((fx, 0.5)))),
             );
         }
         // 画素の輪では、作業場を長さの決まった並びとして読む。
@@ -3586,7 +3589,7 @@ fn draw_rect(
                 continue;
             };
             let row = match along {
-                Some(Axis::Down) => gradient.sample(0.5, fy),
+                Some(Axis::Down) => gradient.sample((0.5, fy)),
                 _ => Color::TRANSPARENT,
             };
             let (mut from, mut to) = (left, right);
@@ -3606,9 +3609,9 @@ fn draw_rect(
                     (Some(Axis::Down), _) => row,
                     (None, Some((w, h))) => {
                         let at = (py - y0.max(0)) as usize % h * w + column % w;
-                        *kept[at].get_or_insert_with(|| gradient.sample(fx, fy))
+                        *kept[at].get_or_insert_with(|| gradient.sample((fx, fy)))
                     }
-                    (None, None) => gradient.sample(fx, fy),
+                    (None, None) => gradient.sample((fx, fy)),
                 };
                 let a = u32::from(color.a);
                 if a == 0 {
@@ -4580,7 +4583,7 @@ mod tests {
     #[test]
     fn a_page_that_is_too_large_is_an_error() {
         let mut renderer = Renderer::new();
-        let page = Page::new(16384.0, 16384.0);
+        let page = Page::new((16384.0, 16384.0));
         let error = renderer
             .render(&page, &RenderOptions::new(1.0))
             .unwrap_err();
@@ -4590,7 +4593,7 @@ mod tests {
     #[test]
     fn a_small_page_renders_on_its_background() {
         let mut renderer = Renderer::new();
-        let page = Page::new(8.0, 4.0);
+        let page = Page::new((8.0, 4.0));
         let pixmap = renderer
             .render(&page, &RenderOptions::new(1.0))
             .unwrap()
@@ -4685,7 +4688,7 @@ mod tests {
     fn the_pixmap_is_the_page_times_the_scale_rounded_up() {
         let size = |w: f32, h: f32, scale: f32| {
             let pixmap = Renderer::new()
-                .render(&Page::new(w, h), &RenderOptions::new(scale))
+                .render(&Page::new((w, h)), &RenderOptions::new(scale))
                 .unwrap()
                 .into_pixmap();
             (pixmap.width(), pixmap.height())
@@ -4713,7 +4716,7 @@ mod tests {
 
     #[test]
     fn a_scale_that_is_not_a_number_to_draw_at_is_an_error() {
-        let page = Page::new(8.0, 4.0);
+        let page = Page::new((8.0, 4.0));
         let mut renderer = Renderer::new();
         for scale in [
             0.0,
@@ -4746,7 +4749,7 @@ mod tests {
         // the ends of the range are scales
         for scale in [hayate_kumihan::Fonts::MIN_GLYPH_SCALE, 1.0, 16.0] {
             renderer
-                .render(&Page::new(8.0, 4.0), &RenderOptions::new(scale))
+                .render(&Page::new((8.0, 4.0)), &RenderOptions::new(scale))
                 .unwrap()
                 .into_pixmap();
         }
@@ -4756,7 +4759,7 @@ mod tests {
     fn a_page_that_is_too_large_only_after_the_scale_is_a_limit_error() {
         let mut renderer = Renderer::new();
         // 4000 x 4000 is 16 Mpx; at 3 it is 144 Mpx (and 12000 on a side), past the 64 Mpx.
-        let page = Page::new(4000.0, 4000.0);
+        let page = Page::new((4000.0, 4000.0));
         let error = renderer
             .render(&page, &RenderOptions::new(3.0))
             .unwrap_err();
@@ -4765,11 +4768,11 @@ mod tests {
         // The limit is 64 Mpi (8192 x 8192): a page of one pixel more is past it,
         // at a scale of 1 and when it is made so by the scale.
         let error = renderer
-            .render(&Page::new(8193.0, 8192.0), &RenderOptions::new(1.0))
+            .render(&Page::new((8193.0, 8192.0)), &RenderOptions::new(1.0))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::LimitExceeded);
         let error = renderer
-            .render(&Page::new(4097.0, 4096.0), &RenderOptions::new(2.0))
+            .render(&Page::new((4097.0, 4096.0)), &RenderOptions::new(2.0))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     }
@@ -4890,16 +4893,7 @@ mod tests {
             let at = (bounds.y + dy) as u32 * pixmap.width() + (bounds.x + dx) as u32;
             pixmap.pixels()[at as usize].red() < 128
         };
-        let has = |dx: f32, dy: f32| {
-            clip.contains(
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height,
-                bounds.x + dx,
-                bounds.y + dy,
-            )
-        };
+        let has = |dx: f32, dy: f32| clip.contains(bounds, (bounds.x + dx, bounds.y + dy));
         let (w, h) = (bounds.width, bounds.height);
         for (dx, dy) in [
             (13.0, 13.0),
@@ -5083,7 +5077,7 @@ mod tests {
                     pos.y + image.height as f32 / 2.0,
                 );
                 let offset = page
-                    .position_at_point(px / scale, py / scale)
+                    .position_at_point((px / scale, py / scale))
                     .expect("a caret")
                     .char_offset;
                 let range = g.text_range();
@@ -5095,7 +5089,7 @@ mod tests {
                 // The page's own answer is the same for the unscaled point of the cell.
                 let cell = g.cell();
                 let at_one = page
-                    .position_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                    .position_at_point((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
                     .expect("a caret")
                     .char_offset;
                 assert!(at_one >= range.start() && at_one <= range.end());
@@ -5178,7 +5172,7 @@ mod tests {
         let image = black_image_placement();
         for step in 0..200 {
             let at = 27.0 + step as f32 * 0.1;
-            let mut page = Page::new(100.0, 100.0);
+            let mut page = Page::new((100.0, 100.0));
             page.push_image(
                 image
                     .clone()
@@ -5211,7 +5205,7 @@ mod tests {
     fn white_pixels_along_the_seam(width: f32, scale: f32) -> usize {
         let proto = black_image_placement();
         let height = 20.0;
-        let mut page = Page::new(width, height);
+        let mut page = Page::new((width, height));
         let seam = width / 2.0;
         for (x, w) in [(0.0, seam), (seam, width - seam)] {
             page.push_image(proto.clone().with_rect(hayate_kumihan::Rect {
@@ -5309,7 +5303,7 @@ mod scaled_cache_tests {
 
     /// 画像を幅 `width`・高さ 1.5 倍の箱に置いたページ。
     fn page_of(image: &ImageHandle, width: f32) -> Page {
-        let mut page = Page::new(width, width * 1.5);
+        let mut page = Page::new((width, width * 1.5));
         let rect = Rect::new(0.0, 0.0, width, width * 1.5);
         page.push_image(ImagePlacement::new(rect, image.clone()));
         page

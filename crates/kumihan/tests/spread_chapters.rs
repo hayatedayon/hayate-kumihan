@@ -150,12 +150,12 @@ fn a_point_answers_in_the_chapter_of_its_page() {
                     (x - g.cell().width / 4.0, y)
                 };
                 assert_eq!(
-                    page.position_at_point(x, y),
+                    page.position_at_point((x, y)),
                     Some(at(chapter, offset)),
                     "{c} {vertical} {rtl}"
                 );
                 assert_eq!(
-                    page.char_at_point(x, y),
+                    page.char_at_point((x, y)),
                     Some(chars(chapter, offset, offset + 1))
                 );
                 let line = page.line_of(at(chapter, offset)).expect("行");
@@ -163,7 +163,7 @@ fn a_point_answers_in_the_chapter_of_its_page() {
                 assert!(line.rect().contains(center(g.cell())));
                 let caret = page.caret_rect(at(chapter, offset)).expect("キャレット");
                 assert_eq!(
-                    page.position_at_point(center(caret).0, center(caret).1),
+                    page.position_at_point((center(caret).0, center(caret).1)),
                     Some(at(chapter, offset))
                 );
             }
@@ -253,7 +253,7 @@ fn formulas_of_the_same_offsets_stay_on_their_own_pages() {
             let whole = chars(chapter, 0, 3);
             assert_eq!(page.rects_for_range(whole), [all], "{vertical} {rtl}");
             let (x, y) = center(last);
-            assert_eq!(page.char_at_point(x, y), Some(whole), "{vertical} {rtl}");
+            assert_eq!(page.char_at_point((x, y)), Some(whole), "{vertical} {rtl}");
             // 式の前半の点は式の前、後半の点は式の後ろ。反対側のページの式は数えない。
             let (mx, my) = center(all);
             let ends = if vertical {
@@ -263,7 +263,7 @@ fn formulas_of_the_same_offsets_stay_on_their_own_pages() {
             };
             for ((px, py), offset) in ends.into_iter().zip([0, 3]) {
                 assert_eq!(
-                    page.position_at_point(px, py),
+                    page.position_at_point((px, py)),
                     Some(at(chapter, offset)),
                     "{vertical} {rtl}"
                 );
@@ -324,7 +324,7 @@ fn a_turned_spread_answers_as_before_it_was_turned() {
         assert_eq!(after, &turned, "章 {chapter}");
         let r = after[0];
         let at = page
-            .position_at_point(r.x + r.width / 2.0, r.y + r.height / 6.0)
+            .position_at_point((r.x + r.width / 2.0, r.y + r.height / 6.0))
             .unwrap();
         assert_eq!(at.chapter_index, chapter, "章 {chapter}");
         // キャレットは、回した行を横切る線になって、その章の矩形の上に立つ。
@@ -355,7 +355,7 @@ fn a_reading_gives_no_link_of_the_other_page() {
     );
     let link_on = |c| {
         let (x, y) = center(glyph(&page, c).cell());
-        page.link_at_point(x, y).map(|link| match link.target() {
+        page.link_at_point((x, y)).map(|link| match link.target() {
             LinkTarget::External { href } => &**href,
             other => panic!("外への link: {other:?}"),
         })

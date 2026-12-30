@@ -529,8 +529,8 @@ mod tests {
             assert_eq!(line.range().range().end().get(), glyphs.len());
             for g in &glyphs {
                 let cell = g.cell();
-                let at =
-                    page.position_at_point(cell.x + cell.width * 0.25, cell.y + cell.height * 0.25);
+                let at = page
+                    .position_at_point((cell.x + cell.width * 0.25, cell.y + cell.height * 0.25));
                 assert_eq!(
                     at.map(|p| p.char_offset.get()),
                     Some(g.char_offset as usize),
@@ -539,10 +539,10 @@ mod tests {
                 );
                 let caret = page.caret_rect(at.unwrap()).unwrap();
                 assert_eq!(
-                    page.position_at_point(
+                    page.position_at_point((
                         caret.x + caret.width / 2.0,
                         caret.y + caret.height / 2.0
-                    ),
+                    )),
                     at,
                     "{vertical} {} {caret:?}",
                     g.ch

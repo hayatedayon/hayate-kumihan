@@ -78,7 +78,7 @@ fn base(page: &Page, c: char) -> Glyph<'_> {
 /// 字の中心にあるリンクの、行き先の `#` より後ろ。
 fn link_on(page: &Page, c: char) -> Option<String> {
     let cell = base(page, c).cell();
-    let link = page.link_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)?;
+    let link = page.link_at_point((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))?;
     match link.target() {
         LinkTarget::Internal { href, .. } => href.split_once('#').map(|(_, f)| f.to_owned()),
         other => panic!("{other:?}"),
@@ -201,7 +201,7 @@ fn what_an_element_inside_ruby_adds_takes_its_link() {
     );
     let added = glyphs(&page).find(|g| g.source_char() == '※').expect("※");
     let cell = added.cell();
-    let link = page.link_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+    let link = page.link_at_point((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0));
     assert!(link.is_some(), "※");
     assert_eq!(link_on(&page, '字'), None);
 }
@@ -231,7 +231,7 @@ fn a_link_only_in_the_reading_is_on_the_letters_of_the_reading() {
         assert_eq!(link_on(&page, '漢'), None, "{vertical}");
         for g in glyphs(&page).filter(|g| g.role() == GlyphRole::Annotation) {
             let cell = g.cell();
-            let hit = page.link_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+            let hit = page.link_at_point((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0));
             assert!(hit.is_some(), "{vertical} {}", g.source_char());
         }
     }

@@ -621,7 +621,7 @@ mod tests {
             line.chapter = 1;
         }
         right.translate(300.0, 0.0);
-        let mut spread = Page::new(600.0, 200.0);
+        let mut spread = Page::new((600.0, 200.0));
         spread.append_spread_page(left);
         spread.append_spread_page(right);
         let everywhere = Rect::new(0.0, 0.0, 600.0, 200.0);
