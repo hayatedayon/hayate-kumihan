@@ -83,7 +83,7 @@ impl SheetTotals {
 /// CSS の文字列と、その指紋。同じ中身の章は 1 つを分け合う。
 #[derive(PartialEq, Eq)]
 pub(crate) struct CssText {
-    text: Box<str>,
+    text: Arc<str>,
     hash: u64,
     /// 解析結果の見積もりのうち、中身に比例する分。
     cost: usize,
@@ -92,7 +92,7 @@ pub(crate) struct CssText {
 }
 
 impl CssText {
-    fn new(text: impl Into<Box<str>>, repeated: bool) -> Self {
+    fn new(text: impl Into<Arc<str>>, repeated: bool) -> Self {
         let text = text.into();
         Self {
             hash: hash_of(&text),
@@ -105,7 +105,7 @@ impl CssText {
     /// 章ごとの CSS を、同じ中身は 1 つにまとめる。
     /// `under` は章の解析結果が一緒に持つ CSS（無ければ空）で、大きさの見積もりに足す。
     pub(crate) fn shared_over(
-        texts: Vec<Option<String>>,
+        texts: Vec<Option<Arc<str>>>,
         under: &str,
     ) -> Vec<Option<Arc<CssText>>> {
         let under = if under.is_empty() {
@@ -121,9 +121,10 @@ impl CssText {
         texts
             .iter()
             .map(|text| {
-                let text = text.as_deref()?;
+                let shared = text.as_ref()?;
+                let text: &str = shared;
                 let one = made.entry(text).or_insert_with(|| {
-                    let mut css = Self::new(text, count[text] > 1);
+                    let mut css = Self::new(Arc::clone(shared), count[text] > 1);
                     css.cost = css.cost.saturating_add(under);
                     Arc::new(css)
                 });
@@ -465,7 +466,7 @@ mod tests {
     }
 
     fn chapters(texts: &[&str]) -> Vec<Arc<CssText>> {
-        CssText::shared_over(texts.iter().map(|t| Some((*t).to_string())).collect(), "")
+        CssText::shared_over(texts.iter().map(|t| Some((*t).into())).collect(), "")
             .into_iter()
             .flatten()
             .collect()

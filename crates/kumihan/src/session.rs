@@ -3347,7 +3347,7 @@ mod tests {
                 ..Default::default()
             });
             book.chapter_css
-                .push(Some(format!(".a{i} {{ color: red }}")));
+                .push(Some(format!(".a{i} {{ color: red }}").into()));
         }
         book.into_book()
     }

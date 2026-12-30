@@ -62,7 +62,7 @@ pub(crate) enum SheetRead {
 /// [`chapter_css`] の結果。
 pub(crate) struct PreparedCss {
     /// 章ごとのつないだ CSS。`None` の章は本全体の CSS で組む。
-    pub(crate) chapter_css: Vec<Option<String>>,
+    pub(crate) chapter_css: Vec<Option<Arc<str>>>,
     /// どれかの章の CSS が縦書きを指すか。
     pub(crate) vertical: bool,
     /// 章ごとの `@font-face` の宣言の並びと、登録しないシート。本全体の並びは
@@ -84,7 +84,7 @@ pub(crate) fn chapter_css(
     warnings: &mut Warnings,
     read: &mut dyn FnMut(&str) -> SheetRead,
 ) -> Result<PreparedCss> {
-    let mut chapter_css: Vec<Option<String>> = Vec::with_capacity(chapters.len());
+    let mut chapter_css: Vec<Option<Arc<str>>> = Vec::with_capacity(chapters.len());
     let mut vertical = false;
     // 引いたシート。取れなかった物は、知らせの種類を覚える。
     let mut raw_cache: HashMap<String, std::result::Result<String, BookWarningKind>> = css_files
@@ -151,8 +151,8 @@ pub(crate) fn chapter_css(
                     font_orders
                         .chapters
                         .insert(chapter.href.clone(), Arc::clone(&known.order));
-                    let copy = chapter_css[source].clone();
-                    chapter_css.push(copy);
+                    let shared = chapter_css[source].clone();
+                    chapter_css.push(shared);
                 }
                 _ => {
                     warnings.push(past_budget, Some(&chapter.href));
@@ -286,6 +286,11 @@ pub(crate) fn chapter_css(
             continue;
         }
         chapter_css_bytes += len;
+        // `<style>` を持つ章は章ごとにつなぐ。中身が直前の章と同じなら、1 つを分け合う。
+        let joined = match chapter_css.last().and_then(Option::as_ref) {
+            Some(last) if **last == *joined => Arc::clone(last),
+            _ => joined.into(),
+        };
         chapter_css.push(Some(joined));
         font_orders
             .chapters

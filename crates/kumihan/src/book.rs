@@ -441,7 +441,7 @@ pub(crate) struct BookParts {
     pub(crate) page_progression: PageProgressionDirection,
     pub(crate) css: String,
     pub(crate) css_files: Vec<(String, String)>,
-    pub(crate) chapter_css: Vec<Option<String>>,
+    pub(crate) chapter_css: Vec<Option<Arc<str>>>,
     /// [`BookBuilder`] で組み立てた本。章の CSS は章の分だけを持ち、本全体の CSS の上に重ねて解析する。
     pub(crate) layered_css: bool,
     /// 章ごとの `@font-face` の宣言の並び。本全体の並びは [`BookParts::into_book`] が足す。

@@ -55,9 +55,9 @@ fn a_chapter_reads_the_common_css_and_then_its_own_as_if_they_were_one_sheet() {
             ..ChapterPart::default()
         }],
         css: format!("{COMMON}\n"),
-        chapter_css: vec![Some(format!(
-            "{COMMON}\n{SHEET}\n.b {{ text-indent: 2em }}\n"
-        ))],
+        chapter_css: vec![Some(
+            format!("{COMMON}\n{SHEET}\n.b {{ text-indent: 2em }}\n").into(),
+        )],
         ..BookParts::default()
     }
     .into_book();
@@ -128,7 +128,7 @@ fn assert_layered_as_joined(common: &str, sheet: &str, chapters: &[(&str, bool)]
         });
         parts
             .chapter_css
-            .push(linked.then(|| format!("{common}\n{sheet}\n")));
+            .push(linked.then(|| format!("{common}\n{sheet}\n").into()));
     }
     for settings in [settings(), LayoutSettings::default()] {
         let built = builder.clone().build().unwrap();
