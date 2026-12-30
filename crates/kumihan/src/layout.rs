@@ -3883,28 +3883,33 @@ fn baseless_pair(
     Some((at, shape))
 }
 
-/// 組ごとの `ruby-align`。組の親の字の頭の `rb` の値と、読みの頭の `rt` の値で、どちらも番号の
-/// 順に並ぶ値の切り替わりから引く。`rt` は読みの文字列。どの組も `align` と同じなら空。
+/// `ruby-align` の値が変わる所（字の番号と、そこからの値）の並び。
+type AlignChanges<'a> = &'a [(usize, RubyAlign)];
+
+/// 組ごとの `ruby-align`。組の親の字の頭の `rb` の値と、読みの頭の `rt` の値を、値の切り替わり
+/// `changes`（親の字、読み）から引く。切り替わりより前は `start` の値。`rt` は読みの文字列。
+/// どの組も `align` と同じなら空。
 fn pair_aligns(
     pairs: &[crate::html::RubyPair],
     rt: &str,
-    base: &[(usize, RubyAlign)],
-    reading: &[(usize, RubyAlign)],
+    changes: (AlignChanges, AlignChanges),
+    start: [RubyAlign; 2],
     align: [RubyAlign; 2],
 ) -> Vec<[RubyAlign; 2]> {
+    let (base, reading) = changes;
+    if base.is_empty() && reading.is_empty() && start == align {
+        return Vec::new();
+    }
     let at = |changes: &[(usize, RubyAlign)], at: usize, or: RubyAlign| {
         changes[..changes.partition_point(|c| c.0 <= at)]
             .last()
             .map_or(or, |c| c.1)
     };
-    if base.iter().all(|c| c.1 == align[0]) && reading.iter().all(|c| c.1 == align[1]) {
-        return Vec::new();
-    }
     let (mut base_from, mut byte, mut chars) = (0, 0, 0);
     pairs
         .iter()
         .map(|pair| {
-            let found = [at(base, base_from, align[0]), at(reading, chars, align[1])];
+            let found = [at(base, base_from, start[0]), at(reading, chars, start[1])];
             base_from = pair.base_end as usize;
             let end = rt.floor_char_boundary(pair.rt_end as usize).max(byte);
             chars += rt[byte..end].chars().count();

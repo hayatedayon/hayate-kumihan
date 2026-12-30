@@ -2628,6 +2628,9 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                 let mut under = None;
                 let mut merge = None;
                 // `ruby-align` の値の切り替わり。読みは字の番号、親の字は `br` も数える字の番号。
+                // 親の字は `ruby` の値、読みは最初の読みの値から始め、変わる所だけを控える（ほとんどの
+                // ルビでは何も確保しない）。
+                let mut first_reading_align = None;
                 let mut reading_aligns: Vec<(usize, RubyAlign)> = Vec::new();
                 let mut base_aligns: Vec<(usize, RubyAlign)> = Vec::new();
                 if settings.ruby_visible {
@@ -2687,7 +2690,8 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         }
                         under.get_or_insert(own.ruby_under);
                         merge.get_or_insert(own.ruby_merge);
-                        if reading_aligns.last().is_none_or(|c| c.1 != own.ruby_align) {
+                        let first = *first_reading_align.get_or_insert(own.ruby_align);
+                        if own.ruby_align != reading_aligns.last().map_or(first, |c| c.1) {
                             reading_aligns.push((read_from, own.ruby_align));
                         }
                         let own = style_cache.in_warichu(&open_warichu, own);
@@ -2817,7 +2821,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                     } else {
                         style.ruby_align
                     };
-                    if base_aligns.last().is_none_or(|c| c.1 != value) {
+                    if value != base_aligns.last().map_or(style.ruby_align, |c| c.1) {
                         base_aligns.push((base_run.start, value));
                     }
                 }
@@ -2938,18 +2942,22 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                 // 組の読みを 1 つにまとめた読みは、どの `rt` や `rb` のものでもないので、`ruby` の
                 // 値で置く。
                 let merged = shapes.is_empty() && !ruby_runs.pairs().is_empty();
+                // 組ごとの値が無い所の値（親の字の側、読みの側）。
+                let start = [
+                    style.ruby_align,
+                    first_reading_align.unwrap_or(style.ruby_align),
+                ];
                 let align = if merged {
                     [style.ruby_align; 2]
                 } else {
-                    let first = |changes: &[(usize, RubyAlign)]| {
-                        changes.first().map_or(style.ruby_align, |c| c.1)
-                    };
-                    [first(&base_aligns), first(&reading_aligns)]
+                    let base = base_aligns.first().filter(|c| c.0 == 0);
+                    [base.map_or(start[0], |c| c.1), start[1]]
                 };
                 let mut aligns = if shapes.is_empty() {
                     Vec::new()
                 } else {
-                    pair_aligns(ruby_runs.pairs(), rt, &base_aligns, &reading_aligns, align)
+                    let changes = (&base_aligns[..], &reading_aligns[..]);
+                    pair_aligns(ruby_runs.pairs(), rt, changes, start, align)
                 };
                 let marks = elems.ruby_marks(ctx.elem);
                 if (has_before || has_after) && !marks.is_empty() {
