@@ -681,7 +681,9 @@ impl PaginationCache {
     /// entry instead of its text,
     /// and when rows joined by a chain of `rowspan`s began to move to the next page together,
     /// and to be split between pages when they do not fit an empty page, where only a set
-    /// of cells that share no row stays part of the ranges of the pages.
+    /// of cells that share no row stays part of the ranges of the pages,
+    /// and when a `data:` URL longer than 8 KiB in an attribute that names a picture stopped
+    /// being cut, so that the picture shows.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

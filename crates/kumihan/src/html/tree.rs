@@ -20,6 +20,8 @@ pub(crate) struct AttrData {
 /// 要素の開きタグ自身から取る、まれな欄（`style`・`epub:type`・リンク先）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub(crate) struct OwnData {
+    /// `style` に `lh` の字がある。要素を作るときに調べる。
+    pub(super) style_lh: bool,
     pub(super) style: Option<String>,
     pub(super) epub_type: Option<String>,
     pub(super) href: Option<String>,

@@ -3985,9 +3985,7 @@ impl StyleSheet {
         self.uses_lh
             || self.ua.as_ref().is_some_and(|ua| ua.uses_lh)
             || self.user.as_ref().is_some_and(|user| user.uses_lh)
-            || path
-                .iter()
-                .any(|e| e.style().is_some_and(|style| style.contains("lh")))
+            || path.iter().any(|e| e.style_mentions_lh())
     }
 
     /// このシートの規則のうち、当たる宣言を `matched` に足す。
@@ -8854,11 +8852,17 @@ fn attr_value<'a>(elem: &'a ElemRef, name: &str) -> Option<&'a str> {
     match name {
         "class" => elem.class.as_deref(),
         "id" => elem.id.as_deref(),
-        "style" => elem.style(),
-        "href" => elem.href(),
+        // 属性の一覧に入る値と同じ長さで読む。
+        "style" => elem.style().map(attr_length),
+        "href" => elem.href().map(attr_length),
         "epub:type" => elem.epub_type(),
         _ => None,
     }
+}
+
+/// 属性の一覧に入る値の長さに切る。
+fn attr_length(value: &str) -> &str {
+    &value[..value.floor_char_boundary(crate::html::MAX_ATTR_VALUE_BYTES)]
 }
 
 fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: MatchCtx) -> bool {
@@ -9169,6 +9173,30 @@ pub(crate) const MAX_MATCH_WORK_PER_CHAPTER: u64 = 50_000_000;
 /// 仕事量の残りがこの値なら、使い切った後に照合を 1 回以上断った（知らせを出す）。
 pub(crate) const MATCH_WORK_REFUSED: u64 = u64::MAX;
 
+/// 値を読む照合は、この長さごとに 1 回ぶんを足して数える。ふつうの `class` と属性の値は
+/// これより短く、数は変わらない。
+const MATCH_WORK_BYTES: usize = 64;
+
+/// 照合で読んだ値の長さを数える。上限を使い切っていたら `false`。
+fn charge_read_value(work: Option<&Cell<u64>>, len: usize) -> bool {
+    let Some(work) = work else {
+        return true;
+    };
+    if len < MATCH_WORK_BYTES {
+        return true;
+    }
+    match work.get() {
+        0 | MATCH_WORK_REFUSED => {
+            work.set(MATCH_WORK_REFUSED);
+            false
+        }
+        left => {
+            work.set(left.saturating_sub((len / MATCH_WORK_BYTES) as u64));
+            true
+        }
+    }
+}
+
 /// 照合 1 回ぶんの仕事を数える。上限を使い切っていたら `false`。
 fn charge_match_work(work: Option<&Cell<u64>>) -> bool {
     let Some(work) = work else {
@@ -9230,13 +9258,21 @@ fn compound_matches(
             return false;
         }
     }
-    if !compound.classes.iter().all(|c| elem.has_class(c)) {
-        return false;
+    if !compound.classes.is_empty() {
+        let len = elem.class.as_deref().map_or(0, str::len);
+        if !charge_read_value(mctx.work, len.saturating_mul(compound.classes.len()))
+            || !compound.classes.iter().all(|c| elem.has_class(c))
+        {
+            return false;
+        }
     }
     for attr in compound.attrs() {
         let Some(value) = attr_selector_value(elem, attr, mctx) else {
             return false;
         };
+        if !charge_read_value(mctx.work, value.len()) {
+            return false;
+        }
         if let Some((op, want, insensitive)) = &attr.op {
             let (value, want) = if *insensitive {
                 (value.to_ascii_lowercase(), want.to_ascii_lowercase())
@@ -12952,6 +12988,36 @@ mod tests {
             css.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx);
         }
         LIMIT - left.get()
+    }
+
+    #[test]
+    fn reading_a_long_value_counts_as_more_match_work() {
+        let css = StyleSheet::parse(".a{color:red} [title*=a]{color:red}");
+        let spent = |len: usize| {
+            let parsed = crate::html::parse_chapter(
+                &format!(
+                    "<html><body><p class=\"a {0}\" title=\"{0}\">x</p></body></html>",
+                    "b".repeat(len)
+                ),
+                "c.xhtml",
+            );
+            const LIMIT: u64 = 1_000_000;
+            let left = Cell::new(LIMIT);
+            let ctx = ResolveContext {
+                match_work: Some(&left),
+                ..ctx()
+            };
+            let block = &parsed.blocks[0];
+            css.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx);
+            LIMIT - left.get()
+        };
+        // ふつうの長さの値は数を変えない。長い値は、読んだ長さの分だけ増える。
+        assert_eq!(spent(10), spent(60));
+        assert!(
+            spent(8_000) >= spent(60) + 2 * (8_000 / 64),
+            "{}",
+            spent(8_000)
+        );
     }
 
     #[test]

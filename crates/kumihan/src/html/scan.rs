@@ -202,11 +202,43 @@ impl<'a> Iterator for Attrs<'a> {
 
 /// [`Attrs`] が返した値を、上限の長さに切って、実体参照を 1 回だけ戻す。実体参照が無ければ借りる。
 pub(crate) fn attr_value(raw: &str) -> Cow<'_, str> {
-    let raw = &raw[..raw.floor_char_boundary(MAX_ATTR_VALUE_BYTES)];
+    value_within(raw, MAX_ATTR_VALUE_BYTES)
+}
+
+/// [`attr_value`] の、上限を指定する形。
+pub(crate) fn value_within(raw: &str, limit: usize) -> Cow<'_, str> {
+    let raw = match raw.len() {
+        len if len <= limit => raw,
+        _ => &raw[..raw.floor_char_boundary(limit)],
+    };
     if raw.contains('&') {
         Cow::Owned(decode_entities(raw))
     } else {
         Cow::Borrowed(raw)
+    }
+}
+
+/// `name` の値を行き先として引くときの上限。行き先でない属性は [`MAX_ATTR_VALUE_BYTES`]。
+fn value_limit(name: &str, raw: &str) -> usize {
+    let is = |other: &str| name.eq_ignore_ascii_case(other);
+    if is("srcset") {
+        // 後ろの候補が `data:` でもよい。
+        MAX_DATA_URL_VALUE_BYTES
+    } else if ["src", "href", "xlink:href", "poster", "data-src"]
+        .into_iter()
+        .any(is)
+    {
+        let data = raw
+            .trim_start()
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("data:"));
+        if data {
+            MAX_DATA_URL_VALUE_BYTES
+        } else {
+            MAX_DESTINATION_VALUE_BYTES
+        }
+    } else {
+        MAX_ATTR_VALUE_BYTES
     }
 }
 
@@ -217,7 +249,7 @@ pub(crate) fn attr_value(raw: &str) -> Cow<'_, str> {
 pub(crate) fn tag_attr<'a>(tag: &'a str, name: &str) -> Option<Cow<'a, str>> {
     attributes(tag)
         .find(|a| a.usable && a.name.eq_ignore_ascii_case(name))
-        .map(|a| attr_value(a.value))
+        .map(|a| value_within(a.value, value_limit(name, a.value)))
 }
 
 /// 本文の要素が読む属性を、タグを 1 回だけ読んで集めたもの。値は戻す前の字。
@@ -274,7 +306,8 @@ impl<'a> ElemAttrs<'a> {
     }
 
     pub(super) fn style(&self) -> Option<String> {
-        self.style.map(|v| attr_value(v).into_owned())
+        self.style
+            .map(|v| value_within(v, MAX_DESTINATION_VALUE_BYTES).into_owned())
     }
 
     pub(super) fn epub_type(&self) -> Option<Cow<'a, str>> {
@@ -285,7 +318,7 @@ impl<'a> ElemAttrs<'a> {
     pub(super) fn href(&self) -> Option<String> {
         self.href
             .or(self.xlink_href)
-            .map(|v| attr_value(v).into_owned())
+            .map(|v| value_within(v, MAX_DESTINATION_VALUE_BYTES).into_owned())
     }
 
     pub(super) fn colspan(&self) -> usize {

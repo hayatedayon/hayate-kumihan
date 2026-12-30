@@ -162,6 +162,11 @@ impl ElemRef {
         self.own.as_deref().and_then(|o| o.style.as_deref())
     }
 
+    /// `style` に `lh` の字があるか。
+    pub(crate) fn style_mentions_lh(&self) -> bool {
+        self.own.as_deref().is_some_and(|o| o.style_lh)
+    }
+
     /// Raw `href` attribute (`a` elements only).
     pub fn href(&self) -> Option<&str> {
         self.own.as_deref().and_then(|o| o.href.as_deref())
@@ -203,6 +208,7 @@ impl ElemRef {
             if own.style.is_some() {
                 let own = OwnData {
                     style: None,
+                    style_lh: false,
                     ..OwnData::clone(own)
                 };
                 self.own = (own != OwnData::default()).then(|| Arc::new(own));
@@ -236,7 +242,9 @@ impl ElemRef {
 
     #[cfg(test)]
     pub(crate) fn set_style(&mut self, v: Option<String>) {
-        self.own_mut().style = v;
+        let own = self.own_mut();
+        own.style_lh = v.as_deref().is_some_and(|s| s.contains("lh"));
+        own.style = v;
     }
 
     pub(crate) fn set_href(&mut self, v: Option<String>) {
@@ -260,6 +268,8 @@ impl ElemRef {
     ) {
         self.class = class;
         self.id = id;
+        let mut own = own;
+        own.style_lh = own.style.as_deref().is_some_and(|s| s.contains("lh"));
         self.own = if own == OwnData::default() {
             None
         } else {
@@ -346,7 +356,7 @@ impl ElemRef {
 
     /// 属性とスタイルを落とし、クラスと `id` を短くした要素。リンク先（`href`）は残す。
     /// 表の文字列の合計が上限を超えたあとで、文字列の大きい要素を行にするときに使う。
-    /// `href` は `MAX_ATTR_VALUE_BYTES` で切れていて、その要素の開きタグ自身の文字から取った値。
+    /// `href` は `MAX_DESTINATION_VALUE_BYTES` で切れていて、その要素の開きタグ自身の文字から取った値。
     /// 1 つの開きタグから行は高々 2 つ（本体と合成の行）なので、残しても、行の `href` の合計は
     /// 入力の長さの 2 倍を超えない。`<html>` の作り直しで写す分は、作り直しの予算が別に抑える。
     /// 残さないと、リンクが効かなくなる。

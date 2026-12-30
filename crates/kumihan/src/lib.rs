@@ -282,6 +282,8 @@ mod line_rows_tests;
 mod link_list_tests;
 mod location;
 #[cfg(test)]
+mod long_attribute_tests;
+#[cfg(test)]
 mod mark_position_tests;
 #[cfg(test)]
 mod math_lines_tests;

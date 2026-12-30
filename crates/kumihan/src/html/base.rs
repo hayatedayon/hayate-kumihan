@@ -8,8 +8,8 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 
 use super::{
-    attr_value, attributes, foreign_close_tags, local_of, prepare, tag_attr, tag_local_name,
-    CloseTags, Lexer,
+    attributes, foreign_close_tags, local_of, prepare, tag_attr, tag_local_name, value_within,
+    CloseTags, Lexer, MAX_DESTINATION_VALUE_BYTES,
 };
 use crate::book::{is_outside_url, url_scheme};
 
@@ -401,7 +401,9 @@ pub(crate) fn references(cleaned: &str) -> (usize, usize) {
                     refs += 1 + attr.value.matches(',').count();
                 }
                 Some(Rewritable::Url) => refs += 1,
-                Some(Rewritable::Style) => styles += count_urls(&attr_value(attr.value)),
+                Some(Rewritable::Style) => {
+                    styles += count_urls(&value_within(attr.value, MAX_DESTINATION_VALUE_BYTES));
+                }
                 None => {}
             }
         }

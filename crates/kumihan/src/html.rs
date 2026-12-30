@@ -114,10 +114,12 @@ pub(crate) const BLOCK_TAGS: &[&str] = &[
 ];
 pub(crate) const SKIP_TAGS: &[&str] = &["head", "style", "script", "title"];
 
-/// Attribute values longer than this are truncated (a crafted
-/// 30 MiB `style`/`class` attribute must not become one huge string
-/// in the element table or be re-parsed per element).
-pub(crate) const MAX_ATTR_VALUE_BYTES: usize = 8192;
+/// 属性の値は、この長さで切る。要素の木と表に入り、セレクタの照合と読み上げが読む値の長さ。
+pub(crate) const MAX_ATTR_VALUE_BYTES: usize = 8 * 1024;
+/// 行き先として引く値（`src`・`href` など）と `style` の上限。
+pub(crate) const MAX_DESTINATION_VALUE_BYTES: usize = 64 * 1024;
+/// 行き先のうち `data:` の URL で始まるものと `srcset` の上限。復号して 64 MiB までの絵が、base64 で収まる。
+pub(crate) const MAX_DATA_URL_VALUE_BYTES: usize = 96 * 1024 * 1024;
 /// Element nesting deeper than this is flattened: every block and inline
 /// walks its chain of ancestors (once per block for the style lookup and the
 /// selector matching), and the open-element stack grows with the depth, so

@@ -699,6 +699,7 @@ pub(crate) fn root_elements(xhtml: &str) -> [ElemRef; 2] {
                 style: attrs.style(),
                 epub_type: attrs.epub_type().map(Cow::into_owned),
                 href: None,
+                ..OwnData::default()
             },
             1,
             1,
@@ -1131,6 +1132,7 @@ pub(super) fn parse_chapter_limited(
                         style: based_style(elems.base.as_deref(), attrs.style()),
                         epub_type: attrs.epub_type().map(Cow::into_owned),
                         href: None,
+                        ..OwnData::default()
                     },
                     1,
                     1,
@@ -1339,6 +1341,7 @@ pub(super) fn parse_chapter_limited(
                                     style: based_style(elems.base.as_deref(), attrs.style()),
                                     epub_type: attrs.epub_type().map(Cow::into_owned),
                                     href: None,
+                                    ..OwnData::default()
                                 },
                                 1,
                                 1,
@@ -1392,6 +1395,7 @@ pub(super) fn parse_chapter_limited(
                             style: based_style(elems.base.as_deref(), attrs.style()),
                             epub_type: attrs.epub_type().map(Cow::into_owned),
                             href: None,
+                            ..OwnData::default()
                         },
                         1,
                         1,
@@ -1418,6 +1422,7 @@ pub(super) fn parse_chapter_limited(
                     style: based_style(elems.base.as_deref().filter(|_| !closing), attrs.style()),
                     epub_type: attrs.epub_type().map(Cow::into_owned),
                     href: if name == "a" { attrs.href() } else { None },
+                    ..OwnData::default()
                 },
                 attrs.colspan(),
                 attrs.rowspan(),
