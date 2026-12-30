@@ -59,11 +59,26 @@ pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
+/// panic を捕まえて別の値で続ける所で通す。試験のビルドでは、そのまま落とし直す。続けると、
+/// 中身の欠けを見ない試験が通ってしまう。落とす仕掛け（`book::fault`）の panic は、製品と同じに扱う。
+pub(crate) fn reraise_in_tests(
+    payload: Box<dyn std::any::Any + Send>,
+) -> Box<dyn std::any::Any + Send> {
+    #[cfg(any(test, all(feature = "test-strict-panics", debug_assertions)))]
+    if !panic_message(payload.as_ref()).starts_with("injected fault") {
+        std::panic::resume_unwind(payload);
+    }
+    payload
+}
+
 /// 戻り値が `Result` でない公開関数を守る。パニックしたら、`fallback` が作る
 /// 「何も見つからなかった」ときの値を返す。`guard` と同じ理由で
 /// `AssertUnwindSafe` は問題ない（引数は借りるだけで、途中の値は捨てる）。
 pub(crate) fn guarded<T>(fallback: impl FnOnce() -> T, f: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| fallback())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+        reraise_in_tests(payload);
+        fallback()
+    })
 }
 
 /// [`guarded`] の、空の値（`Default`）を返す形。

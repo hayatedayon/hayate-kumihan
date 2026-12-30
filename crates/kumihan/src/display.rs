@@ -4799,7 +4799,8 @@ enum ImageData {
 
 /// 画像を作る途中で panic しても、呼んだ側まで落ちないようにする。
 fn caught(make: &dyn Fn() -> crate::Result<Arc<DecodedImage>>) -> crate::Result<Arc<DecodedImage>> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|payload| {
+        crate::book::reraise_in_tests(payload);
         Err(crate::Error::new(
             crate::ErrorKind::Panicked,
             "the image decoder panicked",
@@ -4811,7 +4812,8 @@ fn caught(make: &dyn Fn() -> crate::Result<Arc<DecodedImage>>) -> crate::Result<
 fn caught_optional(
     make: &dyn Fn() -> Option<crate::Result<Arc<DecodedImage>>>,
 ) -> Option<crate::Result<Arc<DecodedImage>>> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|payload| {
+        crate::book::reraise_in_tests(payload);
         Some(Err(crate::Error::new(
             crate::ErrorKind::Panicked,
             "the image decoder panicked",

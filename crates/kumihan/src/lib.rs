@@ -3142,6 +3142,8 @@ fn decode_woff2(data: &[u8]) -> Option<Vec<u8>> {
     if woff2_uncompressed_size(data)? > MAX_FONT_BYTES as u64 {
         return None;
     }
+    // ここで呼ぶのは依存クレート（wuff）だけで、壊れた入力で落ちるのを受けるのは製品の
+    // 動きなので、試験でも落とし直さない（`book::reraise_in_tests` を通さない）。
     let out = std::panic::catch_unwind(|| wuff::decompress_woff2(data).ok())
         .ok()
         .flatten()?;

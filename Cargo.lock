@@ -520,6 +520,7 @@ dependencies = [
  "foldhash",
  "fontdb 0.23.0",
  "harfrust",
+ "hayate-kumihan",
  "icu_segmenter",
  "image",
  "lopdf",

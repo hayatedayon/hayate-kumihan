@@ -371,6 +371,8 @@ pub(crate) fn exif_orientation(bytes: &[u8]) -> Orientation {
             .orientation()
             .ok()
     };
+    // ここで呼ぶのは依存クレート（`image`）の読みだけで、壊れた入力で落ちるのを受けるのは
+    // 製品の動きなので、試験でも落とし直さない（`book::reraise_in_tests` を通さない）。
     std::panic::catch_unwind(read)
         .ok()
         .flatten()

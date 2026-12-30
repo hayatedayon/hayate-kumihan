@@ -1722,7 +1722,10 @@ impl BookSession {
                                         }
                                     }
                                 }
-                                Err(_) => panicked = true,
+                                Err(payload) => {
+                                    book::reraise_in_tests(payload);
+                                    panicked = true;
+                                }
                             }
                         }
                         (fs, panicked)
@@ -1744,7 +1747,7 @@ impl BookSession {
             }
             let returned: Vec<(crate::fonts::FontSystem, bool)> = handles
                 .into_iter()
-                .filter_map(|handle| handle.join().ok())
+                .filter_map(|handle| handle.join().map_err(book::reraise_in_tests).ok())
                 .collect();
             (returned, panicked)
         });
@@ -1905,6 +1908,7 @@ impl BookSession {
         match laid_out {
             Ok(outcome) => self.finish_chapter(chapter_index, settings, shared, outcome?),
             Err(payload) => {
+                let payload = book::reraise_in_tests(payload);
                 let message = format!(
                     "layout_chapter {chapter_index}: {}",
                     book::warning_text(&book::panic_message(payload.as_ref()))
@@ -2059,7 +2063,10 @@ impl BookSession {
                 &notice_shared,
             )
         }));
-        let mut pages = laid_out.map(|outcome| outcome.pages).unwrap_or_default();
+        let mut pages = laid_out
+            .map_err(book::reraise_in_tests)
+            .map(|outcome| outcome.pages)
+            .unwrap_or_default();
         if pages.is_empty() {
             // 本の CSS を読み直さない（組版が落ちた原因かもしれない）ので、設定の余白だけにする。
             let mut blank = Page::new(settings.page_width, settings.page_height);

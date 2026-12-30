@@ -636,9 +636,15 @@ impl Drop for FontLease {
         }
         let keys = std::mem::take(&mut self.keys);
         let fonts = &self.fonts;
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             fonts.release_book_fonts(&keys);
         }));
+        // 巻き戻しの途中なら、落とし直さない（重ねて落とすと中断する）。
+        if let Err(payload) = released {
+            if !std::thread::panicking() {
+                crate::book::reraise_in_tests(payload);
+            }
+        }
     }
 }
 
@@ -708,7 +714,7 @@ impl Drop for UserFontHold {
         let Some(shared) = self.state.upgrade() else {
             return;
         };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
             state.glyphs.forget_fonts(&self.ids);
             state.paints.forget_fonts(&self.ids);
@@ -716,6 +722,12 @@ impl Drop for UserFontHold {
                 state.retired.remove(id);
             }
         }));
+        // 巻き戻しの途中なら、落とし直さない（重ねて落とすと中断する）。
+        if let Err(payload) = released {
+            if !std::thread::panicking() {
+                crate::book::reraise_in_tests(payload);
+            }
+        }
     }
 }
 
