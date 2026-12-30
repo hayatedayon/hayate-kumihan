@@ -2,7 +2,11 @@
 
 use super::packed::Packed;
 use super::view::Source;
-use super::{DisplayEffects, DisplayItem, ImagePlacement, Rect, RectMark, RectPlacement};
+use super::{
+    DisplayEffects, DisplayItem, ImagePlacement, Rect, RectMark, RectPlacement, Transform,
+};
+use crate::css::ComputedStyle;
+use crate::layout;
 use std::sync::Arc;
 
 impl Closed {
@@ -123,8 +127,9 @@ impl PageItems {
     }
 
     /// 開いた列。詰めてあれば開く。開く間は字 1 つが `DisplayItem` の 1 つになる。
+    /// 組版はこれを直に呼ばず、下の名前の付いた操作を使う。
     #[inline]
-    pub(crate) fn open(&mut self) -> &mut Vec<DisplayItem> {
+    pub(in crate::display) fn open(&mut self) -> &mut Vec<DisplayItem> {
         if let Self::Packed(closed) = self {
             #[cfg(test)]
             OPENED.with(|n| n.set(n.get() + 1));
@@ -221,11 +226,190 @@ impl PageItems {
     ///
     /// 詰めたページで呼んだとき。
     #[inline]
-    pub(crate) fn opened(&self) -> &[DisplayItem] {
+    pub(in crate::display) fn opened(&self) -> &[DisplayItem] {
         match self {
             Self::Open(items) => items,
             Self::Packed(_) => panic!("the page is still being laid out"),
         }
+    }
+
+    // ここから下は、組んでいる間のページを直す操作と読む口。項目の番号の範囲は、開いた列の
+    // 添字と同じ扱いで、外れれば panic する。
+
+    /// 項目を末尾に足す。
+    #[inline]
+    pub(crate) fn push(&mut self, item: DisplayItem) {
+        self.open().push(item);
+    }
+
+    /// 項目を末尾にまとめて足す。
+    #[inline]
+    pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = DisplayItem>) {
+        self.open().extend(items);
+    }
+
+    /// 項目の番号 `at` の所に `items` を差し込む。
+    #[inline]
+    pub(crate) fn insert_behind(&mut self, at: usize, items: Vec<DisplayItem>) {
+        self.open().splice(at..at, items);
+    }
+
+    /// 全部の項目を取り出して空にする。並べ替える時と作り直す時に使う。
+    #[inline]
+    pub(crate) fn take_all(&mut self) -> Vec<DisplayItem> {
+        std::mem::take(self.open())
+    }
+
+    /// 項目の番号 `len` より後を捨てる。
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.open().truncate(len);
+    }
+
+    /// 開いた列の余った容量を返す。
+    #[inline]
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.open().shrink_to_fit();
+    }
+
+    /// 範囲の項目の重なり順を `z_index` にする。
+    #[inline]
+    pub(crate) fn set_layer<R>(&mut self, range: R, z_index: i32)
+    where
+        R: std::slice::SliceIndex<[DisplayItem], Output = [DisplayItem]>,
+    {
+        for item in &mut self.open()[range] {
+            *item.z_index_mut() = z_index;
+        }
+    }
+
+    /// 項目の番号 `from` より後を、重なり順 `z_index` の位置指定の箱のものにする。
+    #[inline]
+    pub(crate) fn raise_positioned(&mut self, from: usize, z_index: i32) {
+        for item in &mut self.open()[from..] {
+            let z = item.z_index_mut();
+            *z = super::mark_positioned(*z, z_index);
+        }
+    }
+
+    /// 項目の番号 `from` より後の色に `opacity` を掛ける。
+    #[inline]
+    pub(crate) fn fade_from(&mut self, from: usize, opacity: f32) {
+        layout::fade(&mut self.open()[from..], opacity);
+    }
+
+    /// 範囲の項目に、箱の塗りの指定（変形・切り抜き・重なり順など）を掛ける。
+    #[inline]
+    pub(crate) fn paint_block_in<R>(
+        &mut self,
+        range: R,
+        style: &ComputedStyle,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) where
+        R: std::slice::SliceIndex<[DisplayItem], Output = [DisplayItem]>,
+    {
+        layout::apply_block_paint(&mut self.open()[range], style, x, y, width, height);
+    }
+
+    /// 範囲の字に、箱の字の塗りの指定を掛ける。
+    #[inline]
+    pub(crate) fn paint_glyphs_in<R>(
+        &mut self,
+        range: R,
+        style: &ComputedStyle,
+        rect: (f32, f32, f32, f32),
+        replace_own: bool,
+    ) where
+        R: std::slice::SliceIndex<[DisplayItem], Output = [DisplayItem]>,
+    {
+        layout::paint_glyphs(&mut self.open()[range], style, rect, replace_own);
+    }
+
+    /// 範囲の画像と矩形に、箱の変形を掛ける。
+    #[inline]
+    pub(crate) fn transform_boxes_in<R>(
+        &mut self,
+        range: R,
+        style: &ComputedStyle,
+        rect: (f32, f32, f32, f32),
+    ) where
+        R: std::slice::SliceIndex<[DisplayItem], Output = [DisplayItem]>,
+    {
+        layout::transform_boxes(&mut self.open()[range], style, rect);
+    }
+
+    /// 範囲の字に `::first-line` の指定を掛ける。
+    #[inline]
+    pub(crate) fn apply_first_line_in<R>(&mut self, range: R, style: &ComputedStyle)
+    where
+        R: std::slice::SliceIndex<[DisplayItem], Output = [DisplayItem]>,
+    {
+        layout::apply_first_line(&mut self.open()[range], style);
+    }
+
+    /// 項目の番号 `from` より後の矩形を、変形した字に付いて動くようにする。
+    #[inline]
+    pub(crate) fn follow_glyph_rects(
+        &mut self,
+        from: usize,
+        cell: (f32, f32),
+        font_size: f32,
+        transform: Option<Transform>,
+    ) {
+        for item in &mut self.open()[from..] {
+            if let DisplayItem::Rect(r) = item {
+                layout::follow_glyph(r, cell, font_size, transform);
+            }
+        }
+    }
+
+    /// 前に敷いた背景 `placed` を `fresh` に置き換える。
+    #[inline]
+    pub(crate) fn refit_backgrounds(&mut self, placed: &[DisplayItem], fresh: &[DisplayItem]) {
+        layout::refit_backgrounds(self.open(), placed, fresh);
+    }
+
+    // 章の後の直しは、直しごとの口で全部の項目を回る。`&mut DisplayItem` を順に渡すので、
+    // 組んでいる間のほかの直しには使わず、直しを増やす時はここに口を足す。
+
+    /// 章の後の、切り抜きとグラデーションの中心を箱の大きさに合わせる直し専用。
+    #[inline]
+    pub(crate) fn items_to_settle_centers(&mut self) -> std::slice::IterMut<'_, DisplayItem> {
+        self.open().iter_mut()
+    }
+
+    /// 章の後の、`html` と `body` の箱の変形を各項目に重ねる直し専用。
+    #[inline]
+    pub(crate) fn items_to_apply_root_transform(&mut self) -> std::slice::IterMut<'_, DisplayItem> {
+        self.open().iter_mut()
+    }
+
+    /// 章の後の、`::first-line` の控えを字から消す直し専用。
+    #[inline]
+    pub(crate) fn items_to_clear_paint_marks(&mut self) -> std::slice::IterMut<'_, DisplayItem> {
+        self.open().iter_mut()
+    }
+
+    /// 組んでいる間のページの、範囲の項目を読む。
+    ///
+    /// # Panics
+    ///
+    /// 詰めたページで呼んだとき。
+    #[inline]
+    pub(crate) fn read<R>(&self, range: R) -> &[DisplayItem]
+    where
+        R: std::slice::SliceIndex<[DisplayItem], Output = [DisplayItem]>,
+    {
+        &self.opened()[range]
+    }
+
+    /// [`Self::read`] で、範囲が外れていれば空。
+    #[inline]
+    pub(crate) fn read_or_empty(&self, range: std::ops::Range<usize>) -> &[DisplayItem] {
+        self.opened().get(range).unwrap_or_default()
     }
 
     /// 詰める。`vertical` は行の向き。詰められないページは開いたまま。

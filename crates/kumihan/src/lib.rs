@@ -3396,7 +3396,7 @@ fn merge_scroll_pages(
     // The bands are composed: order the whole page, not each band.
     merged.sort_by_paint_order();
     // 帯を足して伸びた配列の余りを返す。
-    merged.items.open().shrink_to_fit();
+    merged.items.shrink_to_fit();
     merged.items.pack(merged.vertical);
     merged.links.shrink_to_fit();
     merged.lines.shrink_to_fit();
