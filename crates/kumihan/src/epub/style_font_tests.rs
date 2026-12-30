@@ -1755,3 +1755,59 @@ fn a_right_to_left_word_takes_single_characters_from_a_later_face_in_order() {
         "{drawn:?}"
     );
 }
+
+#[test]
+fn a_short_japanese_word_keeps_to_the_range_of_each_face() {
+    let mut other = SERIF.to_vec();
+    other.extend_from_slice(&[0; 4]);
+    let fonts = [
+        ("a.ttf", ARABIC.to_vec()),
+        ("b.ttf", SERIF.to_vec()),
+        ("c.ttf", other),
+    ];
+    // 先の面はかなを持たず、次の面は中身には全部の字があるが、範囲は「た」だけ。
+    let style = format!(
+        "{}{}{}p {{ font-family: A, B, C }}",
+        part("A", "a.ttf", "U+0-10FFFF"),
+        part("B", "b.ttf", "U+305F"),
+        part("C", "c.ttf", "U+0-10FFFF"),
+    );
+    for word in ["た。", "たた。", "たたた。", "た。。"] {
+        let drawn = placed(&fonts, &style, &format!("<p>{word}</p>"));
+        let face_of = |wanted: char| -> Vec<&str> {
+            drawn
+                .iter()
+                .filter(|g| g.0 == wanted)
+                .map(|g| g.1.as_str())
+                .collect()
+        };
+        let (ta, stop) = (face_of('た'), face_of('。'));
+        assert!(!ta.is_empty() && !stop.is_empty(), "{drawn:?}");
+        assert!(
+            stop.iter().all(|face| !ta.contains(face)),
+            "{word}: {drawn:?}"
+        );
+    }
+}
+
+#[test]
+fn a_ruby_reading_follows_the_ranges_of_a_face_list() {
+    let mut other = SERIF.to_vec();
+    other.extend_from_slice(&[0; 4]);
+    let fonts = [("a.ttf", SERIF.to_vec()), ("b.ttf", other)];
+    let style = format!(
+        "{}{}p {{ font-family: A, B }}",
+        part("A", "a.ttf", "U+305F"),
+        part("B", "b.ttf", "U+0-10FFFF"),
+    );
+    let drawn = placed(&fonts, &style, "<p><ruby>漢<rt>たか</rt></ruby></p>");
+    let face_of = |wanted: char| {
+        drawn
+            .iter()
+            .find(|g| g.0 == wanted)
+            .map(|g| g.1.clone())
+            .unwrap_or_else(|| panic!("{drawn:?}"))
+    };
+    assert_ne!(face_of('た'), face_of('か'), "{drawn:?}");
+    assert_eq!(face_of('か'), face_of('漢'), "{drawn:?}");
+}

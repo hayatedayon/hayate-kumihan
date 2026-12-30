@@ -955,17 +955,20 @@ impl NativeShaper {
         #[cfg(test)]
         PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let probe = format!("{c1}{c2}");
-        // 並びの面は、2 字を受け持つ面を選ぶ。
-        let member = spec.group.and_then(|group| {
-            group
-                .members
-                .iter()
-                .filter(|member| member.covers(c1) && member.covers(c2))
-                .find_map(|member| {
-                    let spec = member_spec(fs, spec, member);
-                    fs.face(member.id, spec.weight.0)
-                        .map(|face| (member.id, face, spec))
-                })
+        // 並びの面は、字ごとに受け持つ最初の面。2 字の面が違えば、合字にならない。
+        let owner = |c: char| {
+            spec.group
+                .and_then(|group| group.members.iter().position(|member| member.covers(c)))
+        };
+        let first = owner(c1);
+        if first != owner(c2) {
+            return false;
+        }
+        let member = spec.group.zip(first).and_then(|(group, at)| {
+            let member = &group.members[at];
+            let spec = member_spec(fs, spec, member);
+            fs.face(member.id, spec.weight.0)
+                .map(|face| (member.id, face, spec))
         });
         let found = member.or_else(|| {
             let candidates = self.candidates(fs, spec, &[], &probe);
@@ -1419,6 +1422,7 @@ impl NativeShaper {
                     && fb_missing.is_empty()
                     && missing.len() == chars
                     && out.len() == chars
+                    && member.is_none_or(|member| run.chars().all(|c| member.covers(c)))
             }) {
                 out = fallback;
                 break;
@@ -1532,6 +1536,8 @@ impl NativeShaper {
             }
             out = next_out;
         }
+        #[cfg(test)]
+        let skipped_id = skipped.as_ref().map(|(face, _)| face.id);
         // 飛ばした面の「字が無い」字形が残るときは、その面で整形した字形（送り幅を持つ）に差し替える。
         if let Some((face, spec)) = skipped {
             let spec = &spec;
@@ -1550,8 +1556,10 @@ impl NativeShaper {
         // 読めない面を通った語は、次の章も同じ道を通って知らせる。
         simple &= !broken.get();
         #[cfg(test)]
-        if members.is_some() {
+        if let Some(members) = members {
             assert_covered_once(&out);
+            let head = first_face.as_deref().map(|face| face.id);
+            assert_ranges_kept(&out, members, line, head.or(skipped_id));
         }
         self.broken_face |= broken.get();
         self.tried = tried;
@@ -1792,6 +1800,23 @@ fn merge_wide(groups: &mut Vec<(usize, usize, Vec<Sg>)>, wide: &[(usize, usize)]
             !inside
         });
         groups.push((start, end, glyphs));
+    }
+}
+
+/// 後の面に差し替えた 1 字のまとまりは、その面の範囲の字。どの面にも無い字は、頭の面の字形が残る。
+#[cfg(test)]
+fn assert_ranges_kept(out: &[Sg], members: &GroupFaces, line: &str, head: Option<ID>) {
+    for sg in out {
+        let (start, end, id) = (sg.glyph.start, sg.glyph.end, sg.glyph.font_id);
+        let mut chars = line[start..end].chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        if sg.glyph.glyph_id != 0 && head.is_some_and(|head| head != id) {
+            if let Some(member) = members.member(id) {
+                assert!(member.covers(c), "{c:?} is outside the range of its face");
+            }
+        }
     }
 }
 
