@@ -55,6 +55,7 @@ use std::sync::Arc;
 mod bidi;
 #[cfg(test)]
 pub(crate) mod book_language_tests;
+pub(crate) mod explain;
 // 組版はまだ箱の木を読まないので、テストのほかでは呼ぶ所が無い。つないだらこの指定は満たされなく
 // なり、警告で知らせる。
 #[cfg_attr(not(test), expect(dead_code, reason = "not wired into the layout yet"))]
@@ -8839,6 +8840,8 @@ pub(crate) struct RunShared {
     paper: bool,
     /// [`RunShared::first_page_only`]。
     first_page_only: bool,
+    /// 章を組むときに跡を取る位置。[`RunShared::tracing`]。
+    trace: Option<Arc<explain::TraceRequest>>,
     /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
     /// 利用者の印は立てない（同じ印を渡したほかの呼び出しまで止まるため）。
     stopped: std::sync::atomic::AtomicBool,
@@ -8891,6 +8894,7 @@ impl RunShared {
             sheets: SheetCache::default(),
             paper: false,
             first_page_only: false,
+            trace: None,
             stopped: std::sync::atomic::AtomicBool::new(false),
             copies_left: std::sync::atomic::AtomicUsize::new(limits.copy_bytes),
             limits,
@@ -8930,6 +8934,12 @@ impl RunShared {
     /// 紙の版面として組むようにする。
     pub(crate) fn on_paper(mut self) -> Self {
         self.paper = true;
+        self
+    }
+
+    /// 章を組むときに、`request` の位置の跡を取る。
+    pub(crate) fn tracing(mut self, request: Arc<explain::TraceRequest>) -> Self {
+        self.trace = Some(request);
         self
     }
 
@@ -22230,6 +22240,10 @@ fn layout_chapters_inner(
 
     // 取り消されたら、後始末をせずに返す（途中の結果は呼んだ側が捨てる）。
     if run.shared.cancelled() {
+        return Vec::new();
+    }
+    // 説明のための跡は区間を作るまでで取れるので、ページは組まない。
+    if run.shared.trace.is_some() {
         return Vec::new();
     }
     debug_rss("segments built");

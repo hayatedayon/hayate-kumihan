@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub(crate) mod explain;
 mod image_set;
 mod read;
 mod rotate;
@@ -2607,6 +2608,8 @@ struct ParseCtx {
     scope: Option<Arc<ScopeCond>>,
     /// Enclosing style rule's selectors (CSS nesting).
     parent: Option<Arc<NestParent>>,
+    /// 規則の文を集める読み直しだけが持つ。
+    collect: Option<Arc<explain::Collecting>>,
 }
 
 impl ParseCtx {
@@ -2644,7 +2647,7 @@ fn media_condition(query: &str) -> Condition {
 /// Split a rule body into bare declarations and nested rule
 /// chunks (prelude, body). Declaration values containing
 /// braces inside strings/parens/brackets are kept whole.
-fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
+fn split_nested_body(body: &str) -> (String, Vec<(&str, &str)>) {
     let mut decls = String::new();
     let mut chunks = Vec::new();
     let mut rest = body;
@@ -2683,11 +2686,11 @@ fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
                 rest = &rest[i + 1..];
             }
             Some((i, _)) => {
-                let prelude = rest[..i].trim().to_string();
+                let prelude = rest[..i].trim();
                 match take_balanced(&rest[i + 1..]) {
                     Some((inner, after)) => {
                         if !prelude.is_empty() && chunks.len() < MAX_RULES {
-                            chunks.push((prelude, inner.to_string()));
+                            chunks.push((prelude, inner));
                         }
                         rest = after;
                     }
@@ -3215,6 +3218,9 @@ impl StyleSheet {
             layer: ctx.layer,
             scope: ctx.scope.clone(),
         });
+        if let Some(collecting) = &ctx.collect {
+            collecting.rule(order, ctx, &self.rules[order]);
+        }
     }
 
     fn parse_block(&mut self, css: &str, origin: Origin, depth: usize, ctx: &ParseCtx) {
@@ -3239,7 +3245,7 @@ impl StyleSheet {
                 }
             }
             for (prelude, body) in chunks {
-                self.parse_rule_chunk(&prelude, &body, origin, depth + 1, ctx);
+                self.parse_rule_chunk(prelude, body, origin, depth + 1, ctx);
             }
             return;
         }
@@ -3349,11 +3355,13 @@ impl StyleSheet {
                 }
                 "media" => {
                     self.left_out |= rest.len() > MAX_QUERY_BYTES;
-                    let inner = ctx.under(media_condition(rest));
+                    let mut inner = ctx.under(media_condition(rest));
+                    explain::enter_at_rule(&mut inner.collect, "media", rest);
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "supports" => {
-                    let inner = ctx.under(Condition::Supports(eval_supports(rest)));
+                    let mut inner = ctx.under(Condition::Supports(eval_supports(rest)));
+                    explain::enter_at_rule(&mut inner.collect, "supports", rest);
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "layer" => {
@@ -3426,10 +3434,11 @@ impl StyleSheet {
                             None => rest,
                         }))
                     };
-                    let inner = match condition {
+                    let mut inner = match condition {
                         Some(condition) => ctx.under(condition),
                         None => ctx.clone(),
                     };
+                    explain::enter_at_rule(&mut inner.collect, "container", rest);
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "counter-style" => {
@@ -3539,6 +3548,12 @@ impl StyleSheet {
         };
         self.left_out |= SELECTOR_PAST_LIMIT.get();
         let (decls, chunks) = split_nested_body(body);
+        let entered = ctx.collect.is_some().then(|| {
+            let mut entered = ctx.clone();
+            explain::enter_style_rule(&mut entered.collect, prelude);
+            entered
+        });
+        let ctx = entered.as_ref().unwrap_or(ctx);
         if !decls.trim().is_empty() {
             self.emit_rule(Arc::clone(&selectors), &decls, origin, ctx);
         }
@@ -3546,7 +3561,7 @@ impl StyleSheet {
             let mut inner = ctx.clone();
             inner.parent = Some(NestParent::new(selectors, len, paren));
             for (chunk_prelude, chunk_body) in chunks {
-                self.parse_rule_chunk(&chunk_prelude, &chunk_body, origin, depth + 1, &inner);
+                self.parse_rule_chunk(chunk_prelude, chunk_body, origin, depth + 1, &inner);
             }
         }
     }
@@ -3711,7 +3726,7 @@ impl StyleSheet {
         if !self.targets_pseudo(path, ctx, pseudo) {
             return None;
         }
-        let mut probe = self.resolve_element_pseudo(path, parent, ctx, false, Some(pseudo));
+        let mut probe = self.resolve_element_pseudo(path, parent, ctx, false, Some(pseudo), None);
         // Generated content inherits the element's font size
         // unless the pseudo rule sets its own (resolve_element
         // already inherited from `parent`).
@@ -3755,7 +3770,7 @@ impl StyleSheet {
             return None;
         }
         let parent = self.resolve_path_refs(path, ctx);
-        let mut probe = self.resolve_element_pseudo(path, &parent, ctx, false, Some(pseudo));
+        let mut probe = self.resolve_element_pseudo(path, &parent, ctx, false, Some(pseudo), None);
         // Generated content inherits the element's font size
         // unless the pseudo rule sets its own (resolve_element
         // already inherited from `parent`).
@@ -3846,16 +3861,7 @@ impl StyleSheet {
         ctx: &ResolveContext,
         is_root: bool,
     ) -> ComputedStyle {
-        let mut style = self.resolve_element(path, parent, ctx, is_root);
-        // 箱を作らない要素は、子に継ぐ値だけを持つ。
-        if style.display == Display::Contents {
-            style = style.without_box();
-        }
-        // 塗りを消すのは組みが使うこの入り口だけで、カスケードの結果は指定のまま。
-        if style.visibility_hidden {
-            style.hide_box_paint();
-        }
-        style
+        finish_step(self.resolve_element(path, parent, ctx, is_root))
     }
 
     fn resolve_element(
@@ -3865,7 +3871,7 @@ impl StyleSheet {
         ctx: &ResolveContext,
         is_root: bool,
     ) -> ComputedStyle {
-        self.resolve_element_pseudo(path, parent, ctx, is_root, None)
+        self.resolve_element_pseudo(path, parent, ctx, is_root, None, None)
     }
 
     /// 要素（か擬似要素）に当てはまる宣言を、カスケードの順に並べて集める。
@@ -3876,6 +3882,18 @@ impl StyleSheet {
         ctx: &ResolveContext,
         pseudo: Option<&str>,
     ) -> Vec<MatchedDecl<'a>> {
+        self.matching_declarations_recorded(path, parent, ctx, pseudo, None)
+    }
+
+    /// [`StyleSheet::matching_declarations`] の、並べた宣言を `record` にも控える形。
+    fn matching_declarations_recorded<'a>(
+        &'a self,
+        path: &[&ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        pseudo: Option<&str>,
+        record: Option<&mut explain::ElementRecord>,
+    ) -> Vec<MatchedDecl<'a>> {
         // Collect matching declarations with cascade keys:
         // (tier, layer key, specificity, scope proximity,
         // order). See `tier`. Layers order by first
@@ -3885,14 +3903,24 @@ impl StyleSheet {
         // loses. Scope proximity (a nearer @scope root) wins
         // after specificity.
         let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
+        // 跡を取るときだけ、宣言がどのシートから来たかを控える。
+        let mut slots: Option<Vec<explain::Slot>> = record.is_some().then(Vec::new);
+        let mark = |slots: &mut Option<Vec<explain::Slot>>, len: usize, slot| {
+            if let Some(slots) = slots {
+                slots.resize(len, slot);
+            }
+        };
         // 名前空間の宣言は、それを書いたシートだけに効く。
         if let Some(ua) = &self.ua {
             ua.collect_rules(path, parent, ctx, pseudo, &ua.namespaces, &mut matched);
         }
+        mark(&mut slots, matched.len(), explain::Slot::Ua);
         self.collect_rules(path, parent, ctx, pseudo, &self.namespaces, &mut matched);
+        mark(&mut slots, matched.len(), explain::Slot::Main);
         if let Some(user) = &self.user {
             user.collect_rules(path, parent, ctx, pseudo, &user.namespaces, &mut matched);
         }
+        mark(&mut slots, matched.len(), explain::Slot::User);
         if pseudo.is_none() {
             // HTML の表の属性は、本の規則より弱い作者の宣言。
             for (i, (prop, value)) in table_hints::table_hints(path).into_iter().enumerate() {
@@ -3909,6 +3937,7 @@ impl StyleSheet {
                     read::Read::Later,
                 ));
             }
+            mark(&mut slots, matched.len(), explain::Slot::Attribute);
             if let Some(inline) = path.last().and_then(|e| e.style()) {
                 // `style` 属性のコメントは、シートと違ってここで抜く。
                 let inline = if inline.contains("/*") {
@@ -3935,6 +3964,7 @@ impl StyleSheet {
                         read::Read::Later,
                     ));
                 }
+                mark(&mut slots, matched.len(), explain::Slot::Inline);
             }
         }
         if pseudo.is_none() {
@@ -3944,9 +3974,19 @@ impl StyleSheet {
                     .0
                     .map_or(ctx.unmarked_vertical, ElementWritingMode::is_vertical);
                 presentational_hints(elem, vertical, &mut matched);
+                mark(&mut slots, matched.len(), explain::Slot::Attribute);
             }
         }
-        if matched.len() > 1 {
+        if let (Some(record), Some(slots)) = (record, slots) {
+            let mut zipped: Vec<_> = matched.drain(..).zip(slots).collect();
+            zipped.sort_by_key(|(a, _)| (a.0, a.1, a.2, a.3, a.4));
+            // 控えの上限を超える時は、弱い方を控えない。
+            let weakest = zipped.len().saturating_sub(explain::MAX_CANDIDATES);
+            for (at, (decl, slot)) in zipped.into_iter().enumerate() {
+                record.candidate(&decl, slot, at >= weakest);
+                matched.push(decl);
+            }
+        } else if matched.len() > 1 {
             matched.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4));
         }
         matched
@@ -4153,10 +4193,16 @@ impl StyleSheet {
         ctx: &ResolveContext,
         is_root: bool,
         pseudo: Option<&str>,
+        mut record: Option<&mut explain::ElementRecord>,
     ) -> ComputedStyle {
-        let mut matched = self.matching_declarations(path, parent, ctx, pseudo);
+        let mut matched =
+            self.matching_declarations_recorded(path, parent, ctx, pseudo, record.as_deref_mut());
         let custom = self.cascade_custom_properties(parent, &mut matched);
         if ctx.setting_vertical.is_some() {
+            if let Some(record) = record.as_deref_mut() {
+                let keep: Vec<bool> = matched.iter().map(|d| !is_user_writing_mode(d)).collect();
+                record.drop_decls(&keep, &matched, explain::Outcome::SettingDecides);
+            }
             drop_user_writing_modes(&mut matched);
         }
         // `light-dark()` は、要素の `color-scheme`（無ければ配色の設定）の側の色に置き換えてから読む。
@@ -4185,6 +4231,13 @@ impl StyleSheet {
             }
             let side = scheme.side(ctx);
             // 色を書けない性質の `light-dark()` は、読めない値として宣言ごと捨てる。
+            if let Some(record) = record.as_deref_mut() {
+                let keep: Vec<bool> = matched
+                    .iter()
+                    .map(|d| !d.7 || takes_a_colour(&d.5))
+                    .collect();
+                record.drop_decls(&keep, &matched, explain::Outcome::NotAColour);
+            }
             matched.retain(|decl| !decl.7 || takes_a_colour(&decl.5));
             for decl in matched.iter_mut().filter(|decl| decl.7) {
                 if let Some(value) = resolve_light_dark(&decl.6, side) {
@@ -4263,7 +4316,7 @@ impl StyleSheet {
                     // `revert` は UA の `font-size` を引く。UA に無ければ `unset`。
                     let kw = if kw == wide::Wide::Revert {
                         match reverted(&matched, tier, "font-size")
-                            .and_then(|(_, v)| parse_font_size(v, parent_font, &ctx_owned))
+                            .and_then(|(_, v, _)| parse_font_size(v, parent_font, &ctx_owned))
                         {
                             Some(px) => {
                                 style.font_size = px.clamp(1.0, ctx.font_size_cap.max(1.0));
@@ -4389,42 +4442,47 @@ impl StyleSheet {
             text_indent: Some(0.0),
             ..ComputedStyle::default()
         };
+        // 跡を取るときに、宣言を確かめる指定。要る時に 1 回だけ作る。
+        let mut probe_set: Option<Box<ComputedStyle>> = None;
         // UA と利用者の指定は組む向きの指定なので、本の指定と一緒に回る前に、逆へ回しておく。
         let mut author_started = false;
         // `!important` の利用者の指定は本の指定より後なので、本の指定を回し終えてから当てる。
         let mut author_turned = false;
-        for (tier, _, _, _, _, declared, value, read) in matched.iter().flat_map(|d| {
-            let value = d.6.trim();
-            let user = matches!(d.0, tier::USER | tier::USER_IMPORTANT);
-            match flow {
-                Some(flow) => {
-                    // UA の指定も、利用者の指定と同じく組む向きの辺を指す。
-                    let flow = if user || d.0 == tier::UA {
-                        turn.map_or(flow, |t| t.to)
-                    } else {
-                        flow
-                    };
-                    rotate::physical(d.5.as_ref(), value, flow)
+        for (at, tier, _, _, _, _, declared, value, read) in
+            matched.iter().enumerate().flat_map(|(at, d)| {
+                let value = d.6.trim();
+                let user = matches!(d.0, tier::USER | tier::USER_IMPORTANT);
+                match flow {
+                    Some(flow) => {
+                        // UA の指定も、利用者の指定と同じく組む向きの辺を指す。
+                        let flow = if user || d.0 == tier::UA {
+                            turn.map_or(flow, |t| t.to)
+                        } else {
+                            flow
+                        };
+                        rotate::physical(d.5.as_ref(), value, flow)
+                    }
+                    None => [
+                        Some((Cow::Borrowed(d.5.as_ref()), Cow::Borrowed(value))),
+                        None,
+                        None,
+                    ],
                 }
-                None => [
-                    Some((Cow::Borrowed(d.5.as_ref()), Cow::Borrowed(value))),
-                    None,
-                    None,
-                ],
-            }
-            .into_iter()
-            .flatten()
-            .map(move |(p, v)| {
-                // 向きを読み替えた宣言は、読み替えた後の値を読む。
-                let read =
-                    if std::ptr::eq(p.as_ref(), d.5.as_ref()) && std::ptr::eq(v.as_ref(), value) {
+                .into_iter()
+                .flatten()
+                .map(move |(p, v)| {
+                    // 向きを読み替えた宣言は、読み替えた後の値を読む。
+                    let read = if std::ptr::eq(p.as_ref(), d.5.as_ref())
+                        && std::ptr::eq(v.as_ref(), value)
+                    {
                         d.8
                     } else {
                         read::Read::Later
                     };
-                (&d.0, &d.1, &d.2, &d.3, &d.4, p, v, read)
+                    (at, &d.0, &d.1, &d.2, &d.3, &d.4, p, v, read)
+                })
             })
-        }) {
+        {
             let prop: &str = declared.as_ref();
             // 本か利用者が `padding` を書けば、既定の値だけではなくなる。
             if prop.starts_with("padding") {
@@ -4453,25 +4511,51 @@ impl StyleSheet {
             };
             if let Some(mut kw) = wide::parse(v) {
                 if prop == "font-size" {
+                    if let Some(record) = record.as_deref_mut() {
+                        // 上の `font-size` の処理と同じに、戻るのは 1 つ前だけ。
+                        let earlier = (kw == wide::Wide::Revert)
+                            .then(|| reverted(&matched, *tier, prop))
+                            .flatten()
+                            .filter(|(_, v, _)| {
+                                parse_font_size(v, parent_font, &ctx_owned).is_some()
+                            });
+                        match earlier {
+                            Some((_, _, from)) => record.reverted(at, from, prop),
+                            None => {
+                                let inherit = kw != wide::Wide::Initial;
+                                record.event(at, prop, explain::Outcome::Applied { inherit });
+                            }
+                        }
+                    }
                     continue; // 上の `font-size` の処理で済んでいる。
                 }
                 // 前の出どころの同じプロパティの宣言に戻す。戻り先も `revert` なら、その前へ戻る。
                 // 無ければ `unset`。
-                let mut at = *tier;
+                let mut from_tier = *tier;
                 let mut earlier_value = None;
                 while kw == wide::Wide::Revert {
-                    match reverted(&matched, at, prop) {
-                        Some((earlier_tier, earlier)) => match wide::parse(earlier.trim()) {
-                            Some(next) => (at, kw) = (earlier_tier, next),
+                    match reverted(&matched, from_tier, prop) {
+                        Some((earlier_tier, earlier, from)) => match wide::parse(earlier.trim()) {
+                            Some(next) => (from_tier, kw) = (earlier_tier, next),
                             None => {
-                                earlier_value = Some(earlier.trim());
+                                earlier_value = Some((earlier.trim(), from));
                                 break;
                             }
                         },
                         None => kw = wide::Wide::Unset,
                     }
                 }
-                if let Some(earlier) = earlier_value {
+                if let Some(record) = record.as_deref_mut() {
+                    match earlier_value {
+                        Some((_, from)) => record.reverted(at, from, prop),
+                        None => {
+                            let inherit = kw == wide::Wide::Inherit
+                                || (kw == wide::Wide::Unset && explain::is_inherited(prop));
+                            record.event(at, prop, explain::Outcome::Applied { inherit });
+                        }
+                    }
+                }
+                if let Some((earlier, _)) = earlier_value {
                     apply_declaration(&mut style, prop, earlier, env);
                     if from_user {
                         // 利用者の `revert` は、利用者の指定が無いことにする。
@@ -4498,6 +4582,26 @@ impl StyleSheet {
             }
             note_size_spec(&mut style, prop, v);
             apply_read(&mut style, prop, v, env, read);
+            if let Some(record) = record
+                .as_deref_mut()
+                .filter(|record| record.keeps(at) && wide::parse(v).is_none())
+            {
+                let applied = explain::Outcome::Applied { inherit: false };
+                let outcome = match explain::reads(prop, v, env) {
+                    Some(true) => applied,
+                    Some(false) => explain::Outcome::Invalid,
+                    None if record.cancelled() => explain::Outcome::Unclear,
+                    None => {
+                        let set = probe_set.get_or_insert_with(|| probe_base(&initial, env));
+                        if decides_the_value([&initial, set], prop, v, env, read) {
+                            applied
+                        } else {
+                            explain::Outcome::Unclear
+                        }
+                    }
+                };
+                record.event(at, prop, outcome);
+            }
             // UA が要素に字体を指定したら（`code`・`pre` の等幅）、継いだ利用者の指定より先にする。
             // 同じ要素への利用者の宣言は段が後なので、この後で控え直す。
             if *tier == tier::UA && matches!(prop, "font-family" | "font") {
@@ -4595,10 +4699,13 @@ fn add_outer_shift(
 /// 設定が向きを指定したときに読まない、利用者の `writing-mode` を除く。本の指定は、根のものも
 /// 残す。
 fn drop_user_writing_modes(matched: &mut Vec<MatchedDecl<'_>>) {
-    matched.retain(|d| {
-        !matches!(d.5.as_ref(), "writing-mode" | "-epub-writing-mode")
-            || !matches!(d.0, tier::USER | tier::USER_IMPORTANT)
-    });
+    matched.retain(|d| !is_user_writing_mode(d));
+}
+
+/// 利用者が書いた `writing-mode` の宣言か。
+fn is_user_writing_mode(d: &MatchedDecl<'_>) -> bool {
+    matches!(d.5.as_ref(), "writing-mode" | "-epub-writing-mode")
+        && matches!(d.0, tier::USER | tier::USER_IMPORTANT)
 }
 
 /// `content-visibility: hidden` が効く箱か。大きさを中身から切り離せる箱に限るので、行内の箱と
@@ -4625,9 +4732,74 @@ fn can_skip_contents(tag: &str, display: Display, display_declared: bool) -> boo
     }
 }
 
+/// [`StyleSheet::resolve_step`] がカスケードの結果に加える後始末。
+fn finish_step(mut style: ComputedStyle) -> ComputedStyle {
+    // 箱を作らない要素は、子に継ぐ値だけを持つ。
+    if style.display == Display::Contents {
+        style = style.without_box();
+    }
+    // 塗りを消すのは組みが使うこの入り口だけで、カスケードの結果は指定のまま。
+    if style.visibility_hidden {
+        style.hide_box_paint();
+    }
+    style
+}
+
+/// [`decides_the_value`] が当てる、どの性質も初期値でない指定。
+fn probe_base(initial: &ComputedStyle, env: &DeclEnv<'_>) -> Box<ComputedStyle> {
+    let mut set = Box::new(initial.clone());
+    for (name, value, _) in parse_decls(explain::PROBE_DECLS) {
+        apply_declaration(&mut set, &name, &value, env);
+    }
+    set
+}
+
+/// この宣言が値を決めたと言えるか。`bases` は初期値の指定と、初期値でない指定。
+///
+/// どちらかで、当てた結果が読めない値を当てた結果と違えば、値を読んでいる。同じでも、読めない値が
+/// 初期値でない指定を変えるなら、当て方は値が読めても読めなくても前の値を消すので、この宣言が
+/// 決めている。読めない値を捨てる当て方で、何も変わらないときは、言えない。
+fn decides_the_value(
+    bases: [&ComputedStyle; 2],
+    prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+    read: read::Read,
+) -> bool {
+    // 指定の写しを比べる分も、照合の仕事量から引く。
+    for _ in 0..PROBE_WORK {
+        if !charge_match_work(env.ctx.match_work) {
+            return false;
+        }
+    }
+    let applied = |base: &ComputedStyle, value: &str, read: read::Read| {
+        let mut style = base.clone();
+        note_size_spec(&mut style, prop, value);
+        apply_read(&mut style, prop, value, env, read);
+        format!("{style:?}")
+    };
+    let [initial, set] = bases;
+    let unread = applied(set, UNREAD, read::Read::Later);
+    applied(set, v, read) != unread
+        || (!KEEPS_EARLIER.contains(&prop) && unread != format!("{set:?}"))
+        || applied(initial, v, read) != applied(initial, UNREAD, read::Read::Later)
+}
+
+/// 読めない値が指定の一部を変えても、前の宣言の値が残る性質。`column-gap` は、読めない値で
+/// 段の間の欄だけが空き、`gap` の欄に前の値が残る。
+const KEEPS_EARLIER: &[&str] = &["column-gap"];
+/// どの性質も読まない値。
+const UNREAD: &str = "-kumihan-unread";
+/// [`decides_the_value`] 1 回を、照合の何回分に数えるか。
+const PROBE_WORK: u32 = 256;
+
 /// `tier` の段の宣言が `revert` したときに戻る値。本とインラインの宣言は利用者と UA、利用者の
 /// 宣言は UA の、`prop` の最後の宣言に戻る。
-fn reverted<'m>(matched: &'m [MatchedDecl<'_>], tier: u8, prop: &str) -> Option<(u8, &'m str)> {
+fn reverted<'m>(
+    matched: &'m [MatchedDecl<'_>],
+    tier: u8,
+    prop: &str,
+) -> Option<(u8, &'m str, usize)> {
     let last = match tier {
         tier::UA => return None,
         tier::USER | tier::USER_IMPORTANT => tier::UA,
@@ -4635,9 +4807,10 @@ fn reverted<'m>(matched: &'m [MatchedDecl<'_>], tier: u8, prop: &str) -> Option<
     };
     matched
         .iter()
+        .enumerate()
         .rev()
-        .find(|d| d.0 <= last && d.5 == prop)
-        .map(|d| (d.0, d.6.as_ref()))
+        .find(|(_, d)| d.0 <= last && d.5 == prop)
+        .map(|(at, d)| (d.0, d.6.as_ref(), at))
 }
 
 impl ComputedStyle {
@@ -15279,5 +15452,150 @@ pub fn format_counter_named(value: i64, name: &str, custom: Option<&CounterStyle
         "square" => "▪".to_string(),
         "none" => String::new(),
         _ => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod probe_tests {
+    use super::*;
+
+    fn with_env<T>(run: impl FnOnce(&DeclEnv<'_>, &ComputedStyle) -> T) -> T {
+        let sheet = StyleSheet::default();
+        let ctx = ResolveContext {
+            root_font_size: 16.0,
+            rem_font_size: 16.0,
+            page_width: 600.0,
+            page_height: 800.0,
+            font_size_cap: 800.0,
+            line_height: 1.8,
+            root_line_height: 1.8,
+            abs_scale: 1.0,
+            color_scheme: crate::ColorScheme::Light,
+            match_work: None,
+            media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
+        };
+        let parent = ComputedStyle::default();
+        let env = DeclEnv {
+            em: 16.0,
+            parent_font: 16.0,
+            ctx: &ctx,
+            parent: &parent,
+            parent_lh: 1.8,
+            sheet: &sheet,
+            flow: None,
+        };
+        let initial = ComputedStyle {
+            font_size: 16.0,
+            text_indent: Some(0.0),
+            ..ComputedStyle::default()
+        };
+        run(&env, &initial)
+    }
+
+    /// `later` が、先に当てた `earlier` の跡を残さないか。
+    pub(crate) fn erases(name: &str, earlier: &str, later: &str) -> bool {
+        with_env(|env, initial| {
+            let mut both = initial.clone();
+            apply_declaration(&mut both, name, earlier, env);
+            apply_declaration(&mut both, name, later, env);
+            let mut alone = initial.clone();
+            apply_declaration(&mut alone, name, later, env);
+            format!("{both:?}") == format!("{alone:?}")
+        })
+    }
+
+    /// 当てる前に物理の名前に読み替えるので、比べに来ない名前。
+    fn is_logical(name: &str) -> bool {
+        ["margin-", "padding-", "border-", "inset-"]
+            .iter()
+            .any(|group| {
+                name.strip_prefix(group)
+                    .is_some_and(|rest| rest.starts_with("block") || rest.starts_with("inline"))
+            })
+    }
+
+    /// `style` の性質 `name` を初期値に戻す。
+    fn reset(style: &mut ComputedStyle, name: &str, initial: &ComputedStyle, env: &DeclEnv<'_>) {
+        // `initial` を読まない当て方の性質は、初期値を書いて戻す。
+        const INITIALS: &[(&str, &str)] = &[
+            ("grid-auto-columns", "auto"),
+            ("grid-auto-rows", "auto"),
+            ("ruby-align", "space-around"),
+        ];
+        // `text-emphasis` のまとめ書きは、形と色だけを決める。表の写しは印の位置も戻すので、
+        // 中身の 2 つを戻す。
+        if name == "text-emphasis" {
+            for longhand in ["text-emphasis-style", "text-emphasis-color"] {
+                wide::apply(style, longhand, wide::Wide::Initial, initial, initial);
+            }
+            return;
+        }
+        if let Some((_, value)) = INITIALS.iter().find(|(known, _)| *known == name) {
+            apply_declaration(style, name, value, env);
+        } else if !wide::apply(style, name, wide::Wide::Initial, initial, initial) {
+            apply_declaration(style, name, "initial", env);
+        }
+    }
+
+    /// 読めない値が指定を変える当て方は、前の値を消すものに限る。足し込む当て方や、一部だけを
+    /// 消す当て方が入ると、効いていない宣言を勝ちと言ってしまう。性質が前に持っていた値が残るかは、
+    /// その性質を初期値に戻してから当てた結果と比べて見る。戻し方が欄の一部にしか届かない性質が
+    /// あるので、比べる指定に自分の名前がある性質は、その値を先に当てた結果とも比べる。
+    #[test]
+    fn an_unread_value_that_changes_a_style_erases_the_earlier_one() {
+        let probes = super::parse_decls(explain::PROBE_DECLS);
+        let mut wrong: Vec<&str> = SUPPORTED_PROPERTIES
+            .iter()
+            .copied()
+            .filter(|name| !is_logical(name))
+            .filter(|name| {
+                let own = probes.iter().find(|(probe, _, _)| &**probe == *name);
+                with_env(|env, initial| {
+                    let set = probe_base(initial, env);
+                    let mut over_set = (*set).clone();
+                    apply_declaration(&mut over_set, name, UNREAD, env);
+                    let mut over_reset = (*set).clone();
+                    reset(&mut over_reset, name, initial, env);
+                    apply_declaration(&mut over_reset, name, UNREAD, env);
+                    format!("{over_set:?}") != format!("{set:?}")
+                        && (format!("{over_set:?}") != format!("{over_reset:?}")
+                            || own.is_some_and(|(_, value, _)| !erases(name, value, UNREAD)))
+                })
+            })
+            .collect();
+        wrong.sort_unstable();
+        // `column-gap` は `KEEPS_EARLIER` で扱う。残りの 3 つは前の値に足す当て方で、跡は書き込む
+        // 先が決まらない名前として扱い、勝ちを言わない。
+        assert_eq!(wrong, ["column-gap", "rotate", "scale", "translate"]);
+        for name in ["translate", "rotate", "scale"] {
+            assert!(explain::written(name).iter().all(|w| !w.certain), "{name}");
+        }
+    }
+
+    /// 比べる指定は、扱う性質の全部が初期値でない。性質を足した時の抜けを見つける。
+    #[test]
+    fn the_probe_base_sets_every_supported_property() {
+        with_env(|env, initial| {
+            let set = probe_base(initial, env);
+            let before = format!("{set:?}");
+            let missing: Vec<&str> = SUPPORTED_PROPERTIES
+                .iter()
+                .copied()
+                // `font-size` は読み方で確かめ、`background-attachment` は組版が読まないので、
+                // 比べる指定を持たない。
+                .filter(|name| !["font-size", "background-attachment"].contains(name))
+                .filter(|name| !is_logical(name))
+                .filter(|name| {
+                    let mut back = (*set).clone();
+                    reset(&mut back, name, initial, env);
+                    format!("{back:?}") == before
+                })
+                .collect();
+            assert_eq!(missing, Vec::<&str>::new());
+        });
     }
 }

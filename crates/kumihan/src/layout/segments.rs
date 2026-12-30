@@ -132,6 +132,17 @@ pub(super) fn chapter_segments(
         flowed: Default::default(),
         flowed_order: Vec::new(),
     };
+    if let Some(trace) = &run_shared.trace {
+        trace.record(
+            chapter,
+            &blocks,
+            elems,
+            css,
+            walk.resolve_ctx,
+            &walk.root_default,
+            &|| run_shared.cancelled(),
+        );
+    }
     #[cfg(test)]
     if segment_compare::by_tree() {
         // 木の値は、この輪と同じ控えで引く。

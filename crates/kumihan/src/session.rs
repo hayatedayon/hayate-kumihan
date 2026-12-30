@@ -20,6 +20,7 @@ use crate::display::LinkTarget;
 use crate::display::{
     ClipCoord, ClipPath, DisplayItem, FilterFn, Page, Point, RectPlacement, Transform,
 };
+use crate::explain::{ExplainOptions, ExplainTarget, StyleExplanation};
 use crate::fixed_layout::sheet_warnings;
 use crate::fixed_layout::{spread_page, FixedSpread};
 use crate::fonts::{
@@ -1821,6 +1822,145 @@ impl BookSession {
         self.layout_chapter_with(chapter_index, settings, LayoutControl::new())
     }
 
+    /// The style of the element at `target`, and which declarations decided
+    /// it. The chapter is read and styled with `settings` as for
+    /// [`BookSession::layout_chapter`], but no pages are made.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): the
+    ///   chapter or the offset is out of range, the chapter has nothing to
+    ///   explain, or more than 64 properties.
+    /// - [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported): a PDF or a
+    ///   fixed-layout book.
+    /// - [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded): the
+    ///   chapter needs more selector matching than allowed.
+    /// - [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt): the chapter cannot
+    ///   be read.
+    /// - [`ErrorKind::Panicked`](crate::ErrorKind::Panicked): the chapter could
+    ///   not be typeset.
+    pub fn explain_style(
+        &mut self,
+        target: impl Into<ExplainTarget>,
+        settings: &LayoutSettings,
+        options: &ExplainOptions,
+    ) -> Result<StyleExplanation> {
+        self.explain_style_with(target, settings, options, LayoutControl::new())
+    }
+
+    /// [`BookSession::explain_style`] that can be cancelled and reports
+    /// progress; see [`LayoutControl`].
+    pub fn explain_style_with<'c>(
+        &mut self,
+        target: impl Into<ExplainTarget>,
+        settings: &LayoutSettings,
+        options: &ExplainOptions,
+        control: impl Into<LayoutControl<'c>>,
+    ) -> Result<StyleExplanation> {
+        let target = target.into();
+        let mut control = control.into();
+        self.catch_panic(stringify!(explain_style), |session| {
+            session.explain_style_unguarded(&target, settings, options, &mut control)
+        })
+        .map(|(_, explanation)| explanation)
+    }
+
+    fn explain_style_unguarded(
+        &mut self,
+        target: &ExplainTarget,
+        settings: &LayoutSettings,
+        options: &ExplainOptions,
+        control: &mut LayoutControl<'_>,
+    ) -> Result<StyleExplanation> {
+        let settings = settings.checked()?;
+        if options.properties.len() > ExplainOptions::MAX_PROPERTIES {
+            return Err(Error::invalid_input("too many properties to explain"));
+        }
+        let ExplainTarget::Position(position) = target;
+        if self.book.is_fixed_layout() || self.book.format == Some(crate::Format::Pdf) {
+            return Err(Error::unsupported(
+                "explaining the style of a PDF or fixed-layout book",
+            ));
+        }
+        let chapter_index = position.chapter_index;
+        let request = layout::explain::TraceRequest::new(
+            chapter_index,
+            position.char_offset.get(),
+            position.object_index,
+            options,
+        );
+        let shared = layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
+            .with_ceilings(self.ceilings)
+            .tracing(Arc::clone(&request));
+        let outcome = self.trace_chapter(chapter_index, &settings, &shared)?;
+        control.report(1, 1, chapter_index);
+        control.check()?;
+        // 組版は途中で照合を止めて、当てていない規則を残すので、跡は組んだ姿と合わない。
+        if outcome.match_work_spent {
+            return Err(Error::limit_exceeded("selector matching of the chapter"));
+        }
+        match request.take() {
+            Some(layout::explain::Traced::Found(mut folded)) => {
+                self.attach_rule_texts(&mut folded, chapter_index, &settings, &|| {
+                    control.check().is_err()
+                })?;
+                control.check()?;
+                Ok(folded.explanation(options))
+            }
+            Some(layout::explain::Traced::OutOfRange) => Err(Error::invalid_input(
+                "the position is past the chapter's text",
+            )),
+            Some(layout::explain::Traced::NoObject) => {
+                Err(Error::invalid_input("there is no object at the position"))
+            }
+            Some(layout::explain::Traced::Exhausted) => Err(Error::limit_exceeded(
+                "selector matching to explain a style",
+            )),
+            // 章が組まれなかったときは、ここまでで `Err` になっている。
+            None => Err(Error::invalid_input(
+                "the chapter has no content to explain",
+            )),
+        }
+    }
+
+    /// 章を、跡を取る所まで組む。ページは作らないので、結果は控えにも残さない。
+    fn trace_chapter(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        shared: &layout::RunShared,
+    ) -> Result<layout::LayoutOutcome> {
+        if !self.fonts.has_fonts(self.lease.has_book_fonts()) {
+            return Err(Error::no_fonts());
+        }
+        if chapter_index >= self.book.chapter_len() {
+            return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
+        }
+        if shared.cancelled() {
+            return Err(Error::cancelled());
+        }
+        let latin = self.is_latin(settings)?;
+        let mut outcome = {
+            let mut state = self.fonts.lock();
+            layout::layout_chapter_of(
+                &mut state.system,
+                &self.book,
+                chapter_index,
+                settings,
+                &self.font_aliases,
+                latin,
+                shared,
+            )
+        };
+        if shared.cancelled() {
+            return Err(Error::cancelled());
+        }
+        match outcome.unreadable.take() {
+            Some(error) => Err(error),
+            None => Ok(outcome),
+        }
+    }
+
     /// [`BookSession::layout_chapter`] that can be cancelled and reports
     /// progress; see [`LayoutControl`]. The chapter is the only one reported.
     pub fn layout_chapter_with(
@@ -1845,6 +1985,32 @@ impl BookSession {
             spans.push_chapter(chapter_index, ChapterSpans::of(&laid_out.pages));
             self.lent(laid_out, spans, settings_key, key)
         })
+    }
+
+    /// 跡の宣言に、章の組版が使ったシートの文を付ける。
+    fn attach_rule_texts(
+        &self,
+        folded: &mut crate::explain::Folded,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let Some(chapter) = self.book.chapter(chapter_index) else {
+            return Ok(());
+        };
+        let own = chapter.css()?;
+        let user = settings.user_css.as_deref().filter(|user| !user.is_empty());
+        layout::explain::attach_texts(
+            folded,
+            &layout::explain::ChapterSheets {
+                book_css: self.book.book_css(),
+                chapter_css: own.map(|css| -> &str { css }),
+                layered: self.book.layered_css,
+                user_css: user,
+            },
+            cancelled,
+        );
+        Ok(())
     }
 
     fn layout_chapter_unguarded(

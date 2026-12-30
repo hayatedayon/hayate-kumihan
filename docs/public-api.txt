@@ -358,6 +358,8 @@ BookSession | struct | {  ..private }
     .paginate:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Paginated>
     .paginate_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Paginated>
     .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
+    .explain_style:fn<impl Into<ExplainTarget>>(self: &mut Self, target: impl Into, settings: &LayoutSettings, options: &ExplainOptions) -> Result<StyleExplanation>
+    .explain_style_with:fn<impl Into<ExplainTarget>, impl Into<LayoutControl<'c>>>(self: &mut Self, target: impl Into, settings: &LayoutSettings, options: &ExplainOptions, control: impl Into) -> Result<StyleExplanation>
     .layout_chapter_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
     .fixed_layout_spread_page_typeset:fn(self: &mut Self, spread: &FixedSpread, viewport: Size, settings: &LayoutSettings) -> Result<PageLayout>
     .fixed_layout_spread_page_typeset_with:fn(self: &mut Self, spread: &FixedSpread, viewport: Size, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<PageLayout>
@@ -540,6 +542,12 @@ DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Opt
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
     .into_arc:fn(self: Self) -> Option<Arc<Self>>
+ElementStep | struct [non_exhaustive] | {  ..private }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .tag:fn(self: &Self) -> &str
+    .id:fn(self: &Self) -> Option<&str>
+    .classes:fn(self: &Self) -> &[String]
 EncodedImage | struct [non_exhaustive] | { bytes: Arc<[u8]>, media_type: &'static str, exif_orientation: u8 }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -587,6 +595,14 @@ Error | struct | {  ..private }
     .new:fn<impl Into<String>>(kind: ErrorKind, message: impl Into) -> Self
 ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired, InvalidRegex, SourceChanged }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+ExplainOptions | struct [non_exhaustive] | { properties: Vec<String> }
+    traits: Clone, Debug, Default
+    auto: Send, Sync, Unpin
+    .new:fn() -> Self
+    .property:fn<impl Into<String>>(self: Self, name: impl Into) -> Self
+ExplainTarget | enum [non_exhaustive] | { Position(BookPosition) }
+    traits: Clone, Debug, Eq, From, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 FaceInfo | struct | {  ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
@@ -810,6 +826,9 @@ HyphenationPatterns | struct | {  ..private }
     auto: Send, Sync, Unpin
     .from_tex:fn(patterns: &str, exceptions: &str) -> Result<Self>
     .with_min_chars:fn(self: Self, before: usize, after: usize) -> Self
+IgnoredReason | enum [non_exhaustive] | { InvalidValue, SettingDecides, NotAColour, Reverted }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
 ImageHandle | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1161,6 +1180,15 @@ PreparedLinks | struct [non_exhaustive] | { unread: Vec<UnreadChapter>, truncate
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+PropertyTrace | struct [non_exhaustive] | {  ..private }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
+    .name:fn(self: &Self) -> &str
+    .computed:fn(self: &Self) -> Option<&str>
+    .winner:fn(self: &Self) -> Option<&StyleDeclaration>
+    .overridden:fn(self: &Self) -> &[StyleDeclaration]
+    .inherited_from:fn(self: &Self) -> Option<usize>
+    .is_winner_unknown:fn(self: &Self) -> bool
 Protection | enum [non_exhaustive] | { Unprotected, Drm, PasswordRequired }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1283,6 +1311,28 @@ StaleReason | enum [non_exhaustive] | { Book, Settings, Environment }
     auto: Send, Sync, Unpin
 StrokeOrder | enum [non_exhaustive] | { AboveFill, BelowFill }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+StyleDeclaration | struct [non_exhaustive] | {  ..private }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
+    .origin:fn(self: &Self) -> StyleOrigin
+    .selector:fn(self: &Self) -> Option<&str>
+    .specificity:fn(self: &Self) -> (u32, u32, u32)
+    .is_important:fn(self: &Self) -> bool
+    .value:fn(self: &Self) -> &str
+    .written_name:fn(self: &Self) -> &str
+    .layer:fn(self: &Self) -> Option<&str>
+    .conditions:fn(self: &Self) -> &[String]
+    .is_scoped:fn(self: &Self) -> bool
+    .ignored:fn(self: &Self) -> Option<IgnoredReason>
+StyleExplanation | struct [non_exhaustive] | {  ..private }
+    traits: Clone, Debug
+    auto: Send, Sync, Unpin
+    .element_path:fn(self: &Self) -> &[ElementStep]
+    .properties:fn(self: &Self) -> &[PropertyTrace]
+    .is_truncated:fn(self: &Self) -> bool
+StyleOrigin | enum [non_exhaustive] | { UserAgent, UserCss, Book, Inline, Attribute }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 SweepBrush | struct [non_exhaustive] | { center: Point, start_deg: f32, end_deg: f32, stops: Vec<ColorStop>, spread: GradientSpread }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

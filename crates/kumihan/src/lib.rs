@@ -238,6 +238,9 @@ mod emphasis_tests;
 #[cfg(feature = "epub")]
 mod epub;
 mod error;
+mod explain;
+#[cfg(test)]
+mod explain_tests;
 mod fingerprint;
 pub mod fixed_layout;
 #[cfg(feature = "epub")]
@@ -686,6 +689,10 @@ pub use display::{
     LineBox, LinkArea, Page, Rect, RectPlacement, RectView, SelfContainedSvg,
 };
 pub use error::{Error, ErrorKind, Result};
+pub use explain::{
+    ElementStep, ExplainOptions, ExplainTarget, IgnoredReason, PropertyTrace, StyleDeclaration,
+    StyleExplanation, StyleOrigin,
+};
 pub use fingerprint::BookFingerprint;
 pub use fonts::{
     FaceInfo, FaceSource, FontData, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage,
