@@ -1010,6 +1010,67 @@ fn what_lopdf_cannot_use_does_not_leave_the_key_undetermined() {
     check(&with_trailer(&base, &trailer, false), None).unwrap();
 }
 
+/// 後書きの鍵を拾う字句の走査が決める辞書の終わりは、値の解析の終わりと同じ。
+#[test]
+fn the_keys_of_a_trailer_end_where_its_value_ends() {
+    use crate::pdf_parse::{self, Budget};
+
+    let parse = |bytes: &[u8]| {
+        let mut budget = Budget {
+            held: usize::MAX,
+            scanned: usize::MAX,
+            unchecked: 0,
+        };
+        pdf_parse::direct(bytes, &mut budget)
+    };
+    let mut read = 0;
+    let mut check = |text: &[u8]| {
+        let Ok(value @ Object::Dictionary(_)) = parse(text) else {
+            return;
+        };
+        let shown = String::from_utf8_lossy(text).into_owned();
+        let length = trailer_keys(text).expect(&shown).length;
+        assert_eq!(parse(&text[..length]), Ok(value), "{shown:?}");
+        assert!(parse(&text[..length - 1]).is_err(), "{shown:?}");
+        read += 1;
+    };
+    let deep = |levels: usize| format!("{}{}", "<</a ".repeat(levels), "1>>".repeat(levels));
+    for text in [
+        "<</E (a\\)>>) /F 1>>tail",
+        "<</E <3E3E> /F 1>>>>",
+        "<</E 1 %>>\r /F 2>>>>",
+        "<</#3E#3E 1/E>>",
+        "<</E[<<>>]>>",
+        &deep(98),
+        &deep(99),
+        &deep(100),
+    ] {
+        check(text.as_bytes());
+    }
+    const TOKENS: [&str; 30] = [
+        "[", "]", "<<", ">>", "/a", "/#3E", "/", "1", "0", "R", "-", ".", "null", "true", "(", ")",
+        "\\", "<", ">", "4f", " ", "\n", "\r", "%c", "x", "(>>)", "<3E>", "%>>\r", "<</k 1>>",
+        "12 0 R",
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..200_000 {
+        let inside: String = (0..next(10)).map(|_| TOKENS[next(TOKENS.len())]).collect();
+        let text = match next(3) {
+            0 => format!("<</v {inside}>>>>"),
+            1 => format!("<<{inside}>> >>"),
+            _ => format!("<<{inside}"),
+        };
+        check(text.as_bytes());
+    }
+    assert!(read > 5000, "only {read} were dictionaries");
+}
+
 /// まとめて比べる区切りのどこに語があっても、順に見つける。
 #[test]
 fn a_word_is_found_wherever_it_lies() {

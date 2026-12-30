@@ -25,7 +25,7 @@ const ENTRY: usize = 320;
 /// 値を解けなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Failure {
-    /// lopdf が解かない字、途中で切れた字、この解析が扱わない形。
+    /// lopdf も値として読めない字（途中で切れた字、入れ子が深すぎる字を含む）。
     Syntax,
     /// 解いた値が予算に入らない。
     Held,
