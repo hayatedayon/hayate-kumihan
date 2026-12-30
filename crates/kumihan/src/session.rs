@@ -2599,6 +2599,10 @@ pub(crate) fn image_warnings(
                 LayoutWarningKind::LimitReached(Limit::SvgText),
                 format!("chapter {chapter_index}: the text of {name} is not drawn, as it is over the limit for an SVG"),
             ),
+            ImageProblem::FacesLeftOut => (
+                LayoutWarningKind::LimitReached(Limit::SvgText),
+                format!("chapter {chapter_index}: some fonts of the book are not used for the text of SVG images, as their copies are over the limit"),
+            ),
         };
         LayoutWarning {
             kind,
@@ -3768,6 +3772,41 @@ mod tests {
                 "{attr:?}"
             );
         }
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn fonts_left_out_of_svg_text_are_told_once_for_a_chapter() {
+        let font = Arc::new(font_with_widths("HayateSwapFont_", 100));
+        let svg = "<svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
+                   <text x=\"10\" y=\"50\" font-family=\"Two\">wide</text></svg>";
+        let mut book = BookParts {
+            title: "t".to_string(),
+            chapters: vec![ChapterPart {
+                href: "c.xhtml".to_string(),
+                xhtml: format!("<html><body>{svg}<p>a</p>{svg}</body></html>").into(),
+                linear: true,
+                ..Default::default()
+            }],
+            css_files: vec![(
+                "s.css".to_string(),
+                "@font-face { font-family: Two; src: url(f.ttf); unicode-range: U+61-7a; }"
+                    .to_string(),
+            )],
+            ..Default::default()
+        };
+        book.fonts.insert("f.ttf".to_string(), font);
+        let engine = Engine::new();
+        let mut session = engine.session(book.into_book()).unwrap();
+        crate::layout::RANGED_LIMIT.set(Some(0));
+        let laid = session.layout(&settings()).unwrap();
+        crate::layout::RANGED_LIMIT.set(None);
+        let told = laid
+            .warnings
+            .iter()
+            .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::SvgText))
+            .count();
+        assert_eq!(told, 1, "{:?}", laid.warnings);
     }
 
     /// `svg` の字のための一覧が持つ範囲の数は、範囲で分けた面の数に比例する（先の面の範囲を面ごとに

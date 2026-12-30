@@ -2478,6 +2478,8 @@ pub(crate) enum ImageProblem {
     OverLimit,
     /// SVG の字が上限を超えるので、字を描かない。
     TextLeftOut,
+    /// SVG の字に使う字体の写しが上限を超えるので、使わない面がある。
+    FacesLeftOut,
 }
 
 /// 1 回の組版で控える、画像にできなかったものの数の上限。
@@ -2525,6 +2527,10 @@ impl ReadNotes {
                 }
                 if image.text_left_out() {
                     self.note_image(ImageProblem::TextLeftOut, name.to_string());
+                }
+                // 章に 1 回だけ知らせるので、絵の名前は控えない。
+                if image.faces_left_out() {
+                    self.note_image(ImageProblem::FacesLeftOut, String::new());
                 }
             }
         }

@@ -1695,7 +1695,10 @@ pub enum Limit {
     TableColumns,
     /// The cap on the characters of the text of one SVG: 20,000, counting what
     /// references repeat. The SVG is drawn without its text, and the chapter
-    /// is laid out in full.
+    /// is laid out in full. Also the cap on the copies of `@font-face` fonts
+    /// with a `unicode-range` made for the text of SVG images: 256 MiB for one
+    /// set of fonts. The faces past it are not used there; this is reported
+    /// once for a chapter.
     SvgText,
     /// The names and descriptions that one chapter's accessibility tree builds from
     /// `aria-labelledby` and `aria-describedby` reached 4 Mi characters in total, or gathering

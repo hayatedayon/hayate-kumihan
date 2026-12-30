@@ -201,6 +201,8 @@ use svg::{
     SvgFontCache, SvgPreferred,
 };
 pub(crate) use svg::{Refused, SvgDrawn, SvgImage, TextArea, MAX_SVG_BYTES, MAX_SVG_ELEMENTS};
+#[cfg(all(test, feature = "svg"))]
+pub(crate) use svg_ranged::RANGED_LIMIT;
 use word_joins::WordWrap;
 
 /// 同じ整形の区間で共有する、まれな装飾（リンク・圏点・下線・背景・字形の上下ずれなど）。

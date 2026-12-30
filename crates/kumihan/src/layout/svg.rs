@@ -15,6 +15,8 @@ pub(crate) struct SvgFontDb {
     /// 表の中の字体と総称の割り当てを見分ける値。表を作るときに 1 回だけ計算する。
     print: u64,
     fallback: super::svg_resolver::Fallback,
+    /// 範囲のある面の写し。
+    copies: Arc<super::svg_ranged::Copies>,
 }
 
 #[cfg(feature = "svg")]
@@ -67,6 +69,10 @@ impl SvgImage {
     }
 
     pub(crate) fn text_left_out(&self) -> bool {
+        match self.0 {}
+    }
+
+    pub(crate) fn faces_left_out(&self) -> bool {
         match self.0 {}
     }
 
@@ -246,6 +252,8 @@ pub(super) type SvgFontCache = Option<(
 pub(crate) struct SvgImage {
     /// 字が多すぎて、字を描かないか。
     text_left_out: bool,
+    /// 字体の写しが上限を超えるので、使わない面があるか。
+    faces_left_out: bool,
     /// SVG の中身（SVGZ は展開したもの）。
     data: Arc<[u8]>,
     /// `data` が本の持つ中身でなく写しのときの、その長さ。
@@ -420,6 +428,8 @@ pub(super) fn open_svg(
         stop_if_cancelled()?;
     }
     drop(tree);
+    // 一度断った面は空のままなので、同じ一覧で字を描く後の SVG にも知らせる。
+    let faces_left_out = fonts.is_some_and(|fonts| fonts.copies.refused());
     let chapter_href = book_images.map_or("", |source| source.chapter_href);
     let base = book_images.and_then(|source| source.base.cloned().map(Box::new));
     let book_images = if draw_images {
@@ -451,6 +461,7 @@ pub(super) fn open_svg(
     );
     Ok(SvgImage {
         text_left_out,
+        faces_left_out,
         data,
         copied,
         key,
@@ -514,6 +525,11 @@ impl SvgImage {
     /// 字が多すぎて、字を描かないか。
     pub(crate) fn text_left_out(&self) -> bool {
         self.text_left_out
+    }
+
+    /// 字体の写しが上限を超えるので、使わない面があるか。
+    pub(crate) fn faces_left_out(&self) -> bool {
+        self.faces_left_out
     }
 
     /// 描けないと分かった中の画像のうち、名前で指されたもの（先頭の数件）。
@@ -1717,7 +1733,7 @@ fn push_ranged(
     id: resvg::usvg::fontdb::ID,
     (number, alias): (usize, &FontAlias),
     ranges: super::svg_ranged::Ranges,
-    copies: &Arc<std::sync::atomic::AtomicUsize>,
+    copies: &Arc<super::svg_ranged::Copies>,
 ) -> Option<resvg::usvg::fontdb::ID> {
     use resvg::usvg::fontdb::{Language, Source, Weight};
     use std::hash::{Hash, Hasher};
@@ -2052,7 +2068,7 @@ pub(super) fn build_svg_font_db(
             loaded.entry(name.clone()).or_insert(face.id);
         }
     }
-    let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let copies = Arc::<super::svg_ranged::Copies>::default();
     // 本文の家族を継いだ字は面の内部の名前で来るので、その面の family の面をすべて扱う。
     let inherited: std::collections::HashSet<&str> = own
         .iter()
@@ -2162,6 +2178,7 @@ pub(super) fn build_svg_font_db(
         db: Arc::new(db),
         print,
         fallback,
+        copies,
     })
 }
 

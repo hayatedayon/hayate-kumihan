@@ -4960,6 +4960,11 @@ impl ImageHandle {
         matches!(&self.inner.data, ImageData::Svg(svg, _) if svg.text_left_out())
     }
 
+    /// 字体の写しが上限を超え、使わない面がある SVG か。
+    pub(crate) fn faces_left_out(&self) -> bool {
+        matches!(&self.inner.data, ImageData::Svg(svg, _) if svg.faces_left_out())
+    }
+
     /// 中の画像のうち、描けないと分かり名前で指されたもの。
     pub(crate) fn refused_names(&self) -> &[String] {
         match &self.inner.data {

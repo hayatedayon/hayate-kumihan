@@ -2,11 +2,70 @@
 //! ので、範囲の外の字を文字の表から外す。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// 1 つの一覧が作る写しの大きさの合計の上限。超える面は、字の無い面になる。
 const MAX_RANGED_BYTES: usize = 256 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// 上限を下げて確かめる試験の値。
+    pub(crate) static RANGED_LIMIT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 1 つの一覧が作った写しの合計と、上限で断った面があったか。
+pub(super) struct Copies {
+    limit: usize,
+    total: AtomicUsize,
+    refused: AtomicBool,
+}
+
+impl Default for Copies {
+    fn default() -> Self {
+        let limit = MAX_RANGED_BYTES;
+        #[cfg(test)]
+        let limit = RANGED_LIMIT.get().unwrap_or(limit);
+        Self::new(limit)
+    }
+}
+
+impl Copies {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            total: AtomicUsize::new(0),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// `bytes` が入れば合計に足す。入らなければ足さず、断ったことを控える。
+    fn reserve(&self, bytes: usize) -> bool {
+        let mut total = self.total.load(Ordering::Relaxed);
+        while let Some(sum) = total.checked_add(bytes).filter(|&sum| sum <= self.limit) {
+            match self
+                .total
+                .compare_exchange_weak(total, sum, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(now) => total = now,
+            }
+        }
+        self.refused.store(true, Ordering::Relaxed);
+        false
+    }
+
+    /// 合計から戻す。
+    fn give_back(&self, bytes: usize) {
+        self.total.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// 上限で断った面があったか。
+    pub(super) fn refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
+    }
+}
 
 type Data = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
@@ -97,17 +156,17 @@ pub(super) struct Ranged {
     /// 持つ字の範囲（[`sorted`] の並び）。
     ranges: Ranges,
     /// この一覧が作った写しの合計。
-    total: Arc<AtomicUsize>,
+    copies: Arc<Copies>,
     made: OnceLock<Vec<u8>>,
 }
 
 impl Ranged {
-    pub(super) fn new(inner: Data, index: u32, ranges: Ranges, total: Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(inner: Data, index: u32, ranges: Ranges, copies: Arc<Copies>) -> Self {
         Self {
             inner,
             index,
             ranges,
-            total,
+            copies,
             made: OnceLock::new(),
         }
     }
@@ -121,15 +180,13 @@ impl AsRef<[u8]> for Ranged {
         }
         self.made.get_or_init(|| {
             let data: &[u8] = (*self.inner).as_ref();
-            let before = self.total.fetch_add(data.len(), Ordering::Relaxed);
-            if before.saturating_add(data.len()) > MAX_RANGED_BYTES {
+            if !self.copies.reserve(data.len()) {
                 return Vec::new();
             }
             let made = with_ranges(data, self.index, &self.ranges).unwrap_or_default();
             // 足した文字の表の分も数える。
-            let added = made.len().saturating_sub(data.len());
-            let before = self.total.fetch_add(added, Ordering::Relaxed);
-            if before.saturating_add(added) > MAX_RANGED_BYTES {
+            if !self.copies.reserve(made.len().saturating_sub(data.len())) {
+                self.copies.give_back(data.len());
                 return Vec::new();
             }
             made
@@ -259,5 +316,19 @@ mod tests {
         assert_eq!(font.charmap().map('B'), None);
         assert_eq!(font.charmap().map('D'), whole.map('D'));
         assert_eq!(font.charmap().map(' '), whole.map(' '));
+    }
+
+    /// 断った写しは合計に足さないので、後の小さい面は使える。
+    #[test]
+    fn a_refused_copy_leaves_room_for_a_smaller_one() {
+        let small: &'static [u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
+        let mut large = small.to_vec();
+        large.resize(small.len() * 4, 0);
+        let copies = Arc::new(Copies::new(small.len() * 3));
+        let ranged = |data: Data| Ranged::new(data, 0, [(0x41, 0x43)].into(), Arc::clone(&copies));
+        assert!(!copies.refused());
+        assert!(ranged(Arc::new(large)).as_ref().is_empty());
+        assert!(copies.refused());
+        assert!(!ranged(Arc::new(small)).as_ref().is_empty());
     }
 }
