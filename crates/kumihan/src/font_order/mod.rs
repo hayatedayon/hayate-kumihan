@@ -136,7 +136,14 @@ struct MatchKey {
 
 impl MatchKey {
     fn new(request: &Request<'_>, face: &FaceInfo, db: &Database, axes: &mut AxisCache) -> Self {
-        let weight_diff = request.weight.0.abs_diff(face.weight.0);
+        // 後でほどく本の面は、データベースの太さが宣言の値で、求める太さは字体の値から決める。
+        // 内部の名前の面は 1 つなので、太さで外さない。傾きと `weight`・`range` は宣言の値のままで、
+        // 面が 1 つなので結果に効かない。
+        let weight_diff = if crate::fonts::is_read_late(face) {
+            0
+        } else {
+            request.weight.0.abs_diff(face.weight.0)
+        };
         let style_diff = match (request.style, face.style) {
             (Style::Normal, Style::Normal)
             | (Style::Italic, Style::Italic)
@@ -312,7 +319,10 @@ struct Matches {
     near: HashMap<String, Near>,
     /// 文字種の組ごとの、先頭の並び（語によらない。等幅の指定は、語が空でないときだけ）。覚える数に
     /// 上限がある。漢字・注音を含む組は、漢字の字体の地域ごとに別の並びを持つ（`HeadSlots`）。
-    heads: HashMap<Vec<Script>, HeadSlots>,
+    /// 語ごとに引くので、速いハッシュにする。鍵は本の字の文字種の並びなので、種を持つ。
+    heads: HashMap<Vec<Script>, HeadSlots, foldhash::fast::RandomState>,
+    /// `heads` に足した組の数。上限に達したら、足した番号がいちばん小さい組を捨てる。
+    heads_added: u64,
 }
 
 /// 家族の、太さがちょうどでない面。同じ側（`MatchKey::same_side`）のものと、違う側のもの（どちらも近い順）。
@@ -329,6 +339,7 @@ struct Near {
 /// 地域の枠が共有の枠と重ならない。
 #[derive(Default)]
 struct HeadSlots {
+    added: u64,
     by_form: [Option<Arc<Vec<Vec<ID>>>>; HanForm::COUNT],
     shared: Option<Arc<Vec<Vec<ID>>>>,
 }
@@ -478,7 +489,11 @@ impl Order {
 /// 指定に近い順の面の並べ方を、指定ごとに覚える。字体の一覧が変わったら `clear` する。
 #[derive(Default)]
 pub(crate) struct MatchCache {
-    entries: HashMap<String, Matches>,
+    /// 指定の鍵から、`matches` の番号。
+    entries: HashMap<String, usize>,
+    matches: Vec<Matches>,
+    /// `last` の指定の番号。同じ指定が続く間は、鍵を引き直さない。
+    current: Option<usize>,
     /// 面ごとの太さの軸の範囲。
     axes: AxisCache,
     /// 前に引いた指定（同じ指定が続くとき、鍵を組み立て直さない）。
@@ -493,9 +508,15 @@ const MATCH_CACHE_LIMIT: usize = 256;
 impl MatchCache {
     /// 字体の一覧が変わったとき（面を足した・外した）に呼ぶ。
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        self.forget_matches();
         self.axes.clear();
         self.last = None;
+    }
+
+    fn forget_matches(&mut self) {
+        self.entries.clear();
+        self.matches.clear();
+        self.current = None;
     }
 }
 
@@ -544,6 +565,38 @@ impl LastRequest {
             monospace: request.monospace,
             mincho: request.mincho,
         }
+    }
+
+    /// 控えを入れ替える。前の控えの確保を使い回す。
+    fn set(&mut self, os: Os, extra_forbidden: &[&str], request: &Request<'_>) {
+        self.os = os;
+        self.extra_forbidden.truncate(extra_forbidden.len());
+        for (i, family) in extra_forbidden.iter().enumerate() {
+            match self.extra_forbidden.get_mut(i) {
+                Some(slot) => {
+                    slot.clear();
+                    slot.push_str(family);
+                }
+                None => self.extra_forbidden.push((*family).to_string()),
+            }
+        }
+        match (&mut self.family, request.family) {
+            (OwnedFamily::Name(slot), Family::Name(name)) => {
+                slot.clear();
+                slot.push_str(name);
+            }
+            (slot, family) => {
+                *slot = match (family, generic_code(family)) {
+                    (Family::Name(name), _) => OwnedFamily::Name(name.to_string()),
+                    (_, code) => OwnedFamily::Generic(code.unwrap_or(0)),
+                };
+            }
+        }
+        self.weight = request.weight;
+        self.stretch = request.stretch;
+        self.style = request.style;
+        self.monospace = request.monospace;
+        self.mincho = request.mincho;
     }
 
     fn is(&self, os: Os, extra_forbidden: &[&str], request: &Request<'_>) -> bool {
@@ -629,18 +682,25 @@ pub(crate) fn candidates_cached(
     scripts: &[Script],
     word: &str,
 ) -> Order {
-    if cache.entries.len() >= MATCH_CACHE_LIMIT {
-        cache.entries.clear();
+    if cache.matches.len() >= MATCH_CACHE_LIMIT {
+        cache.forget_matches();
     }
     if !cache
         .last
         .as_ref()
         .is_some_and(|last| last.is(os, extra_forbidden, request))
     {
+        cache.current = None;
         request_key(&mut cache.key, os, extra_forbidden, request);
-        cache.last = Some(LastRequest::of(os, extra_forbidden, request));
+        match cache.last.as_mut() {
+            Some(last) => last.set(os, extra_forbidden, request),
+            None => cache.last = Some(LastRequest::of(os, extra_forbidden, request)),
+        }
     }
-    if !cache.entries.contains_key(cache.key.as_str()) {
+    if cache.current.is_none() {
+        cache.current = cache.entries.get(cache.key.as_str()).copied();
+    }
+    if cache.current.is_none() {
         let keys = match_keys(db, &mut cache.axes, request);
         let forbidden: Vec<&&str> = os.forbidden().iter().chain(extra_forbidden).collect();
         let tail: Arc<[ID]> = keys
@@ -665,21 +725,21 @@ pub(crate) fn candidates_cached(
         } else {
             (None, None)
         };
-        cache.entries.insert(
-            cache.key.clone(),
-            Matches {
-                keys,
-                first: HashMap::new(),
-                tail,
-                default,
-                default_near,
-                default_other,
-                near: HashMap::new(),
-                heads: HashMap::new(),
-            },
-        );
+        cache.current = Some(cache.matches.len());
+        cache.entries.insert(cache.key.clone(), cache.matches.len());
+        cache.matches.push(Matches {
+            keys,
+            first: HashMap::new(),
+            tail,
+            default,
+            default_near,
+            default_other,
+            near: HashMap::new(),
+            heads: HashMap::default(),
+            heads_added: 0,
+        });
     }
-    let Some(matches) = cache.entries.get_mut(cache.key.as_str()) else {
+    let Some(matches) = cache.current.and_then(|i| cache.matches.get_mut(i)) else {
         // 入れたばかりなので、ここへは来ない。
         return Order {
             head: Arc::new(Vec::new()),
@@ -696,6 +756,7 @@ pub(crate) fn candidates_cached(
         default_other,
         near,
         heads,
+        heads_added,
     } = matches;
     // 先頭の並びは語によらない。ただし等幅の指定は、語が空のときだけ並びが違う（既定の面だけ）。
     let cacheable = !is_mono || !word.is_empty();
@@ -850,13 +911,24 @@ pub(crate) fn candidates_cached(
     let head = Arc::new(out);
     if cacheable {
         // 上限で捨てるのは、新しい組を足すときだけ（覚えてある組に別の地域の枠を足すときは捨てない）。
-        if !heads.contains_key(scripts) && heads.len() >= HEADS_LIMIT {
-            heads.clear();
-        }
         if let Some(slots) = heads.get_mut(scripts) {
             slots.put(slot, Arc::clone(&head));
         } else {
-            let mut slots = HeadSlots::default();
+            if heads.len() >= HEADS_LIMIT {
+                // 全部を捨てると、上限より多い組が交互に出る章で、語ごとに作り直す。
+                let oldest = heads
+                    .iter()
+                    .min_by_key(|(_, slots)| slots.added)
+                    .map(|(scripts, _)| scripts.clone());
+                if let Some(oldest) = oldest {
+                    heads.remove(&oldest);
+                }
+            }
+            *heads_added += 1;
+            let mut slots = HeadSlots {
+                added: *heads_added,
+                ..HeadSlots::default()
+            };
             slots.put(slot, Arc::clone(&head));
             heads.insert(scripts.to_vec(), slots);
         }

@@ -20,8 +20,8 @@ pub struct ElemRef {
     pub type_count: u32,
     /// `colspan` attribute (`td`/`th` only, default 1).
     pub colspan: u8,
-    /// `rowspan` attribute (`td`/`th` only, default 1).
-    pub rowspan: u8,
+    /// `rowspan` attribute (`td`/`th` only, default 1; 0 spans to the end of the row group).
+    pub rowspan: u16,
     /// No element children and no text (`:empty`).
     pub is_empty: bool,
     /// 名前空間と属性（木の要素と共有する）。
@@ -35,11 +35,21 @@ pub struct ElemRef {
 impl PartialEq for ElemRef {
     fn eq(&self, other: &Self) -> bool {
         self.sibling_index == other.sibling_index
-            && self.depth == other.depth
-            && self.tag == other.tag
             && self.type_index == other.type_index
             && self.sibling_count == other.sibling_count
             && self.type_count == other.type_count
+            && self.eq_apart_from_position(other)
+    }
+}
+
+impl Eq for ElemRef {}
+
+impl ElemRef {
+    /// 兄弟の中の位置（何番目か・何個あるか）を除いて等しいか。位置を見る指定の無いスタイルシートでは、
+    /// 親が同じでこれが真の要素どうしは、同じスタイルになる。
+    pub(crate) fn eq_apart_from_position(&self, other: &Self) -> bool {
+        self.depth == other.depth
+            && self.tag == other.tag
             && self.is_empty == other.is_empty
             && self.colspan == other.colspan
             && self.rowspan == other.rowspan
@@ -49,21 +59,35 @@ impl PartialEq for ElemRef {
             && self.href() == other.href()
             && self.epub_type() == other.epub_type()
             && self.namespace() == other.namespace()
+            && self.media_src_len() == other.media_src_len()
+            && self.full_src() == other.full_src()
             && self.attrs() == other.attrs()
             && self.attr_namespaces() == other.attr_namespaces()
+            && self.columns() == other.columns()
             && self.rel.eq_rel(&other.rel)
     }
 }
 
-impl Eq for ElemRef {}
-
 impl std::hash::Hash for ElemRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.sibling_index.hash(state);
+        self.sibling_count.hash(state);
+        self.type_index.hash(state);
+        self.type_count.hash(state);
+        self.hash_apart_from_position(state);
+    }
+}
+
+impl ElemRef {
+    /// `eq_apart_from_position` と合う hash。
+    pub(crate) fn hash_apart_from_position<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
         // 関係は、一覧の長さと、前・次の兄弟と子の印を入れる（`Rel::hash_rel`）。
         // 等しい要素どうしは同じ hash 値になる。
         self.tag.hash(state);
         self.namespace().hash(state);
         self.attr_namespaces().hash(state);
+        self.columns().len().hash(state);
         self.depth.hash(state);
         self.class.hash(state);
         self.id.hash(state);
@@ -73,10 +97,7 @@ impl std::hash::Hash for ElemRef {
         self.rowspan.hash(state);
         self.epub_type().hash(state);
         self.attrs().hash(state);
-        self.sibling_index.hash(state);
-        self.sibling_count.hash(state);
-        self.type_index.hash(state);
-        self.type_count.hash(state);
+        self.media_src_len().hash(state);
         self.is_empty.hash(state);
         self.rel.hash_rel(state);
     }
@@ -144,6 +165,11 @@ impl ElemRef {
         self.own.as_deref().and_then(|o| o.style.as_deref())
     }
 
+    /// `style` に `lh` の字があるか。
+    pub(crate) fn style_mentions_lh(&self) -> bool {
+        self.own.as_deref().is_some_and(|o| o.style_lh)
+    }
+
     /// Raw `href` attribute (`a` elements only).
     pub fn href(&self) -> Option<&str> {
         self.own.as_deref().and_then(|o| o.href.as_deref())
@@ -155,12 +181,55 @@ impl ElemRef {
         self.own.as_deref().and_then(|o| o.epub_type.as_deref())
     }
 
+    pub(super) fn drop_relations(&mut self) {
+        self.rel = Rel::default();
+    }
+
+    /// `keep` の属性と、`epub:type`・リンク先のほかを手放す。
+    pub(super) fn keep_attrs(&mut self, keep: &[&str]) {
+        self.class = None;
+        if let Some(data) = &self.attr_data {
+            let extra = data.namespace.is_some()
+                || !data.attr_namespaces.is_empty()
+                || data.attrs.iter().any(|(k, _)| !keep.contains(&k.as_str()));
+            if extra {
+                let attrs: Box<[_]> = data
+                    .attrs
+                    .iter()
+                    .filter(|(k, _)| keep.contains(&k.as_str()))
+                    .cloned()
+                    .collect();
+                self.attr_data = (!attrs.is_empty()).then(|| {
+                    Arc::new(AttrData {
+                        attrs,
+                        ..AttrData::default()
+                    })
+                });
+            }
+        }
+        if let Some(own) = &self.own {
+            if own.style.is_some() {
+                let own = OwnData {
+                    style: None,
+                    style_lh: false,
+                    ..OwnData::clone(own)
+                };
+                self.own = (own != OwnData::default()).then(|| Arc::new(own));
+            }
+        }
+    }
+
     fn attr_data_mut(&mut self) -> &mut AttrData {
         Arc::make_mut(self.attr_data.get_or_insert_with(Default::default))
     }
 
     fn own_mut(&mut self) -> &mut OwnData {
         Arc::make_mut(self.own.get_or_insert_with(Default::default))
+    }
+
+    /// `display` で作る表の列の要素を足す。
+    pub(crate) fn add_column(&mut self, column: ElemRef) {
+        self.attr_data_mut().columns.push(column);
     }
 
     pub(crate) fn set_namespace(&mut self, v: Option<String>) {
@@ -181,7 +250,9 @@ impl ElemRef {
 
     #[cfg(test)]
     pub(crate) fn set_style(&mut self, v: Option<String>) {
-        self.own_mut().style = v;
+        let own = self.own_mut();
+        own.style_lh = v.as_deref().is_some_and(|s| s.contains("lh"));
+        own.style = v;
     }
 
     pub(crate) fn set_href(&mut self, v: Option<String>) {
@@ -205,13 +276,15 @@ impl ElemRef {
     ) {
         self.class = class;
         self.id = id;
+        let mut own = own;
+        own.style_lh = own.style.as_deref().is_some_and(|s| s.contains("lh"));
         self.own = if own == OwnData::default() {
             None
         } else {
             Some(Arc::new(own))
         };
         self.colspan = colspan.min(255) as u8;
-        self.rowspan = rowspan.min(255) as u8;
+        self.rowspan = u16::try_from(rowspan).unwrap_or(u16::MAX);
     }
 
     /// 前の兄弟の一覧（古いほうから）と、その要素を引く木、窓の先頭の位置。
@@ -274,6 +347,7 @@ impl ElemRef {
                 .sum::<usize>()
         };
         string_heap_bytes(&self.tag)
+            + self.media_src_len()
             + opt(self.namespace())
             + tag_opt(&self.class)
             + tag_opt(&self.id)
@@ -282,11 +356,16 @@ impl ElemRef {
             + opt(self.epub_type())
             + pairs(self.attr_namespaces())
             + tag_pairs(self.attrs())
+            + self
+                .columns()
+                .iter()
+                .map(|c| std::mem::size_of::<ElemRef>() + c.heap_bytes())
+                .sum::<usize>()
     }
 
     /// 属性とスタイルを落とし、クラスと `id` を短くした要素。リンク先（`href`）は残す。
     /// 表の文字列の合計が上限を超えたあとで、文字列の大きい要素を行にするときに使う。
-    /// `href` は `MAX_ATTR_VALUE_BYTES` で切れていて、その要素の開きタグ自身の文字から取った値。
+    /// `href` は `MAX_DESTINATION_VALUE_BYTES` で切れていて、その要素の開きタグ自身の文字から取った値。
     /// 1 つの開きタグから行は高々 2 つ（本体と合成の行）なので、残しても、行の `href` の合計は
     /// 入力の長さの 2 倍を超えない。`<html>` の作り直しで写す分は、作り直しの予算が別に抑える。
     /// 残さないと、リンクが効かなくなる。
@@ -312,6 +391,32 @@ impl ElemRef {
             out.set_href(Some(href.to_string()));
         }
         out
+    }
+
+    /// 表の列の要素（`table` と `colgroup` だけが持つ）。
+    pub(crate) fn columns(&self) -> &[ElemRef] {
+        self.attr_data.as_deref().map_or(&[], |d| &d.columns)
+    }
+
+    /// 音声・映像の `src` の全部。要素の木の値の上限より短ければ、属性の値と同じ。
+    pub(crate) fn full_src(&self) -> Option<&str> {
+        self.attr_data
+            .as_deref()
+            .and_then(|d| d.media_src.as_deref())
+            .or_else(|| self.attr("src"))
+    }
+
+    /// [`Self::full_src`] を、写さずに分け合う形で返す。長い値のときだけ `Some`。
+    pub(crate) fn long_src(&self) -> Option<&Arc<str>> {
+        self.attr_data.as_deref().and_then(|d| d.media_src.as_ref())
+    }
+
+    fn media_src_len(&self) -> usize {
+        self.long_src().map_or(0, |src| src.len())
+    }
+
+    pub(super) fn set_media_src(&mut self, src: Arc<str>) {
+        self.attr_data_mut().media_src = Some(src);
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {

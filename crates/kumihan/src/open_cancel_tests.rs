@@ -57,12 +57,12 @@ fn bytes_looks(what: &str, bytes: &[u8], format: Format) -> usize {
 
 #[cfg(feature = "comic")]
 fn comic(pages: usize, page_bytes: usize) -> Vec<u8> {
-    let entries: Vec<(String, Vec<u8>)> = (0..pages)
-        .map(|n| (format!("{n}.png"), noise(page_bytes)))
+    let entries: Vec<(String, std::sync::Arc<[u8]>)> = (0..pages)
+        .map(|n| (format!("{n}.png"), noise(page_bytes).into()))
         .collect();
     let borrowed: Vec<(&str, Vec<u8>)> = entries
         .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .map(|(name, bytes)| (name.as_str(), bytes.to_vec()))
         .collect();
     zip_of(&borrowed)
 }

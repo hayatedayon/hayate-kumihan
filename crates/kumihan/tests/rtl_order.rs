@@ -9,13 +9,13 @@
 //! すべて直ったら印を消す（正しい期待値はもう書いてある）。一部だけ直ったら、印の値を今の値に書き直す。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod rtl_books;
 mod rtl_lines;
 
 use hayate_kumihan::display::{GlyphOrientation, GlyphRole};
-use hayate_kumihan::{
-    formats::Format, DisplayItem, Engine, GlyphPlacement, LayoutSettings, Page, WritingMode,
-};
+use hayate_kumihan::{formats::Format, Engine, Glyph, LayoutSettings, Page, WritingMode};
 use rtl_lines::Line;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -39,10 +39,10 @@ impl Laid {
             .collect()
     }
 
-    fn glyphs(&self) -> impl Iterator<Item = &GlyphPlacement> {
+    fn glyphs(&self) -> impl Iterator<Item = Glyph<'_>> {
         self.pages.iter().flat_map(|page| {
-            page.items().iter().filter_map(|item| match item {
-                DisplayItem::Glyph(g) => Some(g),
+            flat(page).into_iter().filter_map(|item| match item {
+                Flat::Glyph(g) => Some(g),
                 _ => None,
             })
         })
@@ -188,13 +188,13 @@ const ORDERS: &[Order] = &[
     Order {
         book: "rtl-list",
         right: &["δθα・", "ξκκϝϛ・", "ϛζνϛ.1", "τβϙα.2"],
-        now: Some(&["・αθδ", "・ϛϝκκξ", "1.ϛνζϛ", "2.αϙβτ"]),
+        now: Some(&["・αθδ", "・ϛϝκκξ", "1. ϛνζϛ", "2. αϙβτ"]),
         waits_for: TABLES,
     },
     Order {
         book: "rtl-table",
         right: &["ξκκϝϛ|δθα", "abc|123"],
-        now: Some(&["αθδ|ϛϝκκξ", "123|abc"]),
+        now: Some(&["ϛϝκκξ|αθδ", "abc|123"]),
         waits_for: TABLES,
     },
     Order {
@@ -794,9 +794,9 @@ fn digest(page: &Page, detail: &mut String) -> u64 {
         }
     };
     let tenth = |v: f32| (v * 10.0).round() as i64;
-    for item in page.items() {
+    for item in flat(page) {
         match item {
-            DisplayItem::Glyph(g) => {
+            Flat::Glyph(g) => {
                 let cell = g.cell();
                 let range = g.text_range();
                 put(&[
@@ -808,10 +808,16 @@ fn digest(page: &Page, detail: &mut String) -> u64 {
                     tenth(cell.y),
                     tenth(cell.width),
                     tenth(cell.height),
-                    i64::from(g.orientation() == GlyphOrientation::Sideways),
+                    match g.orientation() {
+                        GlyphOrientation::Upright => 0,
+                        GlyphOrientation::Sideways => 1,
+                        GlyphOrientation::TurnedRight => 2,
+                        GlyphOrientation::TurnedLeft => 3,
+                        _ => -1,
+                    },
                 ]);
             }
-            DisplayItem::Rect(r) => {
+            Flat::Rect(r) => {
                 let rect = r.rect();
                 put(&[
                     2,
@@ -821,7 +827,7 @@ fn digest(page: &Page, detail: &mut String) -> u64 {
                     tenth(rect.height),
                 ]);
             }
-            DisplayItem::Image(i) => {
+            Flat::Image(i) => {
                 let rect = i.rect();
                 put(&[
                     3,
@@ -831,7 +837,6 @@ fn digest(page: &Page, detail: &mut String) -> u64 {
                     tenth(rect.height),
                 ]);
             }
-            _ => put(&[0]),
         }
     }
     hash

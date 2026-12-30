@@ -1,0 +1,38 @@
+[
+  {
+    "at": {
+      "chapter": 0,
+      "offset": 1
+    },
+    "source": {
+      "book": "images/a.png"
+    },
+    "alt": "絵"
+  },
+  {
+    "at": {
+      "chapter": 0,
+      "offset": 1
+    },
+    "source": {
+      "external": "https://example.com/a.png"
+    },
+    "alt": "絵"
+  },
+  {
+    "at": {
+      "chapter": 0,
+      "offset": 1
+    },
+    "source": "data",
+    "alt": "絵"
+  },
+  {
+    "at": {
+      "chapter": 0,
+      "offset": 1
+    },
+    "source": "inline-svg",
+    "alt": "絵"
+  }
+]

@@ -1,6 +1,7 @@
 //! PDF の字の読み取り: フォントごとの文字への対応と、内容の流れの文字列の復号。
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use lopdf::{Dictionary, Document, Object};
 
@@ -233,14 +234,23 @@ fn glyph_name_text(name: &str) -> Option<String> {
 }
 
 /// 文字列 `bytes` を復号して `out` に足し、文字コード 1 つごとに、そのコード、
-/// 1 バイトのコードか、足した字数を `each` に渡す。
+/// 1 バイトのコードか、足した字を `each` に渡す。
 pub(super) fn decode_text(
     out: &mut String,
     bytes: &[u8],
     font: Option<&FontInfo>,
-    mut each: impl FnMut(u32, bool, usize),
+    mut each: impl FnMut(u32, bool, &str),
 ) {
     let code_len = font.map(|f| f.code_len).unwrap_or(1).max(1);
+    // 対応表の無い 1 バイトのフォントは、表を引かずに 1 バイトずつ読む。
+    if code_len == 1 && font.is_none_or(|f| f.to_unicode.is_empty() && f.differences.is_empty()) {
+        for &byte in bytes {
+            let before = out.len();
+            push_single_byte(out, u32::from(byte));
+            each(u32::from(byte), true, &out[before..]);
+        }
+        return;
+    }
     let mut i = 0;
     while i < bytes.len() {
         let take = code_len.min(bytes.len() - i);
@@ -257,23 +267,7 @@ pub(super) fn decode_text(
         {
             out.push_str(&text);
         } else if code_len == 1 {
-            // WinAnsiEncoding approximation: Latin-1 plus the
-            // printable range 0x80..0x9F mapped roughly.
-            let ch = match code {
-                0x80 => '\u{20AC}',
-                0x85 => '\u{2026}',
-                0x91 => '\u{2018}',
-                0x92 => '\u{2019}',
-                0x93 => '\u{201C}',
-                0x94 => '\u{201D}',
-                0x95 => '\u{2022}',
-                0x96 => '\u{2013}',
-                0x97 => '\u{2014}',
-                c => char::from_u32(c).unwrap_or('\u{FFFD}'),
-            };
-            if ch != '\0' {
-                out.push(ch);
-            }
+            push_single_byte(out, code);
         } else if let Some(ch) = char::from_u32(code) {
             // Identity mapping fallback for CID fonts without
             // ToUnicode: often wrong, but keeps text searchable
@@ -282,14 +276,65 @@ pub(super) fn decode_text(
                 out.push(ch);
             }
         }
-        each(code, take == 1, out[before..].chars().count());
+        each(code, take == 1, &out[before..]);
+    }
+}
+
+/// 対応表に無い 1 バイトのコードの字を足す。WinAnsiEncoding の近似で、Latin-1 に
+/// 0x80..0x9F の主な字を足す。
+#[inline]
+fn push_single_byte(out: &mut String, code: u32) {
+    let ch = match code {
+        0x80 => '\u{20AC}',
+        0x85 => '\u{2026}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        c => char::from_u32(c).unwrap_or('\u{FFFD}'),
+    };
+    if ch != '\0' {
+        out.push(ch);
+    }
+}
+
+/// 控えておく、字の対応の数の上限。超えた後のフォントはページごとに読み直す。
+const MAX_CACHED_CODES: usize = 400_000;
+
+/// 本 1 冊で使い回す、フォントの字の対応。鍵はフォントの物の番号。
+#[derive(Default)]
+pub(super) struct FontCache {
+    fonts: HashMap<lopdf::ObjectId, Rc<FontInfo>>,
+    codes: usize,
+}
+
+impl FontCache {
+    fn get(&mut self, doc: &Document, obj: &Object) -> Option<Rc<FontInfo>> {
+        let id = obj.as_reference().ok();
+        if let Some(found) = id.and_then(|id| self.fonts.get(&id)) {
+            return Some(found.clone());
+        }
+        let info = Rc::new(font_info(doc, dict_of(doc, obj)?));
+        // 対応の無いフォントも 1 つと数え、数だけでも増え続けないようにする。
+        let codes = 1 + info.to_unicode.len() + info.differences.len();
+        if let Some(id) = id {
+            if self.codes.saturating_add(codes) <= MAX_CACHED_CODES {
+                self.codes += codes;
+                self.fonts.insert(id, info.clone());
+            }
+        }
+        Some(info)
     }
 }
 
 pub(super) fn page_fonts(
     doc: &Document,
     resources: Option<&Dictionary>,
-) -> HashMap<String, FontInfo> {
+    cache: &mut FontCache,
+) -> HashMap<String, Rc<FontInfo>> {
     let mut fonts = HashMap::new();
     let Some(font_dict) = resources
         .and_then(|r| get(doc, r, "Font"))
@@ -301,11 +346,8 @@ pub(super) fn page_fonts(
         if fonts.len() >= 1024 {
             break;
         }
-        if let Some(dict) = dict_of(doc, obj) {
-            fonts.insert(
-                String::from_utf8_lossy(name).into_owned(),
-                font_info(doc, dict),
-            );
+        if let Some(info) = cache.get(doc, obj) {
+            fonts.insert(String::from_utf8_lossy(name).into_owned(), info);
         }
     }
     fonts

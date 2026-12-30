@@ -6,7 +6,7 @@ use crate::css::SelectorRelations;
 use crate::html::{parse_blocks_for_layout, ElemId, ElemRef, ElemTable};
 
 fn read(xhtml: &str, rel: SelectorRelations) -> ElemTable {
-    let (_, elems, _) = parse_blocks_for_layout(xhtml, "c.xhtml", rel);
+    let (_, elems, _) = parse_blocks_for_layout(xhtml, "c.xhtml", rel, false);
     elems
 }
 
@@ -24,6 +24,8 @@ fn prev_next() -> SelectorRelations {
         next_siblings: true,
         has_tree: false,
         br_order: false,
+        positional: false,
+        table_display: false,
     }
 }
 

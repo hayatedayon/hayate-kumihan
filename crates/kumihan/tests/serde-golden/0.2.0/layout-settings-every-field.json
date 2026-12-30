@@ -22,6 +22,7 @@
     ]
   },
   "line_pitch": 30.0,
+  "line_pitch_mode": "base",
   "ruby_scale": 0.4,
   "ruby_visible": false,
   "letter_spacing": 1.5,

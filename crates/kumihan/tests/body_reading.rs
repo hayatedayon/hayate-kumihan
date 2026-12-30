@@ -1,13 +1,12 @@
 //! ブラウザなら出る章の字が、本文から消えないこと。
 
-use hayate_kumihan::book::chapter_plain_text;
-use hayate_kumihan::Book;
+use hayate_kumihan::{Book, BookBuilder};
 
 /// `body` の中身を読んだ本文。
 fn plain(body: &str) -> String {
     let html = format!("<html><head><title>t</title></head><body>{body}</body></html>");
     let book = Book::from_html(&html, "c.xhtml").unwrap();
-    chapter_plain_text(&book.chapters[0])
+    book.chapter(0).unwrap().plain_text().unwrap().to_string()
 }
 
 fn check(cases: &[(&str, &str)]) {
@@ -40,8 +39,8 @@ fn a_break_in_a_ruby_reading_is_not_a_character_of_the_text() {
             "<p><ruby>漢<rtc><rt>か<br></br>ん</rt></rtc></ruby>字</p>",
             "漢字",
         ),
-        // 読みの外の改行は、今までどおり。
-        ("<p><ruby>漢<br/><rt>かん</rt></ruby></p>", "\n漢"),
+        // 親文字の中の改行は、書いた位置の本文の改行。
+        ("<p><ruby>漢<br/><rt>かん</rt></ruby></p>", "漢\n"),
     ]);
 }
 
@@ -117,10 +116,15 @@ fn a_less_than_that_starts_no_tag_is_text() {
         ("<p>a<", "a<"),
         ("<p>a < b <c", "a < b"),
     ] {
-        let book = Book::from_html("<p>x</p>", "c.xhtml").unwrap();
-        let mut chapter = book.chapters[0].clone();
-        chapter.xhtml = xhtml.into();
-        assert_eq!(chapter_plain_text(&chapter), expected, "{xhtml:?}");
+        let book = BookBuilder::new()
+            .chapter_html("c.xhtml", xhtml)
+            .build()
+            .unwrap();
+        assert_eq!(
+            book.chapter(0).unwrap().plain_text().unwrap(),
+            expected.into(),
+            "{xhtml:?}"
+        );
     }
 }
 
@@ -139,9 +143,14 @@ fn text_after_the_last_tag_is_read_while_the_root_is_open() {
         ("<br/>junk", "\njunk"),
         ("<html><body><p>a</p>\n  ", "a"),
     ] {
-        let book = Book::from_html("<p>x</p>", "c.xhtml").unwrap();
-        let mut chapter = book.chapters[0].clone();
-        chapter.xhtml = xhtml.into();
-        assert_eq!(chapter_plain_text(&chapter), expected, "{xhtml:?}");
+        let book = BookBuilder::new()
+            .chapter_html("c.xhtml", xhtml)
+            .build()
+            .unwrap();
+        assert_eq!(
+            book.chapter(0).unwrap().plain_text().unwrap(),
+            expected.into(),
+            "{xhtml:?}"
+        );
     }
 }

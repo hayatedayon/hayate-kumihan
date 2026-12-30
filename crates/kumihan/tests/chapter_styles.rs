@@ -1,10 +1,12 @@
 //! 章が `<head>` などで指定するスタイルシートを、本文と同じ区切り方で探すことを確かめる。
 //! 本は、テストの中で小さく作る。
 #![cfg(feature = "epub")]
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::*;
-use hayate_kumihan::{DisplayItem, Engine};
+use hayate_kumihan::Engine;
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -48,8 +50,8 @@ fn glyphs(tag: &str, head: &str, body: &str) -> usize {
         .pages;
     pages
         .iter()
-        .flat_map(|p| p.items())
-        .filter(|i| matches!(i, DisplayItem::Glyph(_)))
+        .flat_map(flat)
+        .filter(|i| matches!(i, Flat::Glyph(_)))
         .count()
 }
 

@@ -10,10 +10,11 @@
 //! in this MIT core.
 
 use crate::book::{
-    BookParts, BookWarningKind, Chapter, ChapterPart, Error, Metadata, PageProgressionDirection,
-    Result, TocEntry, Warnings,
+    BookParts, BookWarningKind, ChapterPart, Error, Metadata, PageProgressionDirection, Result,
+    TocEntry, Warnings,
 };
 use crate::formats::{decode_entities, escape_html};
+use crate::xml_text::XmlText;
 use crate::Limit;
 use std::collections::HashMap;
 use std::io::Read;
@@ -34,27 +35,28 @@ fn title_hint(path: &Path) -> String {
         .unwrap_or_else(|| "無題".to_string())
 }
 
-fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> Chapter {
+fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> ChapterPart {
     ChapterPart {
         href: href.to_string(),
         xhtml: format!(
             "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{}</body></html>",
             escape_html(title),
             body
-        ),
+        ).into(),
         linear: true,
         spine_index,
         idref: None,
         semantic_types: Vec::new(),
         continued: false,
         itemref_id: None,
+        marks: Default::default(),
     }
 }
 
 fn finish_book(
     title: String,
     creators: Vec<String>,
-    chapters: Vec<Chapter>,
+    chapters: Vec<ChapterPart>,
     images: HashMap<String, Vec<u8>>,
     toc: Vec<TocEntry>,
     warnings: Warnings,
@@ -229,26 +231,10 @@ pub(crate) fn docx_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<
     }
     let (mut title, mut creators) = (title_hint(path), Vec::new());
     if let Some(core) = xml_text(&files, "docProps/core.xml") {
-        let mut reader = quick_xml::Reader::from_str(&core);
-        let mut capture: Option<String> = None;
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) => {
-                    capture = Some(local_name(e.name().as_ref()).to_string());
-                }
-                Ok(quick_xml::events::Event::Text(t)) => {
-                    let text = decode_entities(&t).trim().to_string();
-                    if !text.is_empty() {
-                        match capture.as_deref() {
-                            Some("title") => title = text,
-                            Some("creator") => creators.push(text),
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(quick_xml::events::Event::Eof) => break,
-                Err(_) => break,
-                _ => {}
+        for (field, text) in xml_fields(&core, &["title", "creator"]) {
+            match field {
+                "title" => title = text,
+                _ => creators.push(text),
             }
         }
     }
@@ -259,6 +245,47 @@ pub(crate) fn docx_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<
     let mut book = finish_book(title, creators, chapters, images, Vec::new(), warnings);
     book.toc = heading_toc(&book);
     Ok(book)
+}
+
+/// `names` の要素（名前空間の接頭辞を除いた名前）の、空でない字を文書の順に返す。
+fn xml_fields<'a>(source: &str, names: &[&'a str]) -> Vec<(&'a str, String)> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(source);
+    let mut capture: Option<&'a str> = None;
+    let mut xml = XmlText::default();
+    let mut text = String::new();
+    let mut fields = Vec::new();
+    loop {
+        let event = reader.read_event().unwrap_or(Event::Eof);
+        let closes = match &event {
+            Event::Start(e) => {
+                let name = local_name(e.name().as_ref()).to_string();
+                if let Some(&wanted) = names.iter().find(|&&wanted| wanted == name) {
+                    capture = Some(wanted);
+                    text.clear();
+                }
+                false
+            }
+            Event::End(e) => capture == Some(local_name(e.name().as_ref())),
+            Event::Eof => true,
+            // 値を読んでいない間の字は写さない。文書型宣言の実体は、いつでも覚える。
+            other => {
+                if capture.is_some() || matches!(other, Event::DocType(_)) {
+                    xml.push(&mut text, other);
+                }
+                false
+            }
+        };
+        if let Some(field) = capture.take_if(|_| closes) {
+            let value = text.trim();
+            if !value.is_empty() {
+                fields.push((field, value.to_string()));
+            }
+        }
+        if matches!(event, Event::Eof) {
+            return fields;
+        }
+    }
 }
 
 fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
@@ -274,6 +301,8 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
     let mut in_text = false;
     let mut link_href: Option<String> = None;
     let mut table_depth = 0usize;
+    let mut xml_text = XmlText::default();
+    let mut run = String::new();
     loop {
         if crate::cancel::is_cancelled() {
             break;
@@ -365,20 +394,6 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
                 }
                 _ => {}
             },
-            Ok(quick_xml::events::Event::Text(t)) => {
-                if in_para && in_text {
-                    let text = escape_html(&decode_entities(&t));
-                    if bold && italic {
-                        para.push_str(&format!("<strong><em>{text}</em></strong>"));
-                    } else if bold {
-                        para.push_str(&format!("<strong>{text}</strong>"));
-                    } else if italic {
-                        para.push_str(&format!("<em>{text}</em>"));
-                    } else {
-                        para.push_str(&text);
-                    }
-                }
-            }
             Ok(quick_xml::events::Event::End(e)) => match local_name(e.name().as_ref()) {
                 "p" => {
                     if in_para && !para.trim().is_empty() {
@@ -391,7 +406,22 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
                     italic = false;
                 }
                 "rPr" => in_run_props = false,
-                "t" => in_text = false,
+                "t" => {
+                    in_text = false;
+                    if in_para && !run.is_empty() {
+                        let text = escape_html(&run);
+                        if bold && italic {
+                            para.push_str(&format!("<strong><em>{text}</em></strong>"));
+                        } else if bold {
+                            para.push_str(&format!("<strong>{text}</strong>"));
+                        } else if italic {
+                            para.push_str(&format!("<em>{text}</em>"));
+                        } else {
+                            para.push_str(&text);
+                        }
+                    }
+                    run.clear();
+                }
                 "hyperlink" => {
                     if link_href.take().is_some() {
                         para.push_str("</a>");
@@ -407,7 +437,12 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
             },
             Ok(quick_xml::events::Event::Eof) => break,
             Err(_) => break,
-            _ => {}
+            Ok(event) => {
+                let before = run.len();
+                if xml_text.push(&mut run, &event) && !in_text {
+                    run.truncate(before);
+                }
+            }
         }
         if out.len() > MAX_TOTAL_BYTES {
             break;
@@ -438,29 +473,10 @@ pub(crate) fn odt_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<B
     let content = xml_text(&files, "content.xml").ok_or(Error::missing("content.xml"))?;
     let (mut title, mut creators) = (title_hint(path), Vec::new());
     if let Some(meta) = xml_text(&files, "meta.xml") {
-        let mut reader = quick_xml::Reader::from_str(&meta);
-        let mut capture: Option<String> = None;
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) => {
-                    capture = Some(local_name(e.name().as_ref()).to_string());
-                }
-                Ok(quick_xml::events::Event::Text(t)) => {
-                    let text = decode_entities(&t).trim().to_string();
-                    if !text.is_empty() {
-                        match capture.as_deref() {
-                            Some("title") => title = text,
-                            Some("creator") | Some("initial-creator")
-                                if !creators.contains(&text) =>
-                            {
-                                creators.push(text);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(quick_xml::events::Event::Eof) => break,
-                Err(_) => break,
+        for (field, text) in xml_fields(&meta, &["title", "creator", "initial-creator"]) {
+            match field {
+                "title" => title = text,
+                _ if !creators.contains(&text) => creators.push(text),
                 _ => {}
             }
         }
@@ -481,6 +497,8 @@ fn odt_body(xml: &str) -> String {
     // Stack of open output tags for p/h/list/table structure.
     let mut stack: Vec<String> = Vec::new();
     let mut in_body = false;
+    let mut xml_text = XmlText::default();
+    let mut chunk = String::new();
     loop {
         if crate::cancel::is_cancelled() {
             break;
@@ -570,11 +588,6 @@ fn odt_body(xml: &str) -> String {
                     }
                 }
             }
-            Ok(quick_xml::events::Event::Text(t)) => {
-                if in_body {
-                    out.push_str(&escape_html(&decode_entities(&t)));
-                }
-            }
             Ok(quick_xml::events::Event::End(e)) => {
                 if local_name(e.name().as_ref()) == "text" {
                     in_body = false;
@@ -587,7 +600,12 @@ fn odt_body(xml: &str) -> String {
             }
             Ok(quick_xml::events::Event::Eof) => break,
             Err(_) => break,
-            _ => {}
+            Ok(event) => {
+                chunk.clear();
+                if xml_text.push(&mut chunk, &event) && in_body {
+                    out.push_str(&escape_html(&chunk));
+                }
+            }
         }
         if out.len() > MAX_TOTAL_BYTES {
             break;
@@ -708,7 +726,8 @@ fn xps_sources(xml: &str) -> Vec<String> {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
                 if let Some(source) = attr(&e, "Source") {
-                    if out.len() < MAX_CHAPTERS {
+                    // 上限より 1 件多く持つ。超える本は、呼んだ所が断る。
+                    if out.len() <= MAX_CHAPTERS {
                         out.push(source);
                     }
                 }

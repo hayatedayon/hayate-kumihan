@@ -6,28 +6,41 @@
 //! for the caller to take later.
 
 use crate::book::{BookParts, ChapterPart};
+use crate::chapter_fonts::FontTable;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::assist::word_in_chapter;
+use crate::book::{PageProgressionDirection, PageSpreadSide};
 use crate::cache::{settings_cache_key, KeyWriter};
 use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
-use crate::display::Page;
-use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
-use crate::fonts::{font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, WorkerPool};
-use crate::location::TextRange;
-use crate::pagination::{BookKey, PageSpan, Pagination, PaginationSource, Spans};
+use crate::display::LinkTarget;
+use crate::display::{
+    ClipCoord, ClipPath, DisplayItem, FilterFn, Page, Point, RectPlacement, Transform,
+};
+use crate::explain::{ExplainOptions, ExplainTarget, StyleExplanation};
+use crate::fixed_layout::sheet_warnings;
+use crate::fixed_layout::{spread_page, FixedSpread};
+use crate::fonts::{
+    can_wait, expand, expanded_limit, font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey,
+    UserFontHold, WorkerPool,
+};
+use crate::location::{AnchoredPosition, CharOffset, TextRange};
+use crate::pagination::{BookKey, ChapterSpans, Pagination, PaginationSource, Spans};
+use crate::reading::PagePlacement;
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
 use crate::speech::{
     book_ssml_without, chapter_ssml_without, in_window, segments_without, sentence_in_chapter,
-    SpeechOptions, SpeechSegment, Ssml, SsmlOptions,
+    SpeechOptions, SpeechSegments, Ssml, SsmlOptions,
 };
+use crate::Size;
 use crate::{
     book::{self, ImageProblem},
-    decode_woff, decode_woff2, layout, merge_scroll_pages, Book, BookPosition, ChapterRange,
-    Engine, Error, ErrorKind, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind,
-    Limit, Result, ScrollMode, WritingMode,
+    layout, merge_scroll_pages, Book, BookPosition, ChapterRange, Engine, Error, ErrorKind,
+    FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Rect, Result,
+    ScrollMode, WritingMode,
 };
 
 /// The pages of a whole book or of one chapter, with the warnings of the call
@@ -100,9 +113,34 @@ pub struct PageLayout {
     pub warnings: Vec<LayoutWarning>,
     /// The key of the fonts and limits this call laid out with. See [`PageLayout::layout_environment_key`].
     layout_environment_key: LayoutEnvironmentKey,
+    /// 本を持たないページの、文書の `id` の表。`#` つきのリンクがあるときだけ持つ。
+    anchors: Option<crate::anchor_table::Anchors>,
 }
 
 impl PageLayout {
+    /// Where a link of a page of [`Engine::layout_html`] leads inside the
+    /// document; the chapter index of the result is
+    /// [`ChapterRange::DETACHED`](crate::ChapterRange::DETACHED), as that of the
+    /// page. Nothing is read, and `anchor` is as in
+    /// [`AnchoredPosition`](crate::AnchoredPosition).
+    ///
+    /// `None` for an external link, and for the links of a page of a session,
+    /// which are asked of [`Book::link_position`].
+    pub fn link_position(&self, target: &LinkTarget) -> Option<AnchoredPosition> {
+        let LinkTarget::Internal {
+            href,
+            chapter_index: crate::ChapterRange::DETACHED,
+        } = target
+        else {
+            return None;
+        };
+        Some(AnchoredPosition::in_chapter(
+            crate::ChapterRange::DETACHED,
+            self.anchors.as_deref(),
+            href.split_once('#').map(|(_, fragment)| fragment),
+        ))
+    }
+
     /// The key of the fonts and limits this page was laid out with. See [`Layout::layout_environment_key`].
     pub fn layout_environment_key(&self) -> LayoutEnvironmentKey {
         self.layout_environment_key
@@ -129,7 +167,7 @@ pub use chapter_pages::ChapterPages;
 
 #[cfg(test)]
 fn check_chapter_fault(book: &Book, chapter_index: usize) {
-    if let Some(chapter) = book.chapter_ref(chapter_index) {
+    if let Some(chapter) = book.chapter(chapter_index) {
         crate::book::fault::check_chapter(chapter.href());
     }
 }
@@ -146,8 +184,25 @@ struct LaidPage {
     warnings: Vec<LayoutWarning>,
 }
 
+impl Laid {
+    /// ページに、その字が使う利用者の字体の持ち手を持たせる。`fonts` は組む前に取ったもの。
+    fn keeping(mut self, fonts: &[Arc<UserFontHold>]) -> Self {
+        for page in &mut self.pages {
+            hand_out(page, fonts);
+        }
+        self
+    }
+}
+
+impl LaidPage {
+    fn keeping(mut self, fonts: &[Arc<UserFontHold>]) -> Self {
+        hand_out(&mut self.page, fonts);
+        self
+    }
+}
+
 /// worker が組んだ章の結果と、ページを捨てたときの境。
-type ReadyChapter = (layout::LayoutOutcome, Vec<PageSpan>);
+type ReadyChapter = (layout::LayoutOutcome, ChapterSpans);
 
 /// An open book that can be laid out: a [`Book`] and the state a layout of it
 /// needs. Make one with [`Engine::session`].
@@ -161,18 +216,22 @@ type ReadyChapter = (layout::LayoutOutcome, Vec<PageSpan>);
 /// engine's [`Fonts`], not in the session, so a whole-book layout that starts
 /// later (of another book, or in another session of the same engine) starts
 /// warm.
+///
+/// The methods that only return what the session holds, such as
+/// [`BookSession::book`] and [`BookSession::fonts`], or what the book said when
+/// it was opened, read no chapter and so return no `Result`.
 pub struct BookSession {
     /// この session だけの印。`ChapterPages` が、作った session かを比べる。
     identity: Arc<()>,
     /// 本文の見本に漢字・かな・ハングルが多いか。本は変わらないので、1 度だけ調べる。
     mostly_cjk: std::sync::OnceLock<bool>,
-    book: Arc<Book>,
+    book: Book,
     /// ページ割りの記録に使う本の鍵。
     book_key: BookKey,
     fonts: Fonts,
     /// The book's CSS family names, and the names its fonts have in the
     /// database. Made when the session is, from this book only.
-    font_aliases: Vec<FontAlias>,
+    font_aliases: FontTable,
     /// The fonts this book borrows from the engine, given to every page laid
     /// out. `None` for a book that brings no font.
     lease: Arc<FontLease>,
@@ -182,6 +241,10 @@ pub struct BookSession {
     ceilings: layout::Ceilings,
     /// 本の字体に、中身が原因で読めない物があった。結果のたびに知らせる。
     broken_font: bool,
+    /// `@font-face` の宣言か範囲を、数の上限で落とした。
+    faces_cut: Option<String>,
+    /// ほどいた後の合計の上限で字体を落とした。
+    fonts_over: Option<String>,
     /// 本全体の CSS の解析結果。`hidden_key` の利用者の CSS を重ねてある。
     hidden_sheet: Option<Arc<StyleSheet>>,
     /// 章ごとの隠れた字の範囲。`hidden_key` の設定で求めた値。
@@ -191,6 +254,47 @@ pub struct BookSession {
 
 /// 隠れた字の範囲を左右する設定の値（ページの幅と高さと字の大きさ、配色、利用者の CSS）。
 type HiddenKey = ([u32; 3], crate::ColorScheme, Option<String>);
+
+/// 組み終えたページを、外へ渡す形にする。
+fn hand_out(page: &mut Page, fonts: &[Arc<UserFontHold>]) {
+    keep_user_fonts(page, fonts);
+    // 合成（見開きや帯）が終わった後で、項目を詰める。
+    page.items.pack(page.vertical);
+}
+
+/// 本を通して組む時は、章が組み終わるたびに詰めて、全部のページを開いた形で持たない。
+/// 章の後に項目を書き換える合成は無い。
+fn pack_chapter(pages: &mut [Page]) {
+    for page in pages {
+        page.items.pack(page.vertical);
+    }
+}
+
+/// ページの字が使う利用者の字体の持ち手を、ページに持たせる。
+fn keep_user_fonts(page: &mut Page, fonts: &[Arc<UserFontHold>]) {
+    if fonts.is_empty() {
+        return;
+    }
+    // 使っていないページでは、何も確保しない。
+    let mut kept: Vec<Arc<UserFontHold>> = Vec::new();
+    let mut last = None;
+    for item in page.items() {
+        let crate::Item::Glyphs(run) = item else {
+            continue;
+        };
+        let id = run.font().0;
+        if last == Some(id) {
+            continue;
+        }
+        last = Some(id);
+        if let Some(font) = fonts.iter().find(|font| font.ids.contains(&id)) {
+            if !kept.iter().any(|known| Arc::ptr_eq(known, font)) {
+                kept.push(Arc::clone(font));
+            }
+        }
+    }
+    page.user_fonts = (!kept.is_empty()).then(|| kept.into());
+}
 
 impl std::fmt::Debug for BookSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -210,7 +314,9 @@ fn unavailable_notice(book: &Book) -> Book {
         page_progression: book.page_progression(),
         chapters: vec![ChapterPart {
             href: "unavailable.xhtml".to_string(),
-            xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
+            xhtml: "<html><body><p>この章は表示できません。</p></body></html>"
+                .to_string()
+                .into(),
             linear: true,
             ..Default::default()
         }],
@@ -262,15 +368,20 @@ impl Engine {
     /// text that names them; a glyph they lack is taken from the system and user
     /// fonts, not from the fonts of another open book.
     ///
-    /// `book` is a [`Book`] or an `Arc<Book>`: give an `Arc` to share one book
-    /// between sessions.
-    pub fn session(&self, book: impl Into<Arc<Book>>) -> Result<BookSession> {
+    /// `book` is a [`Book`], a `&Book` or an `Arc<Book>`. Copies of a book
+    /// share its contents, so sessions made from one book do not copy it.
+    pub fn session(&self, book: impl std::borrow::Borrow<Book>) -> Result<BookSession> {
         crate::book::guard(|| {
-            let book = book.into();
+            let book: &Book = book.borrow();
             // The lease is made first, so a failure in the middle of the
             // registration gives back what was registered so far.
             let mut lease = FontLease::new(&self.fonts);
-            let (aliases, broken_font) = register_book_fonts(&self.fonts, &book, &mut lease)?;
+            let BookAliases {
+                aliases,
+                broken,
+                cut,
+                over,
+            } = register_book_fonts(&self.fonts, book, &mut lease)?;
             Ok(BookSession::new(
                 book.clone(),
                 self.fonts.clone(),
@@ -278,7 +389,7 @@ impl Engine {
                 Arc::new(lease),
                 self.max_layout_threads,
                 self.ceilings,
-                broken_font,
+                (broken, cut, over),
             ))
         })
     }
@@ -323,8 +434,8 @@ impl Engine {
     /// # use hayate_kumihan::{Book, Engine, LayoutSettings, ScrollMode};
     /// # fn main() -> hayate_kumihan::Result<()> {
     /// # let (engine, settings, html) = (Engine::new(), LayoutSettings::default(), "<p>a</p>");
-    /// let book = std::sync::Arc::new(Book::from_html(html, "")?);
-    /// let mut session = engine.session(book.clone())?;
+    /// let book = Book::from_html(html, "")?;
+    /// let mut session = engine.session(&book)?;
     /// let page = session.layout_chapter_scroll(0, &settings, ScrollMode::Flow)?.page;
     /// # let _ = page;
     /// # Ok(())
@@ -385,37 +496,324 @@ impl Engine {
         settings: &LayoutSettings,
         control: LayoutControl<'_>,
     ) -> Result<PageLayout> {
-        let mut laid_out = self.session(book)?.layout_chapter_scroll_with(
+        let mut laid_out = self.session(book.clone())?.layout_chapter_scroll_with(
             0,
             settings,
             ScrollMode::Flow,
             control,
         )?;
+        let asks_an_id = laid_out.page.links.iter().any(
+            |link| matches!(&link.target, LinkTarget::Internal { href, .. } if href.contains('#')),
+        );
+        if asks_an_id {
+            laid_out.anchors = book.chapter_anchors(0).ok();
+        }
         laid_out.page.detach();
         Ok(laid_out)
     }
 }
 
+/// 項目が描く範囲。影とぼかしのはみ出しを足し、`transform` があれば動いた先を返す。
+/// `DisplayItem::paint_bounds` は変形の前の矩形と丸めの余白も含むので、紙の端の判定には使わない。
+fn drawn_area(item: &DisplayItem) -> Rect {
+    let base = item.bounds();
+    let effects = item.effects();
+    let dropped = effects.filter.iter().filter_map(|filter| match filter {
+        FilterFn::DropShadow(shadow) => Some(shadow),
+        _ => None,
+    });
+    let mut spread = 0.0f32;
+    for shadow in effects.shadow.iter().chain(dropped) {
+        let offset = shadow.dx.abs().max(shadow.dy.abs());
+        spread = spread.max(offset + 2.0 * (shadow.blur.abs() + shadow.spread.abs()));
+    }
+    for filter in &effects.filter {
+        if let FilterFn::Blur(radius) = filter {
+            spread = spread.max(2.0 * radius.abs());
+        }
+    }
+    let ink = Rect::new(
+        base.x - spread,
+        base.y - spread,
+        base.width + spread * 2.0,
+        base.height + spread * 2.0,
+    );
+    let Some(matrix) = effects.transform else {
+        return ink;
+    };
+    // 変形は、項目の矩形の左上を原点にした行列。
+    let matrix = Transform::translate(base.x, base.y)
+        .then(matrix)
+        .then(Transform::translate(-base.x, -base.y));
+    let (right, bottom) = (ink.x + ink.width, ink.y + ink.height);
+    let corners = [
+        (ink.x, ink.y),
+        (right, ink.y),
+        (ink.x, bottom),
+        (right, bottom),
+    ];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in corners {
+        let Point { x, y } = matrix.apply((x, y));
+        (x0, y0) = (x0.min(x), y0.min(y));
+        (x1, y1) = (x1.max(x), y1.max(y));
+    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// `item` を紙の中に収める切り抜き。元から持つ切り抜きとの重なりにする。何も残らなければ `None`。
+///
+/// 描く側は切り抜きを `transform` の前の座標で掛けるので、紙の矩形を変形の逆で写して使う。
+fn paper_clip(item: &DisplayItem, paper: Rect) -> Option<ClipPath> {
+    let base = item.bounds();
+    let effects = item.effects();
+    let mut quad = corners(paper);
+    let mut upright = true;
+    if let Some(matrix) = effects.transform {
+        // 変形は、項目の矩形の左上を原点にした行列。
+        let matrix = Transform::translate(base.x, base.y)
+            .then(matrix)
+            .then(Transform::translate(-base.x, -base.y));
+        let back = crate::display::inverse(matrix)?;
+        quad = quad.map(|at| {
+            let Point { x, y } = back.apply(at);
+            (x, y)
+        });
+        let Transform([_, b, c, ..]) = matrix;
+        upright = b == 0.0 && c == 0.0;
+    }
+    let at = |(x, y): &(ClipCoord, ClipCoord)| {
+        (
+            base.x + x.resolve(base.width),
+            base.y + y.resolve(base.height),
+        )
+    };
+    let mut even_odd = false;
+    let shape: Vec<(f32, f32)> = match &effects.clip {
+        None if upright => return page_rect(&quad, None),
+        Some(ClipPath::PageRect { x, y, w, h }) => {
+            let own = Rect::new(*x, *y, *w, *h);
+            if upright {
+                return page_rect(&quad, Some(own));
+            }
+            corners(own).to_vec()
+        }
+        None => quad.to_vec(),
+        Some(ClipPath::Polygon(points)) if points.len() >= 3 => points.iter().map(at).collect(),
+        Some(ClipPath::EvenOddPolygon(points)) if points.len() >= 3 => {
+            even_odd = true;
+            points.iter().map(at).collect()
+        }
+        Some(ClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            radius,
+        }) => {
+            let (x, y) = (left.resolve(base.width), top.resolve(base.height));
+            let w = base.width - x - right.resolve(base.width);
+            let h = base.height - y - bottom.resolve(base.height);
+            let inner = Rect::new(base.x + x, base.y + y, w.max(0.0), h.max(0.0));
+            rounded_shape(inner, *radius)
+        }
+        Some(ClipPath::Circle { radius, cx, cy }) => {
+            let r = radius.resolve(base.width.hypot(base.height) / std::f32::consts::SQRT_2);
+            round_shape(at(&(*cx, *cy)), r, r)
+        }
+        Some(ClipPath::Ellipse { rx, ry, cx, cy }) => round_shape(
+            at(&(*cx, *cy)),
+            rx.resolve(base.width),
+            ry.resolve(base.height),
+        ),
+        Some(_) => quad.to_vec(),
+    };
+    let cut = cut_by_quad(shape, &quad);
+    if cut.len() < 3 {
+        return None;
+    }
+    let length = |value| ClipCoord {
+        value,
+        percent: false,
+    };
+    let points = cut
+        .into_iter()
+        .map(|(x, y)| (length(x - base.x), length(y - base.y)))
+        .collect();
+    Some(if even_odd {
+        ClipPath::EvenOddPolygon(points)
+    } else {
+        ClipPath::Polygon(points)
+    })
+}
+
+fn corners(r: Rect) -> [(f32, f32); 4] {
+    let (right, bottom) = (r.x + r.width, r.y + r.height);
+    [(r.x, r.y), (right, r.y), (right, bottom), (r.x, bottom)]
+}
+
+/// 軸に沿った `quad` と `own` の重なりの矩形。
+fn page_rect(quad: &[(f32, f32); 4], own: Option<Rect>) -> Option<ClipPath> {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in quad {
+        (x0, y0) = (x0.min(x), y0.min(y));
+        (x1, y1) = (x1.max(x), y1.max(y));
+    }
+    if let Some(own) = own {
+        (x0, y0) = (x0.max(own.x), y0.max(own.y));
+        (x1, y1) = (x1.min(own.x + own.width), y1.min(own.y + own.height));
+    }
+    (x1 > x0 && y1 > y0).then_some(ClipPath::PageRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
+/// 円と楕円を、重なりを取るための多角形にする。
+fn round_shape((cx, cy): (f32, f32), rx: f32, ry: f32) -> Vec<(f32, f32)> {
+    let count = circle_points(rx.max(ry));
+    (0..count)
+        .map(|i| {
+            let (sin, cos) = (i as f32 / count as f32 * std::f32::consts::TAU).sin_cos();
+            (cx + rx * cos, cy + ry * sin)
+        })
+        .collect()
+}
+
+/// 半径 `radius` の円を多角形にするときの点の数。辺と弧の隙間を 0.05px までにする（4 倍に拡大して
+/// 描いても 0.2px）。
+fn circle_points(radius: f32) -> usize {
+    const GAP: f32 = 0.05;
+    let half = (1.0 - GAP / radius.max(GAP)).clamp(-1.0, 1.0).acos();
+    ((std::f32::consts::PI / half).ceil() as usize).clamp(64, 1024)
+}
+
+/// 角を丸めた矩形を、重なりを取るための多角形にする。
+fn rounded_shape(r: Rect, radius: f32) -> Vec<(f32, f32)> {
+    let radius = radius.min(r.width / 2.0).min(r.height / 2.0);
+    if radius <= 0.0 {
+        return corners(r).to_vec();
+    }
+    let (left, top) = (r.x + radius, r.y + radius);
+    let (right, bottom) = (r.x + r.width - radius, r.y + r.height - radius);
+    let steps = circle_points(radius).div_ceil(4);
+    // 右上の角から時計回りに、角ごとに 4 分の 1 の円をたどる。
+    [(right, top), (right, bottom), (left, bottom), (left, top)]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(corner, (cx, cy))| {
+            (0..=steps).map(move |i| {
+                let turn =
+                    (corner as f32 - 1.0 + i as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+                let (sin, cos) = turn.sin_cos();
+                (cx + radius * cos, cy + radius * sin)
+            })
+        })
+        .collect()
+}
+
+/// `shape` のうち、凸の四角形 `quad` の中の部分。
+fn cut_by_quad(mut shape: Vec<(f32, f32)>, quad: &[(f32, f32); 4]) -> Vec<(f32, f32)> {
+    // 裏返す変形では角の回る向きが逆になる。
+    let turn: f32 = (0..4)
+        .map(|i| {
+            let ((ax, ay), (bx, by)) = (quad[i], quad[(i + 1) % 4]);
+            ax * by - bx * ay
+        })
+        .sum();
+    for i in 0..4 {
+        let ((ax, ay), (bx, by)) = (quad[i], quad[(i + 1) % 4]);
+        let side = |(x, y): (f32, f32)| ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) * turn;
+        let mut kept = Vec::with_capacity(shape.len() + 4);
+        for (j, &to) in shape.iter().enumerate() {
+            let from = shape[(j + shape.len() - 1) % shape.len()];
+            let (s, t) = (side(from), side(to));
+            if (s >= 0.0) != (t >= 0.0) {
+                let part = s / (s - t);
+                kept.push((
+                    from.0 + (to.0 - from.0) * part,
+                    from.1 + (to.1 - from.1) * part,
+                ));
+            }
+            if t >= 0.0 {
+                kept.push(to);
+            }
+        }
+        shape = kept;
+    }
+    shape
+}
+
+/// 紙からはみ出す項目とリンクを、紙の矩形で切る。紙の中に収まる項目は変えない。
+/// 元から持つ `clip-path` は、紙との重なりの形にする。
+fn clip_to_paper(page: &mut Page, paper: Rect) {
+    // 端の丸めの分は、はみ出しに数えない。
+    const SLACK: f32 = 0.5;
+    let right = paper.x + paper.width;
+    let bottom = paper.y + paper.height;
+    page.retain_items_mut(|item| {
+        let r = drawn_area(item);
+        // 全部が紙の外に描かれる項目は、見えないので落とす（選択と検索の矩形もこの項目から作る）。
+        if !(r.x < right && r.y < bottom && r.x + r.width > paper.x && r.y + r.height > paper.y) {
+            return false;
+        }
+        if r.x >= paper.x - SLACK
+            && r.y >= paper.y - SLACK
+            && r.x + r.width <= right + SLACK
+            && r.y + r.height <= bottom + SLACK
+        {
+            return true;
+        }
+        let Some(clip) = paper_clip(item, paper) else {
+            return false;
+        };
+        let effects = match item {
+            DisplayItem::Glyph(g) => g.effects_mut(),
+            DisplayItem::Rect(r) => r.effects_mut(),
+            DisplayItem::Image(i) => i.effects_mut(),
+        };
+        effects.clip = Some(clip);
+        true
+    });
+    page.links.retain_mut(|link| {
+        let r = link.rect;
+        let (left, top) = (r.x.max(paper.x), r.y.max(paper.y));
+        link.rect = Rect::new(
+            left,
+            top,
+            (r.x + r.width).min(right) - left,
+            (r.y + r.height).min(bottom) - top,
+        );
+        link.rect.width > 0.0 && link.rect.height > 0.0
+    });
+    // 行も描いた物と同じく紙で切る。位置の当たりとキャレットがこの箱を使う。
+    page.lines.retain_mut(|line| line.clip_to(paper));
+}
+
 impl BookSession {
     fn new(
-        book: Arc<Book>,
+        book: Book,
         fonts: Fonts,
         font_aliases: Vec<FontAlias>,
         lease: Arc<FontLease>,
         max_layout_threads: usize,
         ceilings: layout::Ceilings,
-        broken_font: bool,
+        (broken_font, faces_cut, fonts_over): (bool, Option<String>, Option<String>),
     ) -> Self {
         Self {
             identity: Arc::default(),
             broken_font,
+            faces_cut,
+            fonts_over,
             hidden: HashMap::new(),
             hidden_key: None,
             hidden_sheet: None,
-            book_key: BookKey::new(Arc::clone(&book)),
+            book_key: BookKey::new(book.clone()),
             book,
             fonts,
-            font_aliases,
+            font_aliases: FontTable::new(font_aliases),
             lease,
             max_layout_threads,
             ceilings,
@@ -434,9 +832,36 @@ impl BookSession {
             .is_some_and(|pool| !pool.workers.is_empty())
     }
 
+    /// Give back what this session and its book remember to make later work
+    /// faster: what [`Book::release_memory`] releases, the ranges of hidden
+    /// text and the fonts chosen for the style sheets of chapters. They are made again when
+    /// needed, and results do not change.
+    ///
+    /// What the engine remembers, such as glyph images and loaded faces, stays:
+    /// see [`Engine::release_memory`](crate::Engine::release_memory).
+    pub fn release_memory(&mut self) {
+        self.hidden = HashMap::new();
+        self.hidden_key = None;
+        self.hidden_sheet = None;
+        self.font_aliases.forget_orders();
+        self.book.release_memory();
+    }
+
+    /// 控えている、章の順ごとの字体の一覧の数。
+    #[cfg(test)]
+    pub(crate) fn kept_font_orders(&self) -> usize {
+        self.font_aliases.kept_orders()
+    }
+
     /// The book of this session.
-    pub fn book(&self) -> &Arc<Book> {
+    pub fn book(&self) -> &Book {
         &self.book
+    }
+
+    /// Which way page-turn keys move for pages laid out with `settings`. See
+    /// [`Book::effective_page_progression`].
+    pub fn page_progression(&self, settings: &LayoutSettings) -> PageProgressionDirection {
+        self.book.effective_page_progression(settings.writing_mode)
     }
 
     /// The key of the fonts and limits this book is laid out with now: the fonts of the
@@ -469,7 +894,7 @@ impl BookSession {
             page.lease = Some(Arc::clone(&self.lease));
         }
         let mut warnings = laid_out.warnings;
-        warnings.extend(self.font_warning());
+        warnings.extend(self.font_warnings());
         Layout {
             pages,
             warnings,
@@ -486,20 +911,44 @@ impl BookSession {
         let mut page = laid_out.page;
         page.lease = Some(Arc::clone(&self.lease));
         let mut warnings = laid_out.warnings;
-        warnings.extend(self.font_warning());
+        warnings.extend(self.font_warnings());
         PageLayout {
+            anchors: None,
             page,
             warnings,
             layout_environment_key: key,
         }
     }
 
-    fn font_warning(&self) -> Option<LayoutWarning> {
-        self.broken_font.then(|| LayoutWarning {
-            kind: LayoutWarningKind::ResourceFailed,
+    /// 本の字体について、どの組版にも添える知らせ。
+    fn font_warnings(&self) -> impl Iterator<Item = LayoutWarning> {
+        let warning = |kind, message: String| LayoutWarning {
+            kind,
             chapter_index: None,
-            message: "a font of the book could not be read".to_string(),
-        })
+            message,
+        };
+        let broken = self.broken_font.then(|| {
+            warning(
+                LayoutWarningKind::ResourceFailed,
+                "a font of the book could not be read".to_string(),
+            )
+        });
+        let cut = self.faces_cut.as_ref().map(|sheet| {
+            warning(
+                LayoutWarningKind::LimitReached(Limit::FontFaces),
+                format!(
+                    "some @font-face rules or ranges of {sheet} were left out \
+                     at the limit on their number"
+                ),
+            )
+        });
+        let over = self.fonts_over.as_ref().map(|sheet| {
+            warning(
+                LayoutWarningKind::LimitReached(Limit::FontBytes),
+                format!("some fonts of {sheet} were left out at the limit on their expanded size"),
+            )
+        });
+        broken.into_iter().chain(cut).chain(over)
     }
 
     /// Run a layout entry point and turn a panic inside it into
@@ -566,7 +1015,7 @@ impl BookSession {
         self.layout_with(settings, LayoutControl::new())
     }
 
-    /// Like [`search_book`](crate::search_book), for the text as `settings`
+    /// Like [`Book::search`], for the text as `settings`
     /// shows it: each hit says whether it is in hidden text
     /// ([`SearchHit::visibility`]), and [`SearchOptions::skip_hidden`] leaves those
     /// hits out. The styles are those of the book, the chapter and
@@ -577,131 +1026,211 @@ impl BookSession {
     /// of the background is not treated as hidden, nor is `aria-hidden` or
     /// generated text. Only the base text of a ruby is looked at.
     ///
-    /// A chapter that cannot be read, or whose selectors used up the work
-    /// allowed for matching them, counts as shown where that left it unknown.
+    /// A chapter that cannot be read, its style sheet included, is listed as
+    /// unread. Where the selectors of a chapter used up the work allowed for
+    /// matching them, text counts as shown where that left it unknown.
     ///
     /// The session keeps the hidden ranges of the chapters it has looked at
     /// until those settings change.
     ///
-    /// A [`SearchError`](crate::SearchError) comes back as
-    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) with it as
-    /// the [`source`](std::error::Error::source).
+    /// The query and the options are refused as
+    /// [`Book::search`] refuses them, except that
+    /// [`SearchOptions::skip_hidden`] is followed here.
     pub fn search(
         &mut self,
-        settings: &LayoutSettings,
         query: &str,
+        settings: &LayoutSettings,
         options: &SearchOptions,
-    ) -> Result<Vec<SearchHit>> {
-        let mut hits = Vec::new();
-        self.search_each(settings, query, options, &mut |hit| {
-            hits.push(hit);
-            true
-        })?;
-        Ok(hits)
+    ) -> Result<crate::search::SearchResults> {
+        book::guard(|| {
+            crate::search::collect_hits(|on_hit| self.search_each(query, settings, options, on_hit))
+        })
     }
 
     /// [`BookSession::search`] that hands each hit to `on_hit` as it is found,
-    /// like [`search_book_each`](crate::search_book_each). Returns the number of
-    /// hits handed over.
+    /// like [`Book::search_each`], with the same word on
+    /// chapters that cannot be read.
     pub fn search_each(
         &mut self,
-        settings: &LayoutSettings,
         query: &str,
+        settings: &LayoutSettings,
         options: &SearchOptions,
         on_hit: &mut dyn FnMut(SearchHit) -> bool,
-    ) -> Result<usize> {
+    ) -> Result<crate::search::SearchSummary> {
+        self.search_each_with(query, settings, options, on_hit, LayoutControl::new())
+    }
+
+    /// [`BookSession::search`] that can be cancelled and reports progress; see
+    /// [`LayoutControl`]. A [`CancelToken`](crate::CancelToken) alone can be
+    /// given as `&token`. Progress counts the chapters this call searches.
+    /// Cancellation is looked at before each chapter and after each hit.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BookSession::search`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled); the hits found
+    /// before are not returned.
+    pub fn search_with<'c>(
+        &mut self,
+        query: &str,
+        settings: &LayoutSettings,
+        options: &SearchOptions,
+        control: impl Into<LayoutControl<'c>>,
+    ) -> Result<crate::search::SearchResults> {
         book::guard(|| {
-            let settings = settings.checked()?;
-            let book = Arc::clone(&self.book);
-            search_each_hidden(
-                &book,
-                query,
-                options,
-                Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
-                on_hit,
-            )
-            .map_err(Error::from)
+            crate::search::collect_hits(|on_hit| {
+                self.search_each_with(query, settings, options, on_hit, control)
+            })
         })
     }
 
-    /// Like [`speech_segments`](crate::speech::speech_segments), leaving out the hidden
+    /// [`BookSession::search_each`] that can be cancelled, also by `on_hit`,
+    /// and reports progress; see [`LayoutControl`]. Progress counts the chapters
+    /// this call searches; a call that `on_hit` or
+    /// [`SearchOptions::max_hits`] stops does not report the chapter it stops
+    /// in, nor those after it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BookSession::search_each`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled); the hits already
+    /// handed over stay good.
+    pub fn search_each_with<'c>(
+        &mut self,
+        query: &str,
+        settings: &LayoutSettings,
+        options: &SearchOptions,
+        on_hit: &mut dyn FnMut(SearchHit) -> bool,
+        control: impl Into<LayoutControl<'c>>,
+    ) -> Result<crate::search::SearchSummary> {
+        // 中で守る。ここで守ると `on_hit` の panic まで `Err` になる。
+        let settings = book::guard(|| settings.checked())?;
+        let book = self.book.clone();
+        search_each_hidden(
+            &book,
+            query,
+            options,
+            Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
+            on_hit,
+            &mut control.into(),
+        )
+    }
+
+    /// Like [`Chapter::speech_segments`](crate::book::Chapter::speech_segments), leaving out the hidden
     /// text of [`BookSession::search`] unless
     /// [`SpeechOptions::include_hidden`] is set.
+    ///
+    /// It takes no token: it reads one chapter without typesetting it, which is
+    /// much lighter than [`BookSession::layout_chapter`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ErrorKind::InvalidInput`] when `chapter_index` is out of
+    /// range, and with the error of the read when the chapter cannot be read.
     pub fn speech_segments(
         &mut self,
-        settings: &LayoutSettings,
         chapter_index: usize,
+        settings: &LayoutSettings,
         options: &SpeechOptions,
-    ) -> Result<Vec<SpeechSegment>> {
+    ) -> Result<SpeechSegments> {
         book::guard(|| {
             let settings = settings.checked()?;
-            let hidden = self.unspoken_ranges(chapter_index, &settings, options);
-            Ok(segments_without(
-                &self.book,
-                chapter_index,
-                options,
-                &hidden,
-            ))
+            self.check_chapter_index(chapter_index)?;
+            let hidden = self.unspoken_ranges(chapter_index, &settings, options)?;
+            segments_without(&self.book, chapter_index, options, &hidden)
         })
     }
 
-    /// Like [`chapter_ssml`](crate::speech::chapter_ssml), leaving out hidden text as
+    /// Like [`Chapter::ssml`](crate::book::Chapter::ssml), leaving out hidden text as
     /// [`BookSession::speech_segments`] does.
+    ///
+    /// It takes no token: it reads one chapter without typesetting it, which is
+    /// much lighter than [`BookSession::layout_chapter`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BookSession::speech_segments`].
     pub fn chapter_ssml(
         &mut self,
-        settings: &LayoutSettings,
         chapter_index: usize,
+        settings: &LayoutSettings,
         options: &SsmlOptions,
     ) -> Result<Ssml> {
         book::guard(|| {
             let settings = settings.checked()?;
-            let hidden = self.unspoken_ranges(chapter_index, &settings, &options.speech);
-            Ok(chapter_ssml_without(
-                &self.book,
-                chapter_index,
-                options,
-                &hidden,
-            ))
+            self.check_chapter_index(chapter_index)?;
+            let hidden = self.unspoken_ranges(chapter_index, &settings, &options.speech)?;
+            chapter_ssml_without(&self.book, chapter_index, options, &hidden)
         })
     }
 
-    /// Like [`book_ssml`](crate::speech::book_ssml), leaving out hidden text as
+    /// Like [`Book::ssml`], leaving out hidden text as
     /// [`BookSession::speech_segments`] does.
-    pub fn book_ssml(&mut self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml> {
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::ssml`], and [`ErrorKind::InvalidInput`] when
+    /// `settings` do not pass [`LayoutSettings::validate`].
+    pub fn ssml(&mut self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml> {
+        self.ssml_with(settings, options, LayoutControl::new())
+    }
+
+    /// [`BookSession::ssml`] that can be cancelled and reports progress; see
+    /// [`LayoutControl`]. Progress counts the chapters this call reads. A call
+    /// that a limit on sentences stops does not report the chapters after it.
+    /// Cancellation is looked at before each chapter.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BookSession::ssml`], and [`ErrorKind::Cancelled`].
+    pub fn ssml_with<'c>(
+        &mut self,
+        settings: &LayoutSettings,
+        options: &SsmlOptions,
+        control: impl Into<LayoutControl<'c>>,
+    ) -> Result<Ssml> {
+        let mut control = control.into();
         book::guard(|| {
+            control.check()?;
             let settings = settings.checked()?;
-            let book = Arc::clone(&self.book);
-            Ok(book_ssml_without(&book, options, &mut |chapter| {
+            let book = self.book.clone();
+            book_ssml_without(&book, options, &mut control, &mut |chapter| {
                 self.unspoken_ranges(chapter, &settings, &options.speech)
-            }))
+            })
         })
     }
 
     /// Like [`Book::sentence_range_at`], split as
     /// [`BookSession::speech_segments`] splits the text that is shown: hidden
     /// text ends no sentence and begins none.
+    ///
+    /// It takes no token: it reads one chapter without typesetting it, which is
+    /// much lighter than [`BookSession::layout_chapter`].
     pub fn sentence_range_at(
         &mut self,
-        settings: &LayoutSettings,
         position: BookPosition,
+        settings: &LayoutSettings,
     ) -> Result<Option<ChapterRange>> {
         book::guard(|| {
             let hidden = self.hidden_at(settings, position)?;
-            Ok(sentence_in_chapter(&self.book, position, &hidden))
+            sentence_in_chapter(&self.book, position, &hidden)
         })
     }
 
     /// Like [`Book::word_range_at`], leaving out hidden text as
     /// [`BookSession::speech_segments`] does. A position in hidden text is
     /// taken as the last shown character before it.
+    ///
+    /// It takes no token: it reads one chapter without typesetting it, which is
+    /// much lighter than [`BookSession::layout_chapter`].
     pub fn word_range_at(
         &mut self,
-        settings: &LayoutSettings,
         position: BookPosition,
+        settings: &LayoutSettings,
     ) -> Result<Option<ChapterRange>> {
         book::guard(|| {
             let hidden = self.hidden_at(settings, position)?;
-            Ok(word_in_chapter(&self.book, position, &hidden))
+            word_in_chapter(&self.book, position, &hidden)
         })
     }
 
@@ -713,7 +1242,7 @@ impl BookSession {
     ) -> Result<Arc<Vec<TextRange>>> {
         let settings = settings.checked()?;
         Ok(if position.chapter_index < self.book.chapter_len() {
-            self.hidden_ranges(position.chapter_index, &settings)
+            self.hidden_ranges(position.chapter_index, &settings)?
         } else {
             Arc::default()
         })
@@ -725,19 +1254,93 @@ impl BookSession {
         chapter_index: usize,
         settings: &LayoutSettings,
         options: &SpeechOptions,
-    ) -> Arc<Vec<TextRange>> {
+    ) -> Result<Arc<Vec<TextRange>>> {
         if options.include_hidden || !in_window(options, chapter_index) {
-            return Arc::default();
+            return Ok(Arc::default());
         }
         self.hidden_ranges(chapter_index, settings)
     }
 
-    /// 章の隠れた字の範囲。求めた値は、左右する設定が変わるまで持つ。
-    fn hidden_ranges(
+    /// The accessibility tree of a chapter as the settings show it.
+    ///
+    /// Elements that the layout does not show (`display: none`,
+    /// `visibility: hidden` and `collapse`, `content-visibility: hidden`, the
+    /// `hidden` attribute, contents replaced by `content`) and those under
+    /// `aria-hidden="true"` are not in the tree unless
+    /// [`A11yOptions`](crate::assist::A11yOptions) asks for them. A table cell
+    /// with `visibility: hidden` stays, empty, so that columns keep their
+    /// numbers. The `hidden` attribute is read as the style sheets resolve it,
+    /// so an element that a sheet shows again stays. Where a limit of the style
+    /// sheets is reached,
+    /// [`limits_reached`](crate::assist::A11yTree::limits_reached) says so.
+    ///
+    /// Text that the screen shows but that is not part of the chapter text is in the tree too:
+    /// `::before`, `::after`, CSS quotation marks and the text of `content` are
+    /// [`GeneratedText`](crate::assist::A11yRole::GeneratedText) nodes with an empty range, and a
+    /// list item has its [`marker`](crate::assist::A11yNode::marker). Pseudo-elements inside the
+    /// base of a ruby are placed at their positions inside the ruby node, and those inside its
+    /// reading are not included. The text that the style sheets add is capped at the number of
+    /// items that one chapter may put on its pages (see
+    /// [`EngineBuilder::max_display_items`](crate::EngineBuilder::max_display_items)): each
+    /// character counts, and one more for each piece. At the cap the rest is left out and
+    /// [`limits_reached`](crate::assist::A11yTree::limits_reached) says so; list items after it
+    /// keep the numbers that the screen shows but have no marker. Trees made this way also read
+    /// the pictures of the book that `content` and `list-style-image` name, because what the
+    /// screen draws depends on whether a picture can be read; one that cannot is told as its
+    /// alternative text, and reading pictures takes part of the time of the call.
+    ///
+    /// Each call parses the chapter again, so build the tree once for a chapter
+    /// and make it again when the [`LayoutSettings`] change: they decide what is hidden and what
+    /// the style sheets add, such as through `@media` (the page size, `font_size` for `em`, the
+    /// colour scheme), the reader's own style sheet, whether the book's styles are used, whether
+    /// ruby readings are shown (quotation marks and counters inside them change later text) and
+    /// whether pictures are drawn. Unlike
+    /// [`Chapter::accessibility_tree`](crate::book::Chapter::accessibility_tree), this
+    /// reads the style sheets.
+    ///
+    /// Fails with [`ErrorKind::InvalidInput`] when `chapter_index` is out of
+    /// range, and with the error of the read when the chapter or its style sheet
+    /// cannot be read. Fails too when a chapter a link leads into fails to be
+    /// read in a way that may succeed if tried again; a broken one is named by
+    /// [`A11yTree::unread`](crate::assist::A11yTree::unread).
+    pub fn accessibility_tree(
         &mut self,
         chapter_index: usize,
         settings: &LayoutSettings,
-    ) -> Arc<Vec<TextRange>> {
+        options: &crate::assist::A11yOptions,
+    ) -> Result<crate::assist::A11yTree> {
+        book::guard(|| {
+            let settings = settings.checked()?;
+            self.check_chapter_index(chapter_index)?;
+            let shared = self.hidden_shared(&settings);
+            crate::assist::tree_for_screen(&self.book, chapter_index, &settings, &shared, options)
+        })
+    }
+
+    /// リンクの行き先を引くために章を解析した回数。
+    #[cfg(test)]
+    pub(crate) fn anchor_parses(&self) -> usize {
+        self.book
+            .anchors
+            .parses
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 隠れの判定に使う、本全体の CSS を持った呼び出しの共有物。左右する設定が変わったら、
+    /// 控えを捨てる。
+    fn hidden_shared(&mut self, settings: &LayoutSettings) -> layout::RunShared {
+        self.refresh_hidden_key(settings);
+        let shared = layout::RunShared::for_call(None, self.fonts.dictionaries())
+            .with_ceilings(self.ceilings);
+        let sheet = self
+            .hidden_sheet
+            .get_or_insert_with(|| shared.book_sheet(&self.book, settings));
+        let sheet = Arc::clone(sheet);
+        shared.with_stylesheet(sheet)
+    }
+
+    /// 隠れの控えが、今の設定のものでなければ捨てる。
+    fn refresh_hidden_key(&mut self, settings: &LayoutSettings) {
         let size = [
             settings.page_width.to_bits(),
             settings.page_height.to_bits(),
@@ -757,20 +1360,41 @@ impl BookSession {
             let user_css = settings.user_css.as_deref().map(str::to_string);
             self.hidden_key = Some((size, settings.color_scheme, user_css));
         }
+    }
+
+    /// 章の隠れた字の範囲。求めた値は、左右する設定が変わるまで持つ。読めなかった章の分は持たない。
+    fn hidden_ranges(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Result<Arc<Vec<TextRange>>> {
+        self.refresh_hidden_key(settings);
+        if let Some(known) = self.hidden.get(&chapter_index) {
+            return Ok(Arc::clone(known));
+        }
         let ceilings = self.ceilings;
+        let dictionaries = self.fonts.dictionaries();
         let book = &self.book;
-        let sheet = &mut self.hidden_sheet;
-        Arc::clone(self.hidden.entry(chapter_index).or_insert_with(|| {
-            let shared = layout::RunShared::for_call(None).with_ceilings(ceilings);
-            let sheet = sheet.get_or_insert_with(|| shared.book_sheet(book, settings));
-            let shared = shared.with_stylesheet(Arc::clone(sheet));
-            Arc::new(layout::hidden_ranges_of(
-                book,
-                chapter_index,
-                settings,
-                &shared,
-            ))
-        }))
+        let shared = layout::RunShared::for_call(None, dictionaries).with_ceilings(ceilings);
+        let sheet = self
+            .hidden_sheet
+            .get_or_insert_with(|| shared.book_sheet(book, settings));
+        let shared = shared.with_stylesheet(Arc::clone(sheet));
+        let ranges = Arc::new(layout::hidden_ranges_of(
+            book,
+            chapter_index,
+            settings,
+            &shared,
+        )?);
+        self.hidden.insert(chapter_index, Arc::clone(&ranges));
+        Ok(ranges)
+    }
+
+    fn check_chapter_index(&self, chapter_index: usize) -> Result<()> {
+        if chapter_index >= self.book.chapter_len() {
+            return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
+        }
+        Ok(())
     }
 
     /// [`BookSession::layout`] that can be cancelled and reports progress; see
@@ -782,8 +1406,13 @@ impl BookSession {
     ) -> Result<Layout> {
         self.catch_panic(stringify!(layout), |session| {
             let settings = settings.checked()?;
+            let held = session.fonts.user_font_holds();
             let (laid_out, spans) = session.layout_unguarded(&settings, &mut control, true)?;
-            Ok((laid_out, spans, settings_cache_key(&settings)))
+            Ok((
+                laid_out.keeping(&held),
+                spans,
+                settings_cache_key(&settings),
+            ))
         })
         .map(|(key, (laid_out, spans, settings_key))| self.lent(laid_out, spans, settings_key, key))
     }
@@ -793,13 +1422,19 @@ impl BookSession {
     /// [`BookSession::layout`], and they are typeset in the same way, so the
     /// ranges are the [`Page::range`](crate::Page::range) of the pages that
     /// `layout` gives for the same settings, and the warnings are the same. The
-    /// errors and the use of `control` are those of
-    /// [`BookSession::layout_with`].
+    /// errors are those of [`BookSession::layout`].
     ///
     /// The pages of a chapter are dropped as soon as the chapter is typeset, so
     /// the pages of the whole book are never in memory at once: the peak is set by
     /// the largest chapter (one for each layout thread).
-    pub fn paginate(
+    pub fn paginate(&mut self, settings: &LayoutSettings) -> Result<Paginated> {
+        self.paginate_with(settings, LayoutControl::new())
+    }
+
+    /// [`BookSession::paginate`] that can be cancelled and reports progress;
+    /// see [`LayoutControl`]. The use of `control` is that of
+    /// [`BookSession::layout_with`].
+    pub fn paginate_with(
         &mut self,
         settings: &LayoutSettings,
         mut control: LayoutControl<'_>,
@@ -810,7 +1445,7 @@ impl BookSession {
             Ok((laid_out.warnings, spans, settings_cache_key(&settings)))
         })
         .map(|(key, (mut warnings, spans, settings_key))| {
-            warnings.extend(self.font_warning());
+            warnings.extend(self.font_warnings());
             let source = PaginationSource {
                 book_key: self.book_key.clone(),
                 settings_key,
@@ -842,17 +1477,19 @@ impl BookSession {
             return Err(Error::no_fonts());
         }
         control.check()?;
-        let book = Arc::clone(&self.book);
+        let book = self.book.clone();
         let linear: Vec<usize> = book
-            .chapter_refs()
+            .chapters()
             .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
             .map(|chapter| chapter.index())
             .collect();
-        let shared = &layout::RunShared::for_call(control.token()).with_ceilings(self.ceilings);
+        let shared = &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
+            .with_ceilings(self.ceilings)
+            .whole_book();
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
         let work_bytes: usize = linear
             .iter()
-            .filter_map(|&i| book.chapter_ref(i))
+            .filter_map(|&i| book.chapter(i))
             .map(|chapter| chapter.size_hint())
             .sum();
         // Automatic mode is conservative: a cold worker pool
@@ -902,24 +1539,22 @@ impl BookSession {
             // worker がページを捨てた章は、境を先に受け取っている。
             let (ready, counted) = match ready {
                 Some((outcome, counted)) => (Some(outcome), counted),
-                None => (None, Vec::new()),
+                None => (None, ChapterSpans::default()),
             };
             // 読めない章の結果はページを持たず、代わりのページに置き換わる。worker の境は使わない。
             let mut counted = counted;
             if ready.as_ref().is_some_and(|o| o.unreadable.is_some()) {
-                debug_assert!(counted.is_empty());
-                counted.clear();
+                debug_assert!(counted.pages.is_empty());
+                counted = ChapterSpans::default();
             }
             let chapter = self.typeset_chapter(chapter_index, settings, shared, ready)?;
             control.check()?;
-            spans.push_chapter(
-                chapter_index,
-                counted
-                    .into_iter()
-                    .chain(chapter.pages.iter().map(PageSpan::of)),
-            );
+            counted.extend(&chapter.pages);
+            spans.push_chapter(chapter_index, counted);
             if keep_pages {
-                result.pages.extend(chapter.pages);
+                let mut pages = chapter.pages;
+                pack_chapter(&mut pages);
+                result.pages.extend(pages);
             }
             result.warnings.extend(chapter.warnings);
             if !reported {
@@ -979,7 +1614,7 @@ impl BookSession {
         // agree even when another thread registers a font meanwhile. A pool
         // that is out of date is dropped after the lock is released.
         let mut stale = Vec::new();
-        let (mut workers, generation, han, font_aliases, db) = {
+        let (mut workers, generation, releases, han, font_aliases, db) = {
             let mut state = self.fonts.lock();
             let generation = state.generation;
             let mut workers = Vec::new();
@@ -1002,6 +1637,7 @@ impl BookSession {
             (
                 workers,
                 generation,
+                state.releases,
                 state.system.han(),
                 self.font_aliases.clone(),
                 db,
@@ -1075,12 +1711,10 @@ impl BookSession {
                                         shared.stop();
                                     }
                                     let counted = if keep_pages {
-                                        Vec::new()
+                                        pack_chapter(&mut outcome.pages);
+                                        ChapterSpans::default()
                                     } else {
-                                        std::mem::take(&mut outcome.pages)
-                                            .iter()
-                                            .map(PageSpan::of)
-                                            .collect()
+                                        ChapterSpans::of(&std::mem::take(&mut outcome.pages))
                                     };
                                     if let Ok(mut cell) = results[slot].lock() {
                                         *cell = Some((outcome, counted));
@@ -1089,7 +1723,10 @@ impl BookSession {
                                         }
                                     }
                                 }
-                                Err(_) => panicked = true,
+                                Err(payload) => {
+                                    book::reraise_in_tests(payload);
+                                    panicked = true;
+                                }
                             }
                         }
                         (fs, panicked)
@@ -1111,7 +1748,7 @@ impl BookSession {
             }
             let returned: Vec<(crate::fonts::FontSystem, bool)> = handles
                 .into_iter()
-                .filter_map(|handle| handle.join().ok())
+                .filter_map(|handle| handle.join().map_err(book::reraise_in_tests).ok())
                 .collect();
             (returned, panicked)
         });
@@ -1125,7 +1762,8 @@ impl BookSession {
         let mut spare = Vec::new();
         {
             let mut state = self.fonts.lock();
-            if state.generation == generation {
+            // 借りている間に覚えを手放す呼び出しがあれば、戻さずに捨てる。
+            if state.generation == generation && state.releases == releases {
                 let mut all = returned;
                 match state.layout_workers.take() {
                     Some(pool) if pool.generation == generation => {
@@ -1184,6 +1822,145 @@ impl BookSession {
         self.layout_chapter_with(chapter_index, settings, LayoutControl::new())
     }
 
+    /// The style of the element at `target`, and which declarations decided
+    /// it. The chapter is read and styled with `settings` as for
+    /// [`BookSession::layout_chapter`], but no pages are made.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput): the
+    ///   chapter or the offset is out of range, the chapter has nothing to
+    ///   explain, or more than 64 properties.
+    /// - [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported): a PDF or a
+    ///   fixed-layout book.
+    /// - [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded): the
+    ///   chapter needs more selector matching than allowed.
+    /// - [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt): the chapter cannot
+    ///   be read.
+    /// - [`ErrorKind::Panicked`](crate::ErrorKind::Panicked): the chapter could
+    ///   not be typeset.
+    pub fn explain_style(
+        &mut self,
+        target: impl Into<ExplainTarget>,
+        settings: &LayoutSettings,
+        options: &ExplainOptions,
+    ) -> Result<StyleExplanation> {
+        self.explain_style_with(target, settings, options, LayoutControl::new())
+    }
+
+    /// [`BookSession::explain_style`] that can be cancelled and reports
+    /// progress; see [`LayoutControl`].
+    pub fn explain_style_with<'c>(
+        &mut self,
+        target: impl Into<ExplainTarget>,
+        settings: &LayoutSettings,
+        options: &ExplainOptions,
+        control: impl Into<LayoutControl<'c>>,
+    ) -> Result<StyleExplanation> {
+        let target = target.into();
+        let mut control = control.into();
+        self.catch_panic(stringify!(explain_style), |session| {
+            session.explain_style_unguarded(&target, settings, options, &mut control)
+        })
+        .map(|(_, explanation)| explanation)
+    }
+
+    fn explain_style_unguarded(
+        &mut self,
+        target: &ExplainTarget,
+        settings: &LayoutSettings,
+        options: &ExplainOptions,
+        control: &mut LayoutControl<'_>,
+    ) -> Result<StyleExplanation> {
+        let settings = settings.checked()?;
+        if options.properties.len() > ExplainOptions::MAX_PROPERTIES {
+            return Err(Error::invalid_input("too many properties to explain"));
+        }
+        let ExplainTarget::Position(position) = target;
+        if self.book.is_fixed_layout() || self.book.format == Some(crate::Format::Pdf) {
+            return Err(Error::unsupported(
+                "explaining the style of a PDF or fixed-layout book",
+            ));
+        }
+        let chapter_index = position.chapter_index;
+        let request = layout::explain::TraceRequest::new(
+            chapter_index,
+            position.char_offset.get(),
+            position.object_index,
+            options,
+        );
+        let shared = layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
+            .with_ceilings(self.ceilings)
+            .tracing(Arc::clone(&request));
+        let outcome = self.trace_chapter(chapter_index, &settings, &shared)?;
+        control.report(1, 1, chapter_index);
+        control.check()?;
+        // 組版は途中で照合を止めて、当てていない規則を残すので、跡は組んだ姿と合わない。
+        if outcome.match_work_spent {
+            return Err(Error::limit_exceeded("selector matching of the chapter"));
+        }
+        match request.take() {
+            Some(layout::explain::Traced::Found(mut folded)) => {
+                self.attach_rule_texts(&mut folded, chapter_index, &settings, &|| {
+                    control.check().is_err()
+                })?;
+                control.check()?;
+                Ok(folded.explanation(options))
+            }
+            Some(layout::explain::Traced::OutOfRange) => Err(Error::invalid_input(
+                "the position is past the chapter's text",
+            )),
+            Some(layout::explain::Traced::NoObject) => {
+                Err(Error::invalid_input("there is no object at the position"))
+            }
+            Some(layout::explain::Traced::Exhausted) => Err(Error::limit_exceeded(
+                "selector matching to explain a style",
+            )),
+            // 章が組まれなかったときは、ここまでで `Err` になっている。
+            None => Err(Error::invalid_input(
+                "the chapter has no content to explain",
+            )),
+        }
+    }
+
+    /// 章を、跡を取る所まで組む。ページは作らないので、結果は控えにも残さない。
+    fn trace_chapter(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        shared: &layout::RunShared,
+    ) -> Result<layout::LayoutOutcome> {
+        if !self.fonts.has_fonts(self.lease.has_book_fonts()) {
+            return Err(Error::no_fonts());
+        }
+        if chapter_index >= self.book.chapter_len() {
+            return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
+        }
+        if shared.cancelled() {
+            return Err(Error::cancelled());
+        }
+        let latin = self.is_latin(settings)?;
+        let mut outcome = {
+            let mut state = self.fonts.lock();
+            layout::layout_chapter_of(
+                &mut state.system,
+                &self.book,
+                chapter_index,
+                settings,
+                &self.font_aliases,
+                latin,
+                shared,
+            )
+        };
+        if shared.cancelled() {
+            return Err(Error::cancelled());
+        }
+        match outcome.unreadable.take() {
+            Some(error) => Err(error),
+            None => Ok(outcome),
+        }
+    }
+
     /// [`BookSession::layout_chapter`] that can be cancelled and reports
     /// progress; see [`LayoutControl`]. The chapter is the only one reported.
     pub fn layout_chapter_with(
@@ -1195,17 +1972,53 @@ impl BookSession {
         self.catch_panic(stringify!(layout_chapter), |session| {
             let settings = settings.checked()?;
             let shared =
-                &layout::RunShared::for_call(control.token()).with_ceilings(session.ceilings);
+                &layout::RunShared::for_call(control.token(), session.fonts.dictionaries())
+                    .with_ceilings(session.ceilings);
+            let held = session.fonts.user_font_holds();
             let laid_out = session.layout_chapter_unguarded(chapter_index, &settings, shared)?;
             control.report(1, 1, chapter_index);
             control.check()?;
-            Ok((laid_out, settings_cache_key(&settings)))
+            Ok((laid_out.keeping(&held), settings_cache_key(&settings)))
         })
         .map(|(key, (laid_out, settings_key))| {
             let mut spans = Spans::default();
-            spans.push_chapter(chapter_index, laid_out.pages.iter().map(PageSpan::of));
+            spans.push_chapter(chapter_index, ChapterSpans::of(&laid_out.pages));
             self.lent(laid_out, spans, settings_key, key)
         })
+    }
+
+    /// 跡の宣言に、章の組版が使ったシートの文を付ける。
+    fn attach_rule_texts(
+        &self,
+        folded: &mut crate::explain::Folded,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let Some(chapter) = self.book.chapter(chapter_index) else {
+            return Ok(());
+        };
+        let own = chapter.css()?;
+        let user = settings.user_css.as_deref().filter(|user| !user.is_empty());
+        let xhtml = chapter.shared_xhtml()?;
+        layout::explain::attach_texts(
+            folded,
+            &layout::explain::ChapterSheets {
+                href: chapter.href(),
+                xhtml: &xhtml,
+                css_files: self.book.css_files(),
+                load: &|href| {
+                    let bytes = self.book.resource(href, &crate::CancelToken::new()).ok()?;
+                    String::from_utf8(bytes.to_vec()).ok()
+                },
+                book_css: self.book.book_css(),
+                chapter_css: own.map(|css| -> &str { css }),
+                layered: self.book.layered_css,
+                user_css: user,
+            },
+            cancelled,
+        );
+        Ok(())
     }
 
     fn layout_chapter_unguarded(
@@ -1249,7 +2062,7 @@ impl BookSession {
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
         // 「表示できません」の代わりの表示にして、残りの章は組む。
-        let book = Arc::clone(&self.book);
+        let book = self.book.clone();
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
             #[cfg(test)]
             check_chapter_fault(&book, chapter_index);
@@ -1269,6 +2082,7 @@ impl BookSession {
         match laid_out {
             Ok(outcome) => self.finish_chapter(chapter_index, settings, shared, outcome?),
             Err(payload) => {
+                let payload = book::reraise_in_tests(payload);
                 let message = format!(
                     "layout_chapter {chapter_index}: {}",
                     book::warning_text(&book::panic_message(payload.as_ref()))
@@ -1314,7 +2128,7 @@ impl BookSession {
                 "layout_chapter {chapter_index}: {}",
                 book::warning_text(&error.to_string())
             );
-            let book = Arc::clone(&self.book);
+            let book = self.book.clone();
             return Ok(self.failed_chapter(&book, chapter_index, settings, shared, message));
         }
         let resource = outcome
@@ -1326,10 +2140,66 @@ impl BookSession {
                 .into_iter()
                 .chain(
                     outcome
+                        .chapter_cut_off
+                        .then(|| chapter_cut_off_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
                         .match_work_spent
                         .then(|| match_work_warning(chapter_index)),
                 )
+                .chain(
+                    outcome
+                        .rules_left_out
+                        .then(|| left_out_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .counter_names_left_out
+                        .then(|| counter_names_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .base_left_out
+                        .then(|| base_left_out_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .background_layers_left_out
+                        .then(|| background_layers_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .gradient_stops_left_out
+                        .then(|| gradient_stops_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .table_over_slots
+                        .then(|| table_slots_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .table_over_columns
+                        .then(|| table_columns_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .math_glyphs_left_out
+                        .then(|| math_glyphs_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
+                        .glyph_bounds_left_out
+                        .then(|| glyph_bounds_warning(chapter_index)),
+                )
                 .chain(resource)
+                .chain(
+                    outcome
+                        .broken_font_face
+                        .then(|| broken_face_warning(chapter_index)),
+                )
+                .chain(glyphs_warning(chapter_index, &outcome.missing_chars))
                 .chain(image_warnings(chapter_index, &outcome.unreadable_images))
                 .collect(),
         })
@@ -1367,10 +2237,13 @@ impl BookSession {
                 &notice_shared,
             )
         }));
-        let mut pages = laid_out.map(|outcome| outcome.pages).unwrap_or_default();
+        let mut pages = laid_out
+            .map_err(book::reraise_in_tests)
+            .map(|outcome| outcome.pages)
+            .unwrap_or_default();
         if pages.is_empty() {
             // 本の CSS を読み直さない（組版が落ちた原因かもしれない）ので、設定の余白だけにする。
-            let mut blank = Page::new(settings.page_width, settings.page_height);
+            let mut blank = Page::new((settings.page_width, settings.page_height));
             blank.content = layout::content_rect_of_settings(settings, book.is_vertical());
             pages.push(blank);
         }
@@ -1381,29 +2254,40 @@ impl BookSession {
     }
 
     /// Fixed-layout spread as a display list, typesetting
-    /// text-only pages (no page image) instead of leaving
-    /// them empty. Image pages behave exactly like
-    /// [`fixed_layout_spread_page`](crate::fixed_layout::fixed_layout_spread_page); a text page is typeset
-    /// at its declared page size with `settings` (margin
-    /// scaled to that size) and the resulting first page is
-    /// scaled into its placement, links included. Content
-    /// beyond one declared page is not shown, matching the
-    /// fixed-layout contract. Errors are the same as
-    /// [`BookSession::layout`].
+    /// the pages that are not a single picture: pages with
+    /// text, with more than one image, or without a page
+    /// image. A page that only shows one image behaves
+    /// exactly like
+    /// [`Book::fixed_layout_spread_page`](crate::Book::fixed_layout_spread_page).
+    ///
+    /// A typeset page is one sheet of its declared size,
+    /// measured from its top left corner, and is scaled into
+    /// its placement, links included. What leaves the sheet
+    /// is clipped. The book decides the layout, so the
+    /// margins, font size, colors, writing mode, letter and
+    /// line spacing and hyphenation of `settings` are not
+    /// used; the font names, ruby settings and default
+    /// language are. The background color of the book becomes
+    /// a rectangle under the sheet, not the page background.
+    /// Errors are the same as [`BookSession::layout`].
+    ///
+    /// The page [`range`](Page::range) is the whole text of the chapter
+    /// of its first page. To select or highlight text, take each page on
+    /// its own paper with [`BookSession::fixed_layout_page_typeset`].
+    ///
+    /// An item the book declares reflowable
+    /// ([`FixedLayoutPage::is_reflowable`](crate::FixedLayoutPage::is_reflowable))
+    /// is not a sheet: only its first page is shown, with the margins,
+    /// font size and letter and line spacing of `settings` scaled to the
+    /// declared width. Lay it out with
+    /// [`BookSession::layout_chapter`] to show all of it.
     pub fn fixed_layout_spread_page_typeset(
         &mut self,
         spread: &FixedSpread,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Size,
         settings: &LayoutSettings,
     ) -> Result<PageLayout> {
-        self.fixed_layout_spread_page_typeset_with(
-            spread,
-            viewport_width,
-            viewport_height,
-            settings,
-            LayoutControl::new(),
-        )
+        self.fixed_layout_spread_page_typeset_with(spread, viewport, settings, LayoutControl::new())
     }
 
     /// [`BookSession::fixed_layout_spread_page_typeset`] that can be cancelled
@@ -1413,20 +2297,22 @@ impl BookSession {
     pub fn fixed_layout_spread_page_typeset_with(
         &mut self,
         spread: &FixedSpread,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Size,
         settings: &LayoutSettings,
         mut control: LayoutControl<'_>,
     ) -> Result<PageLayout> {
         self.catch_panic(stringify!(fixed_layout_spread_page_typeset), |session| {
+            let (viewport_width, viewport_height) = (viewport.width, viewport.height);
             let settings = settings.checked()?;
-            session.fixed_layout_spread_page_typeset_unguarded(
+            let held = session.fonts.user_font_holds();
+            let laid_out = session.fixed_layout_spread_page_typeset_unguarded(
                 spread,
                 viewport_width,
                 viewport_height,
                 &settings,
                 &mut control,
-            )
+            )?;
+            Ok(laid_out.keeping(&held))
         })
         .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
@@ -1440,60 +2326,132 @@ impl BookSession {
         control: &mut LayoutControl<'_>,
     ) -> Result<LaidPage> {
         control.check()?;
-        let book = Arc::clone(&self.book);
-        let (mut page, reads) = spread_page(&book, spread, viewport_width, viewport_height);
-        if let Some(error) = reads.retry {
-            return Err(error);
-        }
-        let mut warnings = Vec::new();
-        if reads.broken {
-            warnings.push(resource_warning(page.chapter_index));
-        }
-        warnings.extend(image_warnings(page.chapter_index, &reads.unreadable_images));
+        let book = self.book.clone();
+        // 絵の上のリンクを拾う段でも、取り消しを見る。
+        let (mut page, reads) = {
+            let _watch = crate::cancel::watch(control.token());
+            spread_page(
+                &book,
+                spread,
+                (viewport_width, viewport_height),
+                true,
+                settings.color_scheme,
+            )?
+        };
+        let mut warnings = sheet_warnings(page.chapter_index, reads)?;
         let texts: Vec<_> = spread
             .placements
             .iter()
             .filter_map(|placement| {
                 let fixed = book.fixed_pages().get(placement.page_index)?;
-                if fixed.image.is_some() {
+                if !fixed.is_typeset() {
                     return None;
                 }
                 let chapter_index = fixed.chapter_index?;
-                let visible = placement.width.is_finite()
-                    && placement.height.is_finite()
-                    && placement.width > 0.0
-                    && placement.height > 0.0;
+                let visible = placement.rect.width.is_finite()
+                    && placement.rect.height.is_finite()
+                    && placement.rect.width > 0.0
+                    && placement.rect.height > 0.0;
                 visible.then_some((placement, fixed, chapter_index))
             })
             .collect();
         let total = texts.len();
+        // 字のページの章が 1 つなら、位置はその章の平文の全体にする。章の違うページを合わせた
+        // 見開きは、範囲を空のままにする（点や範囲は、字ごとの章で答える）。
+        if let Some(&(_, _, first)) = texts.first() {
+            if texts.iter().all(|&(_, _, chapter)| chapter == first) {
+                // 字数は本が章ごとに 1 度だけ数えて覚える。ページを出すたびに章を解析しない。
+                match book.chapter_chars(first) {
+                    Ok(chars) => {
+                        let range = ChapterRange::new(
+                            first,
+                            TextRange::new(CharOffset::new(0), CharOffset::new(chars)),
+                        );
+                        page = page.with_range(range);
+                    }
+                    Err(error) if crate::book::is_retryable_read(&error) => return Err(error),
+                    // 中身の壊れた章は、範囲を空のままにして知らせる。
+                    Err(_) => warnings.push(resource_warning(first)),
+                }
+            }
+        }
+        // 章の違うページを合わせるときは、字ごとにどのページのものかを控える。
+        let mixed = texts.windows(2).any(|w| w[0].2 != w[1].2);
         for (done, (placement, fixed, chapter_index)) in texts.into_iter().enumerate() {
             let declared_w = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
             let declared_h = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
             let mut page_settings = settings.clone();
             page_settings.page_width = declared_w;
             page_settings.page_height = declared_h;
-            let margin_scale = if settings.page_width > 0.0 {
-                declared_w / settings.page_width
-            } else {
-                1.0
-            };
-            page_settings.margin = page_settings.margin.map(|v| v * margin_scale);
-            page_settings.margin_top = page_settings.margin_top.map(|v| v * margin_scale);
-            page_settings.margin_right = page_settings.margin_right.map(|v| v * margin_scale);
-            page_settings.margin_bottom = page_settings.margin_bottom.map(|v| v * margin_scale);
-            page_settings.margin_left = page_settings.margin_left.map(|v| v * margin_scale);
             page_settings.max_line_length = None;
             // 固定レイアウトの字は、宣言の大きさの中で CSS の `medium`（16px）を基準に組む。
             // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
             page_settings.font_size = 16.0;
             page_settings.line_pitch = None;
+            if fixed.reflowable {
+                // 流し込みと指定した項目は章なので、紙に切らず、流し込みの 1 ページ目を置く。
+                let margin_scale = if settings.page_width > 0.0 {
+                    declared_w / settings.page_width
+                } else {
+                    1.0
+                };
+                let margin = settings.margin.unwrap_or(crate::DEFAULT_MARGIN);
+                page_settings.margin = Some(margin * margin_scale);
+                page_settings.margin_top = settings.margin_top.map(|v| v * margin_scale);
+                page_settings.margin_right = settings.margin_right.map(|v| v * margin_scale);
+                page_settings.margin_bottom = settings.margin_bottom.map(|v| v * margin_scale);
+                page_settings.margin_left = settings.margin_left.map(|v| v * margin_scale);
+                // 版面を縮めて置くので、字の大きさと行送り、字の間隔も同じ縮尺にする。
+                page_settings.font_size = settings.font_size * margin_scale;
+                page_settings.line_pitch = settings.line_pitch.map(|v| v * margin_scale);
+                page_settings.letter_spacing = settings.letter_spacing * margin_scale;
+                let shared =
+                    &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
+                        .with_ceilings(self.ceilings)
+                        .first_page_only();
+                let chapter = self.layout_chapter_unguarded(
+                    chapter_index,
+                    &page_settings.checked()?,
+                    shared,
+                )?;
+                warnings.extend(chapter.warnings);
+                control.report(done + 1, total, chapter_index);
+                if let Some(mut first) = chapter.pages.into_iter().next() {
+                    let scale =
+                        (placement.rect.width / declared_w).min(placement.rect.height / declared_h);
+                    first.scale_translate(scale, placement.rect.x, placement.rect.y);
+                    if page.background.is_none() {
+                        page.background = first.background;
+                    }
+                    if mixed {
+                        // 行は持たせず、項目にどのページの物かの印だけを付けて合わせる。
+                        first.lines.clear();
+                        first.ligatures = None;
+                        page.append_spread_page(first);
+                    } else {
+                        page.append_items(first);
+                    }
+                }
+                continue;
+            }
+            // 紙の版面として、宣言の大きさの左上を原点に組む。余白と行の長さの上限は、
+            // 本が指定した位置からずれるので使わない。
+            page_settings.margin = Some(0.0);
+            page_settings.margin_top = None;
+            page_settings.margin_right = None;
+            page_settings.margin_bottom = None;
+            page_settings.margin_left = None;
+            page_settings.letter_spacing = 0.0;
+            // 版面は本が決めるので、流し込みで読むための色と組み方の設定は使わない。
+            page_settings.text_color = None;
+            page_settings.background_color = None;
+            page_settings.override_css_color = false;
+            page_settings.writing_mode = None;
+            page_settings.hyphenation = LayoutSettings::default().hyphenation;
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
-            // 余白の指定が無い辺の余白も、指定のある辺と同じ割合で広げる。
-            let shared = &layout::RunShared::for_call(control.token())
+            let shared = &layout::RunShared::for_call(control.token(), self.fonts.dictionaries())
                 .with_ceilings(self.ceilings)
-                .on_paper()
-                .with_default_margin(crate::DEFAULT_MARGIN * margin_scale);
+                .on_paper();
             let chapter =
                 self.layout_chapter_unguarded(chapter_index, &page_settings.checked()?, shared)?;
             warnings.extend(chapter.warnings);
@@ -1501,12 +2459,34 @@ impl BookSession {
             let Some(mut first) = chapter.pages.into_iter().next() else {
                 continue;
             };
-            let scale = (placement.width / declared_w).min(placement.height / declared_h);
-            first.scale_translate(scale, placement.x, placement.y);
-            if page.background.is_none() {
-                page.background = first.background;
+            let scale = (placement.rect.width / declared_w).min(placement.rect.height / declared_h);
+            first.scale_translate(scale, placement.rect.x, placement.rect.y);
+            // 左右は別々の章の別々の組版なので、合字の分け方の表を混ぜない。見開きの字は分けない。
+            first.ligatures = None;
+            let paper = Rect::new(
+                placement.rect.x,
+                placement.rect.y,
+                declared_w * scale,
+                declared_h * scale,
+            );
+            // 紙の地は、ページ全体の背景でなく、紙の大きさの矩形にする（見開きの片方の色が
+            // もう片方に及ばないように）。本が色を書かなければ、ブラウザーの紙と同じく白にする。
+            let color = first.background.unwrap_or(crate::Color::WHITE);
+            let mut ground = RectPlacement::new(paper, color);
+            // 描く順の鍵は 2 倍して比べるので、あふれない最小の値にする。
+            ground.z_index = i32::MIN / 2;
+            clip_to_paper(&mut first, paper);
+            // 地もこのページの物なので、ページの項目の先頭に置いてから合わせる。
+            first.lay_under(DisplayItem::Rect(ground));
+            // 合成したページの向きは、最初の字のページの向き。字の向きは行の箱が持つ。
+            if done == 0 {
+                page.vertical = first.vertical;
             }
-            page.append(first);
+            if mixed {
+                page.append_spread_page(first);
+            } else {
+                page.append(first);
+            }
         }
         control.check()?;
         // The images and the typeset pages are composed: order them as one.
@@ -1514,20 +2494,74 @@ impl BookSession {
         Ok(LaidPage { page, warnings })
     }
 
+    /// One fixed-layout page on its own paper: the page has the declared size of
+    /// the sheet, positions are measured from its top left corner, and
+    /// [`range`](Page::range) is the whole text of its chapter. A page that
+    /// only shows its picture comes in the same shape. A page with neither a
+    /// chapter nor a picture comes back blank. A `page_index` past the fixed
+    /// pages is [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    ///
+    /// Use it to select and highlight text, two pages of a spread each on its
+    /// own, and lay the result over the drawn spread with the
+    /// [`PagePlacement`] of the page: scale by its `scale` and move to its
+    /// `rect`. The fitted calls,
+    /// [`BookSession::fixed_layout_single_page_typeset`] and
+    /// [`BookSession::fixed_layout_spread_page_typeset`], draw the same sheet
+    /// scaled into the viewport. The same settings are used as there, and
+    /// errors are the same as [`BookSession::layout`].
+    pub fn fixed_layout_page_typeset(
+        &mut self,
+        page_index: usize,
+        settings: &LayoutSettings,
+    ) -> Result<PageLayout> {
+        self.fixed_layout_page_typeset_with(page_index, settings, LayoutControl::new())
+    }
+
+    /// [`BookSession::fixed_layout_page_typeset`] that can be cancelled and
+    /// reports progress; see [`LayoutControl`].
+    pub fn fixed_layout_page_typeset_with(
+        &mut self,
+        page_index: usize,
+        settings: &LayoutSettings,
+        mut control: LayoutControl<'_>,
+    ) -> Result<PageLayout> {
+        self.catch_panic(stringify!(fixed_layout_page_typeset), |session| {
+            let settings = settings.checked()?;
+            let held = session.fonts.user_font_holds();
+            let Some((width, height)) = session
+                .book
+                .fixed_pages()
+                .get(page_index)
+                .map(crate::book::FixedLayoutPage::sheet_size)
+            else {
+                return Err(Error::invalid_input(crate::fixed_layout::PAGE_OUT_OF_RANGE));
+            };
+            // 画面を紙の大きさにすると、倍率は 1 で左上が原点になる。
+            let laid_out = session.fixed_layout_single_page_typeset_unguarded(
+                page_index,
+                width,
+                height,
+                &settings,
+                &mut control,
+            )?;
+            Ok(laid_out.keeping(&held))
+        })
+        .map(|(key, laid_out)| self.lent_page(laid_out, key))
+    }
+
     /// Single fixed-layout page, typesetting text-only pages;
-    /// see [`BookSession::fixed_layout_spread_page_typeset`]. `Ok(None)`
-    /// when the page does not exist or the viewport is empty.
+    /// see [`BookSession::fixed_layout_spread_page_typeset`]. A `page_index`
+    /// past the fixed pages, or a viewport that is not positive, is
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
     pub fn fixed_layout_single_page_typeset(
         &mut self,
         page_index: usize,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Size,
         settings: &LayoutSettings,
-    ) -> Result<Option<PageLayout>> {
+    ) -> Result<PageLayout> {
         self.fixed_layout_single_page_typeset_with(
             page_index,
-            viewport_width,
-            viewport_height,
+            viewport,
             settings,
             LayoutControl::new(),
         )
@@ -1538,22 +2572,24 @@ impl BookSession {
     pub fn fixed_layout_single_page_typeset_with(
         &mut self,
         page_index: usize,
-        viewport_width: f32,
-        viewport_height: f32,
+        viewport: Size,
         settings: &LayoutSettings,
         mut control: LayoutControl<'_>,
-    ) -> Result<Option<PageLayout>> {
+    ) -> Result<PageLayout> {
         self.catch_panic(stringify!(fixed_layout_single_page_typeset), |session| {
+            let (viewport_width, viewport_height) = (viewport.width, viewport.height);
             let settings = settings.checked()?;
-            session.fixed_layout_single_page_typeset_unguarded(
+            let held = session.fonts.user_font_holds();
+            let laid_out = session.fixed_layout_single_page_typeset_unguarded(
                 page_index,
                 viewport_width,
                 viewport_height,
                 &settings,
                 &mut control,
-            )
+            )?;
+            Ok(laid_out.keeping(&held))
         })
-        .map(|(key, laid_out)| laid_out.map(|laid_out| self.lent_page(laid_out, key)))
+        .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
 
     fn fixed_layout_single_page_typeset_unguarded(
@@ -1563,28 +2599,30 @@ impl BookSession {
         viewport_height: f32,
         settings: &LayoutSettings,
         control: &mut LayoutControl<'_>,
-    ) -> Result<Option<LaidPage>> {
+    ) -> Result<LaidPage> {
         control.check()?;
-        let book = Arc::clone(&self.book);
+        let book = self.book.clone();
         let Some(fixed) = book.fixed_pages().get(page_index) else {
-            return Ok(None);
+            return Err(Error::invalid_input(crate::fixed_layout::PAGE_OUT_OF_RANGE));
         };
         if !(viewport_width.is_finite() && viewport_width > 0.0)
             || !(viewport_height.is_finite() && viewport_height > 0.0)
         {
-            return Ok(None);
+            return Err(Error::invalid_input(crate::fixed_layout::EMPTY_VIEWPORT));
         }
-        let pw = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
-        let ph = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+        let (pw, ph) = fixed.sheet_size();
         let scale = (viewport_width / pw).min(viewport_height / ph);
         let (w, h) = (pw * scale, ph * scale);
         let spread = FixedSpread {
-            placements: vec![FixedPagePlacement {
+            placements: vec![PagePlacement {
                 page_index,
-                x: (viewport_width - w) / 2.0,
-                y: (viewport_height - h) / 2.0,
-                width: w,
-                height: h,
+                rect: Rect::new(
+                    (viewport_width - w) / 2.0,
+                    (viewport_height - h) / 2.0,
+                    w,
+                    h,
+                ),
+                side: PageSpreadSide::Center,
                 scale,
             }],
         };
@@ -1595,7 +2633,6 @@ impl BookSession {
             settings,
             control,
         )
-        .map(Some)
     }
 
     /// Lay out one chapter as a single continuous display list
@@ -1629,6 +2666,7 @@ impl BookSession {
     ) -> Result<PageLayout> {
         self.catch_panic(stringify!(layout_chapter_scroll), |session| {
             let settings = settings.checked()?;
+            let held = session.fonts.user_font_holds();
             let laid_out = session.layout_chapter_scroll_unguarded(
                 chapter_index,
                 &settings,
@@ -1637,7 +2675,7 @@ impl BookSession {
             )?;
             control.report(1, 1, chapter_index);
             control.check()?;
-            Ok(laid_out)
+            Ok(laid_out.keeping(&held))
         })
         .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
@@ -1649,7 +2687,9 @@ impl BookSession {
         mode: ScrollMode,
         cancel: Option<&CancelToken>,
     ) -> Result<LaidPage> {
-        let shared = &layout::RunShared::for_call(cancel).with_ceilings(self.ceilings);
+        let dictionaries = self.fonts.dictionaries();
+        let shared = &layout::RunShared::for_call(cancel, Arc::clone(&dictionaries))
+            .with_ceilings(self.ceilings);
         let vertical = match settings.writing_mode {
             Some(WritingMode::Vertical) => true,
             Some(WritingMode::Horizontal) => false,
@@ -1657,7 +2697,7 @@ impl BookSession {
         };
         let (screen, sheet) = layout::screen_geometry(&self.book, settings, vertical, shared);
         if mode == ScrollMode::Stacked {
-            let shared = &layout::RunShared::for_call(cancel)
+            let shared = &layout::RunShared::for_call(cancel, Arc::clone(&dictionaries))
                 .with_ceilings(self.ceilings)
                 .with_stylesheet(sheet)
                 .continuous();
@@ -1684,12 +2724,13 @@ impl BookSession {
             strip.page_height = 2_000_000.0;
         }
         // 本の CSS が指定できる字の大きさは、帯でなく元のページで決める。
-        let shared = &layout::RunShared::for_call(cancel)
+        let shared = &layout::RunShared::for_call(cancel, dictionaries)
             .with_ceilings(self.ceilings)
             .with_font_size_cap(settings.page_width.max(settings.page_height))
             .with_geometry(screen)
             .with_viewport(settings.page_width, settings.page_height)
-            .with_stylesheet(sheet);
+            .with_stylesheet(sheet)
+            .continuous();
         let chapter = self.layout_chapter_unguarded(chapter_index, &strip, shared)?;
         Ok(LaidPage {
             page: merge_scroll_pages(
@@ -1714,7 +2755,7 @@ fn chapter_out_of_range(chapter_index: usize, chapters: usize) -> Error {
 }
 
 /// 画像にできなかったものの知らせ。
-fn image_warnings(
+pub(crate) fn image_warnings(
     chapter_index: usize,
     names: &std::collections::BTreeSet<(ImageProblem, String)>,
 ) -> impl Iterator<Item = LayoutWarning> + '_ {
@@ -1732,6 +2773,10 @@ fn image_warnings(
                 LayoutWarningKind::LimitReached(Limit::SvgText),
                 format!("chapter {chapter_index}: the text of {name} is not drawn, as it is over the limit for an SVG"),
             ),
+            ImageProblem::FacesLeftOut => (
+                LayoutWarningKind::LimitReached(Limit::SvgText),
+                format!("chapter {chapter_index}: some fonts of the book are not used for the text of SVG images, as their copies are over the limit"),
+            ),
         };
         LayoutWarning {
             kind,
@@ -1742,12 +2787,46 @@ fn image_warnings(
 }
 
 /// 章が上限で途中までになったときの知らせ。
-fn resource_warning(chapter_index: usize) -> LayoutWarning {
+pub(crate) fn resource_warning(chapter_index: usize) -> LayoutWarning {
     LayoutWarning {
         kind: LayoutWarningKind::ResourceFailed,
         chapter_index: Some(chapter_index),
         message: format!("chapter {chapter_index}: a part of the book it uses could not be read"),
     }
+}
+
+/// どの字体にも無い字があった章の知らせ。文字体系ごとの字の種類の数を書く。
+fn glyphs_warning(
+    chapter_index: usize,
+    missing: &std::collections::BTreeSet<char>,
+) -> Option<LayoutWarning> {
+    use unicode_script::{Script, UnicodeScript as _};
+    if missing.is_empty() {
+        return None;
+    }
+    let mut scripts = std::collections::BTreeMap::<&str, usize>::new();
+    for c in missing {
+        let name = match c.script() {
+            Script::Common => "symbols, emoji and punctuation",
+            Script::Inherited => "combining marks",
+            Script::Unknown => "private use and unassigned",
+            script => script.full_name(),
+        };
+        *scripts.entry(name).or_default() += 1;
+    }
+    let list = scripts
+        .iter()
+        .map(|(name, n)| format!("{name}: {n}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(LayoutWarning {
+        kind: LayoutWarningKind::GlyphsMissing,
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: no font has some of its characters \
+             (number of different characters by script: {list})"
+        ),
+    })
 }
 
 fn match_work_warning(chapter_index: usize) -> LayoutWarning {
@@ -1759,6 +2838,132 @@ fn match_work_warning(chapter_index: usize) -> LayoutWarning {
              ({} steps): the rules that were not matched yet do not apply",
             crate::css::MAX_MATCH_WORK_PER_CHAPTER
         ),
+    }
+}
+
+fn left_out_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::StyleRules),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} has style rules past a limit of reading CSS: \
+             they do not apply"
+        ),
+    }
+}
+
+fn chapter_cut_off_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::DisplayItems),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} has more than {} elements and pieces of text: \
+             the rest of the chapter is not read",
+            crate::html::MAX_CHAPTER_NODES
+        ),
+    }
+}
+
+fn base_left_out_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::BaseReferences),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} has a <base> past a limit: its references are \
+             resolved from the chapter itself"
+        ),
+    }
+}
+
+fn background_layers_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::BackgroundLayers),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: a box has more than {} background layers: \
+             the ones past the limit are not drawn",
+            crate::css::MAX_BACKGROUND_LAYERS
+        ),
+    }
+}
+
+fn gradient_stops_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::GradientStops),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: a gradient has more than {} colour stops: \
+             the ones in the middle past the limit are left out",
+            crate::css::MAX_GRADIENT_STOPS
+        ),
+    }
+}
+
+fn counter_names_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::CounterNames),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} uses more counter names than are kept: \
+             the ones past the limit are not made and read as 0"
+        ),
+    }
+}
+
+fn table_slots_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::TableSlots),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: a table has more than {} grid slots: its borders are \
+             drawn cell by cell and cells may overlap",
+            layout::MAX_TABLE_SLOTS
+        ),
+    }
+}
+
+fn table_columns_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::TableColumns),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: a table row has more than {} columns: the cells past \
+             them go on in another row",
+            crate::html::MAX_COLUMNS
+        ),
+    }
+}
+
+fn math_glyphs_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::MathGlyphs),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} reached a limit on the parts and lines of MathML: formulas \
+             are drawn more plainly, and the text is laid out in full"
+        ),
+    }
+}
+
+fn glyph_bounds_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::GlyphBounds),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index} reached the limit on the work of measuring the outlines of \
+             a CFF font: formulas are set as with a font that has no math table, punctuation of \
+             the book's fonts is spaced by the language and that of other fonts is narrowed, and \
+             the text is laid out in full"
+        ),
+    }
+}
+
+/// 章が引いた本の字体の面を、読めなかった。
+fn broken_face_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::ResourceFailed,
+        chapter_index: Some(chapter_index),
+        message: format!("a font of the book could not be read in chapter {chapter_index}"),
     }
 }
 
@@ -1787,6 +2992,13 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
              the chapter is laid out"
             ),
         ),
+        layout::LayoutCeiling::PositionedBoxes(n) => (
+            Limit::PositionedBoxes,
+            format!(
+                "chapter {chapter_index} reached the limit on the positioned boxes of one sheet \
+             ({n} boxes): the boxes after that stay in the flow of the text"
+            ),
+        ),
         layout::LayoutCeiling::GlyphAllowance(n) => (
             Limit::GlyphAllowance,
             format!(
@@ -1812,39 +3024,121 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
 /// Every font is registered under a name of its own, made from its bytes: two
 /// books that embed different fonts under the same family name do not share a
 /// face, and a family the user loaded does not stand in for a book's font.
+/// 1 冊が持てる字体の面の数の上限。
+const MAX_BOOK_FACES: usize = 4096;
+
+/// 1 冊の面の範囲の数の合計の上限。
+const MAX_BOOK_RANGES: usize = 262_144;
+
+/// 本の字体を登録した結果。
+pub(crate) struct BookAliases {
+    pub(crate) aliases: Vec<FontAlias>,
+    /// 読み直せば読めるかもしれない読み方でなく、壊れていて読めなかった字体がある。
+    pub(crate) broken: bool,
+    /// `@font-face` の宣言か範囲を数の上限で落とした、最初のシートの名前。
+    pub(crate) cut: Option<String>,
+    /// ほどいた後の合計の上限で字体を落とした、最初のシートの名前。
+    pub(crate) over: Option<String>,
+}
+
 pub(crate) fn register_book_fonts(
     fonts: &Fonts,
     book: &Book,
     lease: &mut FontLease,
-) -> Result<(Vec<FontAlias>, bool)> {
+) -> Result<BookAliases> {
     let mut aliases: Vec<FontAlias> = Vec::new();
+    let mut cut: Option<String> = None;
+    let mut ranges = 0usize;
+    let mut over: Option<String> = None;
+    // ほどいた後の合計は、登録の順に頭の値を足して数える。組む順で結果が変わらない。
+    let limit = book.expanded_font_limit();
+    let mut expanded = 0usize;
+    let mut fits: HashMap<FontKey, bool> = HashMap::new();
     let mut reads = book::ReadNotes::default();
+    let mut broken = false;
     if book.font_hrefs().next().is_none() {
-        return Ok((aliases, false));
+        return Ok(BookAliases {
+            aliases,
+            broken: false,
+            cut,
+            over: None,
+        });
     }
     // Fonts that could not be read: tried once for this book.
     let mut unreadable = std::collections::HashSet::new();
     // The key reads every byte of a font, so it is made once per font file of the book.
     let mut keys: std::collections::HashMap<String, FontKey> = std::collections::HashMap::new();
+    // 同じ面の宣言は 1 つにまとめる。鍵は面の中身で、値は `aliases` の番号。
+    let mut known: HashMap<AliasKey, usize> = HashMap::new();
     for (css_href, css_text) in book.css_files() {
-        let sheet = StyleSheet::parse(css_text);
-        for face in &sheet.font_faces {
-            if face.src.starts_with("data:") || face.src.contains("://") {
-                continue;
-            }
-            let path = book::resolve_href(css_href, &face.src);
-            let Some(bytes) = reads.take(book.font_bytes(&path)) else {
-                if let Some(error) = reads.retry.take() {
-                    return Err(error);
+        if book.font_orders.skipped.contains(css_href.as_str()) {
+            continue;
+        }
+        let (faces, faces_cut) = StyleSheet::font_faces_and_cut(css_text);
+        if faces_cut {
+            cut.get_or_insert_with(|| css_href.clone());
+        }
+        for face in &faces {
+            // `src` は書かれた順に試し、読めない物と無い物は次へ進む。
+            let mut registered = None;
+            let mut failed = false;
+            for src in std::iter::once(&face.src).chain(&face.other_srcs) {
+                // 読み込みで名前に置き換えた `data:` の字体は、名前で本の字体を引く。
+                let path = if crate::data_url::is_name(src) {
+                    src.clone()
+                } else if crate::book::is_data_url(src) || src.contains("://") {
+                    continue;
+                } else {
+                    book::resolve_href(css_href, src)
+                };
+                let Some(bytes) = reads.take(book.font_bytes(&path)) else {
+                    if let Some(error) = reads.retry.take() {
+                        return Err(error);
+                    }
+                    continue;
+                };
+                let key = *keys.entry(path).or_insert_with_key(|_| font_key(&bytes));
+                if unreadable.contains(&key) {
+                    failed = true;
+                    continue;
                 }
-                continue;
-            };
-            let key = *keys.entry(path).or_insert_with_key(|_| font_key(&bytes));
-            if unreadable.contains(&key) {
-                continue;
+                let fit = *fits.entry(key).or_insert_with(|| {
+                    let total = expanded.saturating_add(expanded_limit(&bytes));
+                    let fit = total <= limit;
+                    if fit {
+                        expanded = total;
+                    }
+                    fit
+                });
+                if !fit {
+                    over.get_or_insert_with(|| css_href.clone());
+                    continue;
+                }
+                // 範囲を持ち、太さと傾きも書いた面は、読む前に選び分けられる。
+                let declared = match (face.weight, face.italic) {
+                    (Some(weight), Some(italic))
+                        if !face.weight_auto
+                            && !face.unicode_ranges.is_empty()
+                            && face.other_srcs.is_empty() =>
+                    {
+                        Some((weight, italic))
+                    }
+                    _ => None,
+                };
+                match register_book_font(fonts, key, &bytes, lease, declared) {
+                    Some(font) => {
+                        registered = Some(font);
+                        break;
+                    }
+                    None => {
+                        failed = true;
+                        unreadable.insert(key);
+                    }
+                }
             }
-            let Some(font) = register_book_font(fonts, key, &bytes, lease) else {
-                unreadable.insert(key);
+            let Some(font) = registered else {
+                // どの `src` でも面ができず、読めない字体があった宣言は、知らせる。
+                broken |= failed;
                 continue;
             };
             // Descriptors win over the file's own metadata:
@@ -1866,14 +3160,62 @@ pub(crate) fn register_book_fonts(
                 weight_max,
                 italic: face.italic.unwrap_or(font.italic),
                 actual: font.internal,
-                unicode_ranges: face.unicode_ranges.clone(),
+                lazy: font.lazy.is_some(),
+                // 空の並びは、面ごとに確保しない。
+                unicode_ranges: match face.unicode_ranges.as_slice() {
+                    [] => Arc::default(),
+                    ranges => ranges.into(),
+                },
+                declared: Vec::new(),
             };
-            if !aliases.contains(&alias) {
-                aliases.push(alias);
+            // 番号の無い宣言は、どの順にも無い。
+            let declared = book.font_orders.declarations.get(css_href, face);
+            let at = match known.entry(AliasKey::of(&alias)) {
+                Entry::Occupied(known) => *known.get(),
+                Entry::Vacant(_)
+                    if aliases.len() >= MAX_BOOK_FACES
+                        || ranges + alias.unicode_ranges.len() > MAX_BOOK_RANGES =>
+                {
+                    cut.get_or_insert_with(|| css_href.clone());
+                    continue;
+                }
+                Entry::Vacant(new) => {
+                    ranges += alias.unicode_ranges.len();
+                    aliases.push(alias);
+                    *new.insert(aliases.len() - 1)
+                }
+            };
+            if let Some(declared) = declared {
+                if !aliases[at].declared.contains(&declared) {
+                    aliases[at].declared.push(declared);
+                }
             }
         }
     }
-    Ok((aliases, reads.broken))
+    crate::chapter_fonts::put_later_first(&mut aliases, &book.font_orders.book);
+    Ok(BookAliases {
+        aliases,
+        broken: broken || reads.broken,
+        cut,
+        over,
+    })
+}
+
+/// [`FontAlias`] の、宣言の控えを除いた中身。
+#[derive(PartialEq, Eq, Hash)]
+struct AliasKey(String, u16, u16, bool, String, Arc<[(u32, u32)]>);
+
+impl AliasKey {
+    fn of(alias: &FontAlias) -> Self {
+        Self(
+            alias.family.clone(),
+            alias.weight,
+            alias.weight_max,
+            alias.italic,
+            alias.actual.clone(),
+            alias.unicode_ranges.clone(),
+        )
+    }
 }
 
 /// One font of a book in the database: the registration that exists, or a new
@@ -1885,28 +3227,36 @@ fn register_book_font(
     key: FontKey,
     bytes: &Arc<Vec<u8>>,
     lease: &mut FontLease,
+    declared: Option<(u16, bool)>,
 ) -> Option<BookFont> {
-    if lease.holds(&key) {
-        return fonts.book_font(key);
-    }
-    let font = match fonts.acquire_book_font(key) {
-        Some(known) => known,
-        None => {
-            // A plain font is shared with the book, not copied; a WOFF file is
-            // kept compressed in the book and expanded here.
-            let sfnt = if bytes.starts_with(b"wOFF") {
-                Arc::new(decode_woff(bytes)?)
-            } else if bytes.starts_with(b"wOF2") {
-                Arc::new(decode_woff2(bytes)?)
-            } else {
-                Arc::clone(bytes)
-            };
-            fonts.add_book_font(key, sfnt)?
-        }
+    let mut font = if lease.holds(&key) {
+        fonts.book_font(key)?
+    } else {
+        let font = match (fonts.acquire_book_font(key), declared) {
+            (Some(known), _) => known,
+            (None, Some((weight, italic))) if can_wait(bytes) => {
+                fonts.add_lazy_book_font(key, Arc::clone(bytes), weight, italic)
+            }
+            (None, _) => {
+                // A plain font is shared with the book, not copied; a WOFF file is
+                // kept compressed in the book and expanded here.
+                let sfnt = if bytes.starts_with(b"wOFF") || bytes.starts_with(b"wOF2") {
+                    Arc::new(expand(bytes)?)
+                } else {
+                    Arc::clone(bytes)
+                };
+                fonts.add_book_font(key, sfnt)?
+            }
+        };
+        lease.add(key);
+        #[cfg(test)]
+        crate::book::fault::check("font_registered");
+        font
     };
-    lease.add(key);
-    #[cfg(test)]
-    crate::book::fault::check("font_registered");
+    // 宣言に無い指定は字体から読むので、遅らせた字体はここでほどく。
+    if let (None, Some(lazy)) = (declared, &font.lazy) {
+        (font.weight, font.italic) = lazy.metadata()?;
+    }
     Some(font)
 }
 
@@ -1937,11 +3287,19 @@ mod tests {
     use super::*;
     use crate::book::fault;
     use crate::fuzz_tests::engine_without_fonts;
-    use crate::{DisplayItem, ErrorKind};
+    use crate::ErrorKind;
 
     const TEST_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
     /// `the_key_is_a_fixed_number` が求める値。
+    #[cfg(all(feature = "hyphenation-en", not(feature = "complex-scripts")))]
     const FIXED_KEY: u64 = 0x510e_be7e_7661_fe2e;
+    /// 同梱の英語の型を切ったときの値。
+    #[cfg(all(not(feature = "hyphenation-en"), not(feature = "complex-scripts")))]
+    const FIXED_KEY: u64 = 0xe07c_548e_ba1a_d04b;
+    #[cfg(all(feature = "hyphenation-en", feature = "complex-scripts"))]
+    const FIXED_KEY: u64 = 0xfe29_37f6_3813_56a4;
+    #[cfg(all(not(feature = "hyphenation-en"), feature = "complex-scripts"))]
+    const FIXED_KEY: u64 = 0x189d_88f6_fa74_1e37;
 
     /// テスト用の字体を、字の幅を `percent` % にし、家族名を `family`（15 文字）に変えて作る。
     /// 同じ家族名で幅の違う 2 つの字体は、家族名だけで引くと取り違える。
@@ -1993,7 +3351,7 @@ mod tests {
             title: "t".to_string(),
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body><p class=\"e\">{text}</p></body></html>"),
+                xhtml: format!("<html><body><p class=\"e\">{text}</p></body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -2038,14 +3396,208 @@ mod tests {
             book.chapters.push(ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!(
-                    "<html><body><p>{i} 番目の章の本文です。{}</p></body></html>",
-                    "章を順に組む。".repeat(120)
-                ),
+                    "<html><body><p>{i} 回目の章の本文です。{}</p></body></html>",
+                    "章を次に組む。".repeat(120)
+                )
+                .into(),
                 linear: true,
                 ..Default::default()
             });
         }
         book.into_book()
+    }
+
+    /// 組んだページと、その字の画像。
+    fn laid_and_drawn(engine: &Engine, book: &Book) -> (String, Vec<Vec<u8>>) {
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&settings())
+            .unwrap()
+            .pages;
+        let images = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(glyph) => engine
+                    .fonts()
+                    .glyph_image(crate::Glyph::new(glyph), 1.0)
+                    .unwrap()
+                    .map(|image| image.data().to_vec()),
+                _ => None,
+            })
+            .collect();
+        (format!("{pages:?}"), images)
+    }
+
+    /// リポジトリの字体だけを持つ本。システムの字体を使わないので、どの機械でも同じ結果になる。
+    fn release_book() -> (usize, Book) {
+        const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        (
+            12,
+            many_chapters_with_font(12, "HayateTestSerif", SERIF.to_vec()),
+        )
+    }
+
+    fn release_engine(threads: usize) -> Engine {
+        Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(threads)
+            .build()
+    }
+
+    #[test]
+    fn releasing_memory_empties_the_caches_and_keeps_the_results() {
+        for threads in [1, 3] {
+            let engine = release_engine(threads);
+            let (_, book) = release_book();
+            // 本の字体は、開いている間は同じ番号で、覚えも残る。
+            let _open = engine.session(book.clone()).unwrap();
+            let before = laid_and_drawn(&engine, &book);
+            assert!(!before.1.is_empty());
+            let held = engine.stats();
+            assert!(held.glyph_cache_images > 0);
+            // 1 スレッドでは主の字体の仕組みが面を読み、並列では働き手が読んで休む。
+            if threads == 1 {
+                assert!(engine.fonts.lock().system.face_count() > 0);
+            } else {
+                assert!(held.layout_workers > 0);
+            }
+
+            engine.release_memory();
+            let held = engine.stats();
+            assert_eq!(
+                (
+                    held.glyph_cache_images,
+                    held.glyph_cache_bytes,
+                    held.layout_workers
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(engine.fonts.lock().system.face_count(), 0);
+            assert_eq!(laid_and_drawn(&engine, &book), before, "{threads} threads");
+        }
+    }
+
+    /// 組版の進みの知らせの中からも、ほかのスレッドが組んで描いている間も呼べる。
+    #[test]
+    fn releasing_memory_while_laying_out_and_drawing_is_safe() {
+        for threads in [1, 3] {
+            let engine = release_engine(threads);
+            let (chapters, book) = release_book();
+            let _open = engine.session(book.clone()).unwrap();
+            let want = laid_and_drawn(&engine, &book);
+            let mut released = 0;
+            let control = LayoutControl::new().on_progress(|_| {
+                engine.release_memory();
+                released += 1;
+            });
+            let pages = engine
+                .session(book.clone())
+                .unwrap()
+                .layout_with(&settings(), control)
+                .unwrap()
+                .pages;
+            assert_eq!(released, chapters, "{threads} threads");
+            // 借りている間に手放したので、働き手は戻さない。
+            assert_eq!(engine.stats().layout_workers, 0, "{threads} threads");
+            assert_eq!(format!("{pages:?}"), want.0, "{threads} threads");
+
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        engine.release_memory();
+                        std::thread::yield_now();
+                    }
+                });
+                let results: Vec<_> = (0..3).map(|_| laid_and_drawn(&engine, &book)).collect();
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert!(results.iter().all(|got| *got == want), "{threads} threads");
+            });
+        }
+    }
+
+    /// 外した利用者の字体で組んだページは、手放した後も同じ字で描ける。
+    #[test]
+    fn a_page_of_a_removed_font_draws_after_releasing_memory() {
+        const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        let mut engine = release_engine(1);
+        let family = engine
+            .load_user_font_bytes(SERIF)
+            .unwrap()
+            .families
+            .remove(0);
+        let pages = engine
+            .session(many_chapters(1))
+            .unwrap()
+            .layout(&settings())
+            .unwrap()
+            .pages;
+        let fonts = engine.fonts().clone();
+        let draw = || -> Vec<Vec<u8>> {
+            pages[0]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Glyph(glyph) => fonts
+                        .glyph_image(crate::Glyph::new(glyph), 1.0)
+                        .unwrap()
+                        .map(|image| image.data().to_vec()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before = draw();
+        assert!(!before.is_empty());
+        assert!(engine.remove_user_font(&family));
+        fonts.release_memory();
+        assert_eq!(engine.stats().glyph_cache_images, 0);
+        assert_eq!(draw(), before);
+    }
+
+    /// 章ごとに違う CSS を持つ、`count` 章の本。
+    fn distinct_css_book(count: usize) -> Book {
+        let mut book = BookParts::default();
+        for i in 0..count {
+            book.chapters.push(ChapterPart {
+                href: format!("c{i}.xhtml"),
+                xhtml: format!("<html><body><p class=\"a{i}\">{i}</p></body></html>").into(),
+                linear: true,
+                ..Default::default()
+            });
+            book.chapter_css
+                .push(Some(format!(".a{i} {{ color: red }}").into()));
+        }
+        book.into_book()
+    }
+
+    fn sized(font_size: f32) -> LayoutSettings {
+        LayoutSettings {
+            font_size,
+            ..settings()
+        }
+    }
+
+    #[test]
+    fn a_whole_book_layout_keeps_single_use_sheets_only_when_they_all_fit() {
+        let mut session = Engine::new().session(distinct_css_book(40)).unwrap();
+        session.layout(&settings()).unwrap();
+        let sheets = |session: &BookSession| {
+            let sheets = &session.book().sheets;
+            (sheets.len(), sheets.parsed())
+        };
+        let (kept, parsed) = sheets(&session);
+        assert!(kept <= 2, "{kept}");
+        session.layout_chapter(3, &sized(30.0)).unwrap();
+        session.layout_chapter(3, &sized(31.0)).unwrap();
+        assert_eq!(sheets(&session), (kept + 1, parsed + 1));
+
+        let mut session = Engine::new().session(distinct_css_book(8)).unwrap();
+        session.layout(&settings()).unwrap();
+        let first = sheets(&session);
+        session.layout(&sized(30.0)).unwrap();
+        assert_eq!(sheets(&session), first);
     }
 
     /// 本の字体は複製しても共有され、字体のデータベースもそのバイト列を共有する（コピーしない）。
@@ -2192,10 +3744,11 @@ mod tests {
         assert_eq!(engine.fonts.lock().book_fonts.len(), 1);
     }
 
-    /// SVG の `<text>` は、本の字体を、字体のファイルが持つ家族名で引く（内部の名前でなく）。
+    /// SVG の `<text>` は、本の字体を `@font-face` の family の名前で引く。字体のファイルが持つ家族名
+    /// では引かない。
     #[cfg(feature = "svg")]
     #[test]
-    fn svg_text_finds_the_font_of_the_book_by_its_own_family_name() {
+    fn svg_text_finds_the_font_of_the_book_by_the_name_of_its_font_face() {
         let svg = |family: &str| {
             format!(
                 "<html><body><svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
@@ -2205,7 +3758,7 @@ mod tests {
         // SVG は画像に描かれるので、画素を取り出して比べる。
         let render = |engine: &Engine, family: &str, font: Vec<u8>| {
             let mut book = book_with_font("Emb", font, "x");
-            book.chapters[0].xhtml = svg(family);
+            book.chapters[0].xhtml = svg(family).into();
             let pages = engine
                 .session(book)
                 .unwrap()
@@ -2216,33 +3769,265 @@ mod tests {
                 .iter()
                 .flat_map(|page| &page.items)
                 .find_map(|item| match item {
-                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().rgba.clone()),
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
                     _ => None,
                 })
                 .expect("the SVG is an image")
         };
-        // 幅の違う 2 つの字体は、SVG の字を違う幅で描く。字体のファイルの家族名で引けていれば、結果が分かれる。
-        let wide = render(
-            &Engine::new(),
-            "HayateSwapFont_",
-            font_with_widths("HayateSwapFont_", 200),
-        );
-        let narrow = render(
-            &Engine::new(),
-            "HayateSwapFont_",
-            font_with_widths("HayateSwapFont_", 50),
-        );
+        let font = |width| font_with_widths("HayateSwapFont_", width);
+        // 幅の違う 2 つの字体は、SVG の字を違う幅で描く。引けていれば、結果が分かれる。
+        let wide = render(&Engine::new(), "Emb", font(200));
+        let narrow = render(&Engine::new(), "Emb", font(50));
         assert_ne!(
             wide, narrow,
             "the SVG text did not use the font of the book"
         );
-        // 本の字体を持たない側（家族名が見つからない）とも違う: 字は本の字体で描かれている。
-        let none = render(
-            &Engine::new(),
-            "NoSuchFamily",
-            font_with_widths("HayateSwapFont_", 200),
+        // 大文字と小文字は分けない。
+        assert_eq!(render(&Engine::new(), "'eMB'", font(200)), wide);
+        // 字体のファイルの家族名では引けない（名前の無い家族と同じ）。
+        assert_eq!(
+            render(&Engine::new(), "HayateSwapFont_", font(200)),
+            render(&Engine::new(), "NoSuchFamily", font(200))
         );
-        assert_ne!(wide, none);
+        assert_ne!(render(&Engine::new(), "NoSuchFamily", font(200)), wide);
+        // SVG そのものの章でも同じく引く。
+        let alone = |family: &str| {
+            let mut book = book_with_font("Emb", font(200), "x");
+            book.chapters[0].xhtml = format!(
+                "<svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
+                 <text x=\"10\" y=\"50\" font-size=\"40\" font-family=\"{family}\">wide</text></svg>"
+            )
+            .into();
+            let pages = Engine::new()
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        assert_ne!(alone("Emb"), alone("NoSuchFamily"));
+        // 固定レイアウトのページでも同じく引く。
+        let fixed = |family: &str| {
+            let mut book = book_with_font("Emb", font(200), "x");
+            book.chapters[0].xhtml = svg(family).into();
+            book.fixed_layout = true;
+            let pages = Engine::new()
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        assert_ne!(fixed("Emb"), fixed("NoSuchFamily"));
+    }
+
+    /// `img` が指す SVG の字は、ブラウザーと同じく、本の字体を `@font-face` の family で引かない。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn an_svg_of_an_img_does_not_find_the_font_of_the_book_by_family() {
+        let render = |family: &str| {
+            let font = font_with_widths("HayateSwapFont_", 200);
+            let mut book = book_with_font("Emb", font, "x");
+            book.chapters[0].xhtml = "<html><body><img src=\"a.svg\"/></body></html>"
+                .to_string()
+                .into();
+            let svg = format!(
+                "<svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
+                 <text x=\"10\" y=\"50\" font-size=\"40\" font-family=\"{family}\">wide</text></svg>"
+            );
+            book.images
+                .insert("a.svg".to_string(), svg.into_bytes().into());
+            let engine = Engine::new();
+            let pages = engine
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        assert_eq!(render("Emb"), render("NoSuchFamily"));
+    }
+
+    /// SVG の字は、同じ family の面を `unicode-range` で字ごとに選ぶ。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_text_takes_the_face_of_the_range_of_each_character() {
+        // `faces` は宣言の順で、幅と範囲。
+        let render = |faces: &[(u32, &str)], text: &str| {
+            let css: String = faces
+                .iter()
+                .enumerate()
+                .map(|(i, (_, range))| {
+                    format!(
+                        "@font-face {{ font-family: Two; src: url(f{i}.ttf); \
+                         font-weight: 400; font-style: normal; unicode-range: {range}; }} "
+                    )
+                })
+                .collect();
+            let mut book = BookParts {
+                title: "t".to_string(),
+                chapters: vec![ChapterPart {
+                    href: "c.xhtml".to_string(),
+                    xhtml: format!(
+                        "<html><body><svg width=\"300\" height=\"80\" \
+                         xmlns=\"http://www.w3.org/2000/svg\"><text x=\"10\" y=\"50\" \
+                         font-size=\"40\" {text}>wide</text></svg></body></html>"
+                    )
+                    .into(),
+                    linear: true,
+                    ..Default::default()
+                }],
+                css: "svg { font-family: Two }".to_string(),
+                css_files: vec![(
+                    "s.css".to_string(),
+                    format!("{css}svg {{ font-family: Two }}"),
+                )],
+                ..Default::default()
+            };
+            for (i, &(width, _)) in faces.iter().enumerate() {
+                book.fonts.insert(
+                    format!("f{i}.ttf"),
+                    Arc::new(font_with_widths("HayateSwapFont_", width)),
+                );
+            }
+            let engine = Engine::new();
+            let pages = engine
+                .session(book.into_book())
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        const ALL: &str = "U+0-10FFFF";
+        // 名指しした時も、本文の家族を継ぐ時も同じ。
+        for attr in ["font-family=\"Two\"", ""] {
+            let wide = render(&[(200, ALL)], attr);
+            let narrow = render(&[(50, ALL)], attr);
+            let mixed = render(&[(200, ALL), (50, "U+77")], attr);
+            assert_ne!(wide, narrow, "{attr:?}");
+            assert_ne!(mixed, wide, "{attr:?}");
+            assert_ne!(mixed, narrow, "{attr:?}");
+            // 範囲の字が無い面は、何も変えない。
+            assert_eq!(
+                render(&[(200, ALL), (50, "U+4E00")], attr),
+                wide,
+                "{attr:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn fonts_left_out_of_svg_text_are_told_once_for_a_chapter() {
+        let font = Arc::new(font_with_widths("HayateSwapFont_", 100));
+        let svg = "<svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
+                   <text x=\"10\" y=\"50\" font-family=\"Two\">wide</text></svg>";
+        let mut book = BookParts {
+            title: "t".to_string(),
+            chapters: vec![ChapterPart {
+                href: "c.xhtml".to_string(),
+                xhtml: format!("<html><body>{svg}<p>a</p>{svg}</body></html>").into(),
+                linear: true,
+                ..Default::default()
+            }],
+            css_files: vec![(
+                "s.css".to_string(),
+                "@font-face { font-family: Two; src: url(f.ttf); unicode-range: U+61-7a; }"
+                    .to_string(),
+            )],
+            ..Default::default()
+        };
+        book.fonts.insert("f.ttf".to_string(), font);
+        let engine = Engine::new();
+        let mut session = engine.session(book.into_book()).unwrap();
+        crate::layout::RANGED_LIMIT.set(Some(0));
+        let laid = session.layout(&settings()).unwrap();
+        crate::layout::RANGED_LIMIT.set(None);
+        let told = laid
+            .warnings
+            .iter()
+            .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::SvgText))
+            .count();
+        assert_eq!(told, 1, "{:?}", laid.warnings);
+    }
+
+    /// `svg` の字のための一覧が持つ範囲の数は、範囲で分けた面の数に比例する（先の面の範囲を面ごとに
+    /// 写して持たない）。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn the_svg_font_list_holds_ranges_in_proportion_to_the_faces() {
+        let font = Arc::new(font_with_widths("HayateSwapFont_", 100));
+        for faces in [32usize, 128] {
+            let css: String = (0..faces)
+                .map(|face| {
+                    let ranges: Vec<String> = (0..48)
+                        .map(|at| format!("U+{:x}", 0x20000 + (face * 48 + at) * 2))
+                        .collect();
+                    format!(
+                        "@font-face {{ font-family: Two; src: url(f.ttf); \
+                         unicode-range: U+77, {}; }} ",
+                        ranges.join(",")
+                    )
+                })
+                .collect();
+            let mut book = BookParts {
+                title: "t".to_string(),
+                chapters: vec![ChapterPart {
+                    href: "c.xhtml".to_string(),
+                    xhtml: "<html><body><svg width=\"300\" height=\"80\" \
+                            xmlns=\"http://www.w3.org/2000/svg\"><text x=\"10\" y=\"50\" \
+                            font-family=\"Two\">wide</text></svg></body></html>"
+                        .to_string()
+                        .into(),
+                    linear: true,
+                    ..Default::default()
+                }],
+                css_files: vec![("s.css".to_string(), css)],
+                ..Default::default()
+            };
+            book.fonts.insert("f.ttf".to_string(), Arc::clone(&font));
+            let engine = Engine::new();
+            let mut session = engine.session(book.into_book()).unwrap();
+            crate::layout::RANGES_HELD.set(0);
+            session.layout(&settings()).unwrap();
+            let (held, declared) = (crate::layout::RANGES_HELD.get(), faces * 49);
+            assert!(
+                (declared..=declared * 3).contains(&held),
+                "faces={faces} declared={declared} held={held}"
+            );
+        }
     }
 
     /// 字体を持ち、並列に組める大きさの本。
@@ -2254,7 +4039,8 @@ mod tests {
                 xhtml: format!(
                     "<html><body><p class=\"e\">chapter {i} {}</p></body></html>",
                     "lorem ipsum dolor sit amet. ".repeat(250)
-                ),
+                )
+                .into(),
                 linear: true,
                 ..Default::default()
             })
@@ -2382,7 +4168,13 @@ mod tests {
                 DisplayItem::Glyph(glyph) => Some(glyph),
                 _ => None,
             })
-            .filter(|glyph| fonts.glyph_image(glyph, 1.0).ok().flatten().is_some())
+            .filter(|glyph| {
+                fonts
+                    .glyph_image(crate::Glyph::new(glyph), 1.0)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
             .count()
     }
 
@@ -2464,7 +4256,9 @@ mod tests {
             let mut book = BookParts {
                 chapters: vec![ChapterPart {
                     href: "c.xhtml".to_string(),
-                    xhtml: "<html><body><p class=\"e\">abc</p></body></html>".to_string(),
+                    xhtml: "<html><body><p class=\"e\">abc</p></body></html>"
+                        .to_string()
+                        .into(),
                     linear: true,
                     ..Default::default()
                 }],
@@ -2494,6 +4288,266 @@ mod tests {
         for name in ["math", "emoji", "\"FangSong\""] {
             assert!(used(named(name, None)), "{name}");
         }
+    }
+
+    const USER_FAMILY: &str = "HayateUserSerif";
+
+    /// 利用者の字体を足した、字体がほかに 1 つ（テスト用の字体）だけの Engine。
+    fn engine_with_user_font() -> (Engine, Vec<u8>) {
+        let mut engine = engine_without_fonts();
+        engine.load_user_font_bytes(TEST_FONT).unwrap();
+        let font = font_with_widths(USER_FAMILY, 150);
+        engine.load_user_font_bytes(&font).unwrap();
+        (engine, font)
+    }
+
+    fn user_settings() -> LayoutSettings {
+        LayoutSettings {
+            font_family: format!("\"{USER_FAMILY}\""),
+            ..settings()
+        }
+    }
+
+    fn pages_of(engine: &Engine) -> Vec<Page> {
+        let mut session = engine.session(many_chapters(1)).unwrap();
+        session.layout(&user_settings()).unwrap().pages
+    }
+
+    fn first_font(pages: &[Page]) -> crate::FontId {
+        pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(glyph) => Some(glyph.font_id),
+                _ => None,
+            })
+            .expect("a glyph")
+    }
+
+    fn family_of(engine: &Engine, id: crate::FontId) -> Option<String> {
+        let state = engine.fonts.lock();
+        let face = state.system.db().face(id.0)?;
+        Some(face.families[0].0.clone())
+    }
+
+    #[test]
+    fn a_removed_user_font_is_not_used_by_new_layouts() {
+        let (mut engine, _) = engine_with_user_font();
+        let before = pages_of(&engine);
+        assert_eq!(
+            family_of(&engine, first_font(&before)).as_deref(),
+            Some(USER_FAMILY)
+        );
+        let generation_before = generation(&engine);
+
+        assert!(!engine.remove_user_font("Nosuch"));
+        assert_eq!(generation(&engine), generation_before);
+        // 設定の名前を引くときと同じく、大文字と小文字は区別しない。
+        assert!(engine.remove_user_font(&USER_FAMILY.to_ascii_uppercase()));
+        assert!(!engine.remove_user_font(USER_FAMILY), "already removed");
+        assert!(generation(&engine) > generation_before);
+        assert!(!engine
+            .available_font_families()
+            .contains(&USER_FAMILY.to_string()));
+        assert_eq!(engine.stats().user_fonts, 1);
+
+        let after = pages_of(&engine);
+        assert_ne!(first_font(&after), first_font(&before));
+        assert_ne!(
+            family_of(&engine, first_font(&after)).as_deref(),
+            Some(USER_FAMILY)
+        );
+    }
+
+    #[test]
+    fn pages_keep_drawing_a_removed_user_font_until_the_last_one_is_dropped() {
+        let (mut engine, _) = engine_with_user_font();
+        let pages = pages_of(&engine);
+        let drawn = drawable_glyphs(engine.fonts(), &pages);
+        assert!(drawn > 0);
+        let id = first_font(&pages);
+
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert_eq!(drawable_glyphs(engine.fonts(), &pages), drawn);
+        assert!(engine.fonts().font_data(id).is_some());
+
+        let copy = pages.clone();
+        drop(pages);
+        assert_eq!(drawable_glyphs(engine.fonts(), &copy), drawn);
+        let glyph = copy[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(glyph) => Some(glyph.clone()),
+                _ => None,
+            })
+            .unwrap();
+        drop(copy);
+        assert!(engine.fonts().font_data(id).is_none());
+        assert!(matches!(
+            engine.fonts().glyph_image(crate::Glyph::new(&glyph), 1.0),
+            Err(crate::GlyphError::UnknownFont)
+        ));
+        assert_eq!(engine.stats().glyph_cache_images, 0);
+        assert_eq!(engine.stats().glyph_cache_bytes, 0);
+        assert!(engine.fonts.lock().retired.is_empty());
+    }
+
+    #[test]
+    fn a_removed_user_font_gives_the_same_outline_while_a_page_is_left() {
+        let (mut engine, _) = engine_with_user_font();
+        let pages = pages_of(&engine);
+        let glyph = pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(glyph) => Some(glyph.clone()),
+                _ => None,
+            })
+            .expect("a glyph");
+        let before = engine
+            .fonts()
+            .glyph_outline(crate::Glyph::new(&glyph))
+            .unwrap();
+        assert!(before.is_some());
+
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert_eq!(
+            engine
+                .fonts()
+                .glyph_outline(crate::Glyph::new(&glyph))
+                .unwrap(),
+            before
+        );
+        drop(pages);
+        assert!(matches!(
+            engine.fonts().glyph_outline(crate::Glyph::new(&glyph)),
+            Err(crate::GlyphError::UnknownFont)
+        ));
+    }
+
+    /// ページを返すどの口のページも、そのページだけが残っていても、外した利用者の字体で描ける。
+    #[test]
+    fn every_way_to_get_a_page_keeps_a_removed_user_font() {
+        use crate::{CharOffset, LayoutControl as Control, ScrollMode};
+        type Way = fn(&mut BookSession, &LayoutSettings) -> Page;
+        let ways: [(&str, Way); 4] = [
+            ("chapter_pages", |session, settings| {
+                let mut chapter = session.chapter_pages(0, settings).unwrap();
+                chapter.next_page(session, Control::new()).unwrap().unwrap()
+            }),
+            ("chapter_pages after skip_to", |session, settings| {
+                let mut chapter = session.chapter_pages(0, settings).unwrap();
+                chapter
+                    .skip_to(session, CharOffset::new(0), Control::new())
+                    .unwrap();
+                chapter.next_page(session, Control::new()).unwrap().unwrap()
+            }),
+            ("layout_chapter", |session, settings| {
+                session.layout_chapter(0, settings).unwrap().pages.remove(0)
+            }),
+            ("layout_chapter_scroll", |session, settings| {
+                session
+                    .layout_chapter_scroll(0, settings, ScrollMode::Flow)
+                    .unwrap()
+                    .page
+            }),
+        ];
+        for (way, get) in ways {
+            let (mut engine, _) = engine_with_user_font();
+            let mut session = engine.session(many_chapters(1)).unwrap();
+            let pages = [get(&mut session, &user_settings())];
+            drop(session);
+            let drawn = drawable_glyphs(engine.fonts(), &pages);
+            assert!(drawn > 0, "{way}");
+            assert!(engine.remove_user_font(USER_FAMILY));
+            assert_eq!(drawable_glyphs(engine.fonts(), &pages), drawn, "{way}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_laid_out_no_page_does_not_keep_a_removed_user_font() {
+        let (mut engine, _) = engine_with_user_font();
+        let mut session = engine.session(many_chapters(1)).unwrap();
+        session.paginate(&user_settings()).unwrap();
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert!(engine
+            .fonts
+            .lock()
+            .retired
+            .values()
+            .all(|hold| hold.strong_count() == 0));
+    }
+
+    #[test]
+    fn loading_a_removed_font_again_does_not_mix_old_and_new_pages() {
+        let (mut engine, font) = engine_with_user_font();
+        let old = pages_of(&engine);
+        let drawn = drawable_glyphs(engine.fonts(), &old);
+        assert!(engine.remove_user_font(USER_FAMILY));
+        engine.load_user_font_bytes(&font).unwrap();
+        let new = pages_of(&engine);
+        assert_ne!(first_font(&new), first_font(&old));
+        assert_eq!(drawable_glyphs(engine.fonts(), &old), drawn);
+        assert_eq!(drawable_glyphs(engine.fonts(), &new), drawn);
+        drop(old);
+        assert_eq!(drawable_glyphs(engine.fonts(), &new), drawn);
+    }
+
+    #[test]
+    fn a_font_removed_before_any_page_was_laid_out_is_gone_at_once() {
+        let (mut engine, _) = engine_with_user_font();
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert!(engine
+            .fonts
+            .lock()
+            .retired
+            .values()
+            .all(|hold| hold.strong_count() == 0));
+    }
+
+    #[test]
+    fn removing_a_user_font_gives_back_the_key_and_the_generic_families() {
+        let mut engine = engine_without_fonts();
+        engine.load_user_font_bytes(TEST_FONT).unwrap();
+        let key = engine.layout_environment_key();
+        let serif = |engine: &Engine| {
+            let state = engine.fonts.lock();
+            state
+                .system
+                .db()
+                .family_name(&fontdb::Family::Serif)
+                .to_string()
+        };
+        let generic = serif(&engine);
+        engine
+            .load_user_font_bytes(&font_with_widths(USER_FAMILY, 150))
+            .unwrap();
+        assert_ne!(engine.layout_environment_key(), key);
+        engine
+            .fonts
+            .lock()
+            .system
+            .db_mut()
+            .set_serif_family(USER_FAMILY);
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert_eq!(serif(&engine), generic);
+        assert_eq!(engine.layout_environment_key(), key);
+    }
+
+    /// 本を開かずに組むページも、外した利用者の字体を持っている。
+    #[test]
+    fn a_page_laid_out_from_text_keeps_a_removed_user_font() {
+        let (mut engine, _) = engine_with_user_font();
+        let page = engine
+            .layout_text("abc def", &user_settings())
+            .unwrap()
+            .page;
+        let pages = [page];
+        let drawn = drawable_glyphs(engine.fonts(), &pages);
+        assert!(drawn > 0);
+        assert!(engine.remove_user_font(USER_FAMILY));
+        assert_eq!(drawable_glyphs(engine.fonts(), &pages), drawn);
     }
 
     /// ページは、session を落としたあとも、本の字体を持っている。最後のページを落とすと、字体とその字の画像が `Engine` から消える。
@@ -2669,7 +4723,7 @@ mod tests {
     /// A を開き、B を並列に組み、A を閉じて C を開き、B と C を並列に組む。どれも、新しい `Engine` で組んだものと同じになる。
     #[test]
     fn workers_stay_correct_while_books_open_and_close() {
-        let fresh = |book: &Arc<Book>| {
+        let fresh = |book: &Book| {
             let engine = Engine::builder().max_layout_threads(3).build();
             let laid = engine
                 .session(book.clone())
@@ -2879,9 +4933,13 @@ mod tests {
                 .iter()
                 .flat_map(|page| &page.items)
                 .filter_map(|item| match item {
-                    DisplayItem::Glyph(glyph) => {
-                        Some(fonts.glyph_image(glyph, 1.0).ok().flatten().is_some())
-                    }
+                    DisplayItem::Glyph(glyph) => Some(
+                        fonts
+                            .glyph_image(crate::Glyph::new(glyph), 1.0)
+                            .ok()
+                            .flatten()
+                            .is_some(),
+                    ),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -2918,7 +4976,8 @@ mod tests {
         book.chapters[0].xhtml = "<html><body><p class=\"e\">plain <b>bold</b> \
              <i>italic</i> <code>code</code></p><p style=\"font-family: serif\">serif</p>\
              <p style=\"font-family: NoSuchFamily\">none</p></body></html>"
-            .to_string();
+            .to_string()
+            .into();
         let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
         assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
         let pages = laid.pages;
@@ -3277,7 +5336,9 @@ mod tests {
         }
         css.push_str("p.e { font-family: Emb; }");
         book.css_files[0].1 = css;
-        book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+        // 本を開いた後にシートを差し替えたので、開いたときの宣言の順は使わない。
+        book.font_orders = Default::default();
+        book.chapters[0].xhtml = format!("<html><body>{body}</body></html>").into();
         book
     }
 
@@ -3484,8 +5545,10 @@ mod tests {
             let mut book = book_with_font("Emb", font(), "x");
             if let Some(css) = css {
                 book.css_files[0].1 = css.to_string();
+                // 本を開いた後にシートを差し替えたので、開いたときの宣言の順は使わない。
+                book.font_orders = Default::default();
             }
-            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>").into();
             let laid = engine
                 .session(book)
                 .unwrap()
@@ -3509,8 +5572,9 @@ mod tests {
     fn bold_text_in_a_regular_only_book_font_uses_the_system_font() {
         let engine = engine_with_bold_user_font();
         let mut book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "x");
-        book.chapters[0].xhtml =
-            "<html><body><p class=\"e\"><b>bold</b></p></body></html>".to_string();
+        book.chapters[0].xhtml = "<html><body><p class=\"e\"><b>bold</b></p></body></html>"
+            .to_string()
+            .into();
         let pages = engine
             .session(book)
             .unwrap()
@@ -3550,7 +5614,7 @@ mod tests {
         let mut other = many_chapters(1);
         other.chapters[0].xhtml = format!(
             "<html><body><p style=\"font-family: '{internal}'\">naming another book</p></body></html>"
-        );
+        ).into();
         let pages = engine
             .session(other)
             .unwrap()
@@ -3579,7 +5643,7 @@ mod tests {
                 chapter.xhtml = "<html><body><svg width=\"300\" height=\"80\" \
                      xmlns=\"http://www.w3.org/2000/svg\"><text x=\"10\" y=\"50\" \
                      font-size=\"40\" font-family=\"HayateSwapFont_\">wide</text></svg></body></html>"
-                    .to_string();
+                    .to_string().into();
             }
             book
         };
@@ -3588,7 +5652,7 @@ mod tests {
                 .iter()
                 .flat_map(|page| &page.items)
                 .filter_map(|item| match item {
-                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().rgba.clone()),
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().data.clone()),
                     _ => None,
                 })
                 .collect()
@@ -3690,7 +5754,7 @@ mod tests {
         let engine = Engine::builder().max_layout_threads(3).build();
         let book_a = Arc::new(many_chapters(12));
         let book_b = Arc::new(many_chapters(10));
-        let reference = |book: &Arc<Book>| {
+        let reference = |book: &Book| {
             let fresh = Engine::builder().max_layout_threads(3).build();
             let laid = fresh
                 .session(book.clone())
@@ -3739,21 +5803,21 @@ mod tests {
             .expect("a glyph");
         assert!(session
             .fonts()
-            .glyph_image(glyph, 1.0)
+            .glyph_image(crate::Glyph::new(glyph), 1.0)
             .ok()
             .flatten()
             .is_some());
     }
 
-    /// `Arc<Book>` を渡すと、同じ本を共有する。
+    /// 同じ本から作った session は、本の中身を分け合う。
     #[test]
     fn a_session_shares_the_book_it_is_given() {
         let book = Arc::new(many_chapters(2));
         let engine = Engine::new();
         let first = engine.session(Arc::clone(&book)).unwrap();
         let second = engine.session(Arc::clone(&book)).unwrap();
-        assert!(Arc::ptr_eq(first.book(), &book));
-        assert!(Arc::ptr_eq(second.book(), &book));
+        assert!(std::ptr::eq(&first.book().chapters, &book.chapters));
+        assert!(std::ptr::eq(&second.book().chapters, &book.chapters));
     }
 
     /// 字体が 1 つも無い `Engine` でも session は作れ、組むときに `NoFonts` を返す。
@@ -4083,6 +6147,7 @@ mod tests {
     /// 計算の手順（家族名・太さ・傾き・幅・面の番号・等幅か・PostScript 名を面ごとに混ぜ、整列し、
     /// 漢字の字体の地域の番号・総称の行き先と並べる）を、このコードと別の短い書き方（Python）で確かめて決めた。
     /// 総称の行き先は既定が環境で違うので、テストの中で決めている。変えるときは、版も上げる。
+    // 組み込んだ辞書の機能は鍵に入るので、機能の組み合わせごとに値を持つ。
     #[test]
     fn the_key_is_a_fixed_number() {
         if std::env::var_os("HAYATE_TEST_FONT").is_some() {
@@ -4242,7 +6307,7 @@ mod tests {
         // 章ごとの入口は `session_layout` の引っかけを通らないので、守りの入口に直接つなぐ。
         let result = session.catch_panic("probe", |session| {
             crate::book::fault::check("session_layout");
-            let shared = &layout::RunShared::for_call(None);
+            let shared = &layout::RunShared::for_call(None, Default::default());
             session.layout_chapter_unguarded(0, &settings(), shared)
         });
         let (key, _) = result.unwrap();
@@ -4347,15 +6412,13 @@ mod tests {
                 let ranges = layout.pages.iter().map(|p| p.range()).collect();
                 (ranges, layout.warnings)
             });
-            let counted = session
-                .paginate(&settings(), LayoutControl::new())
-                .map(|paginated| {
-                    let pagination = paginated.pagination;
-                    let ranges = (0..pagination.page_count())
-                        .filter_map(|i| pagination.page_range(i))
-                        .collect();
-                    (ranges, paginated.warnings)
-                });
+            let counted = session.paginate(&settings()).map(|paginated| {
+                let pagination = paginated.pagination;
+                let ranges = (0..pagination.page_count())
+                    .filter_map(|i| pagination.page_range(i))
+                    .collect();
+                (ranges, paginated.warnings)
+            });
             [laid_out, counted]
         }
 
@@ -4383,7 +6446,7 @@ mod tests {
                 let laid_out = session.layout(&settings()).unwrap();
                 drop(armed);
                 let armed = arm_chapter(&href, 1);
-                let counted = session.paginate(&settings(), LayoutControl::new()).unwrap();
+                let counted = session.paginate(&settings()).unwrap();
                 drop(armed);
                 assert_eq!(counted.warnings, laid_out.warnings, "once {n}");
                 assert_eq!(counted.pagination, laid_out.pagination(), "once {n}");
@@ -4534,7 +6597,7 @@ mod tests {
         use crate::book::read_fault::{arm, Part};
         let book = faulty_chapters("keyed");
         let mut emptied = book.clone();
-        emptied.chapters[2].xhtml = String::new();
+        emptied.chapters[2].xhtml = String::new().into();
         let readable = crate::cache::book_cache_key(&book);
         let armed = arm("fault-keyed-2.xhtml", Part::Xhtml, ErrorKind::Io);
         let unreadable = crate::cache::book_cache_key(&book);
@@ -4550,8 +6613,11 @@ mod tests {
         let file = format!("fault-{name}");
         book.chapters[0].xhtml = format!(
             "<html><body><p><a href=\"{file}-1.xhtml#to\">次へ</a></p>{body}</body></html>"
-        );
-        book.chapters[1].xhtml = "<html><body><p id=\"to\">先の章</p></body></html>".to_string();
+        )
+        .into();
+        book.chapters[1].xhtml = "<html><body><p id=\"to\">先の章</p></body></html>"
+            .to_string()
+            .into();
         book.css = css.to_string();
         let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]));
         let mut png = Vec::new();
@@ -4685,8 +6751,18 @@ mod tests {
                 format!(".b {{ {box_}; --a: url({raster}); background-image: var(--a) }}"),
             ),
             (
+                "image-set",
+                "<div class=\"b\">背景</div>".to_string(),
+                format!(".b {{ {box_}; background-image: image-set(\"{raster}\" 1x) }}"),
+            ),
+            (
+                "content",
+                "<div class=\"b\">項目</div>".to_string(),
+                format!(".b::before {{ content: -webkit-image-set(url({raster}) 2x) }}"),
+            ),
+            (
                 "border",
-                "<div class=\"b\">枠</div>".to_string(),
+                "<div class=\"b\">線</div>".to_string(),
                 format!(".b {{ border: 8px solid; border-image: url({raster}) 2 }}"),
             ),
             (
@@ -4697,7 +6773,7 @@ mod tests {
         ];
         for (name, body, css) in cases {
             let mut book = faulty_chapters(name);
-            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>").into();
             book.css = css;
             let layout = Engine::new()
                 .session(book)
@@ -4708,7 +6784,7 @@ mod tests {
             let images: Vec<_> = layout
                 .pages
                 .iter()
-                .flat_map(|page| page.items())
+                .flat_map(|page| page.items.iter())
                 .filter_map(|item| match item {
                     crate::display::DisplayItem::Image(image) => Some(image),
                     _ => None,
@@ -4742,7 +6818,9 @@ mod tests {
             ),
         ] {
             let book = book_with_resources(name, html, "");
-            let sources: Vec<_> = crate::contents::book_images(&book)
+            let sources: Vec<_> = book
+                .chapter_images()
+                .unwrap()
                 .into_iter()
                 .map(|image| image.source)
                 .collect();
@@ -4774,9 +6852,11 @@ mod tests {
              <svg width=\"1\" height=\"1\"></svg><img src=\"DATA:;base64,aGVsbG8=\"></p>",
             "",
         );
-        let found: Vec<_> = crate::contents::book_images(&book)
+        let found: Vec<_> = book
+            .chapter_images()
+            .unwrap()
             .iter()
-            .map(|image| image.bytes(&book).map(|bytes| bytes.to_vec()))
+            .map(|image| image.bytes(&book).unwrap().map(|bytes| bytes.to_vec()))
             .collect();
         assert_eq!(found.len(), 4, "{found:?}");
         assert_eq!(found[0].as_deref(), Some(&b"GIF89a\0"[..]));
@@ -4836,7 +6916,9 @@ mod tests {
             let png = book.images.values().next().unwrap().clone();
             book.images.insert(file.to_string(), png);
             book.chapters[0].href = chapter.to_string();
-            let sources: Vec<_> = crate::contents::book_images(&book)
+            let sources: Vec<_> = book
+                .chapter_images()
+                .unwrap()
                 .into_iter()
                 .map(|image| image.source)
                 .collect();
@@ -4850,7 +6932,7 @@ mod tests {
             let drawn = layout
                 .pages
                 .iter()
-                .flat_map(|page| page.items())
+                .flat_map(|page| page.items.iter())
                 .any(|item| matches!(item, crate::display::DisplayItem::Image(_)));
             assert!(!drawn, "{name}");
             assert_eq!(layout.warnings.len(), 1, "{name}: {:?}", layout.warnings);
@@ -4945,7 +7027,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_or_a_link_target_that_cannot_be_read_is_told_or_fails_the_call() {
+    fn an_image_that_cannot_be_read_is_told_or_fails_the_call() {
         use crate::book::read_fault::{arm, Part};
         let cases = [
             ("img", "<p><img src=\"{}.png\" alt=\"図\"/></p>", ""),
@@ -4955,7 +7037,6 @@ mod tests {
                 "<svg width=\"40\" height=\"40\"><image href=\"{}.png\" width=\"40\" height=\"40\"/></svg>",
                 "",
             ),
-            ("anchor", "", ""),
         ];
         for (kind, body, css) in cases {
             // SVG を読めないビルドでは、`<svg>` は画像にならず、壊れた所が無くても知らせる。
@@ -4970,10 +7051,7 @@ mod tests {
             let mut session = engine.session(book).unwrap();
             let clean = session.layout_chapter(0, &settings()).unwrap();
             assert!(clean.warnings.is_empty(), "{kind}: {:?}", clean.warnings);
-            let (href, part) = match kind {
-                "anchor" => (format!("{file}-1.xhtml"), Part::Xhtml),
-                _ => (format!("{file}.png"), Part::Image),
-            };
+            let (href, part) = (format!("{file}.png"), Part::Image);
 
             let armed = arm(&href, part, ErrorKind::Io);
             let error = session.layout_chapter(0, &settings()).map(drop);
@@ -4996,6 +7074,9 @@ mod tests {
         let mut book = book_with_font("Emb", font_with_widths("HayateSpreadBad", 100), "abc");
         book.fixed_layout_pages = (0..2)
             .map(|spine_index| crate::book::FixedLayoutPage {
+                has_more_than_image: false,
+                reflowable: false,
+                stretched: Default::default(),
                 spine_index,
                 chapter_index: Some(0),
                 href: "c.xhtml".to_string(),
@@ -5005,17 +7086,16 @@ mod tests {
                 height: Some(800),
                 image: None,
                 page_spread: None,
+                text_map: None,
             })
             .collect();
         let path = rename_book_font(&mut book, "fault-spread.ttf");
         let spread = crate::fixed_layout::FixedSpread {
             placements: (0..2)
-                .map(|page_index| crate::fixed_layout::FixedPagePlacement {
+                .map(|page_index| crate::reading::PagePlacement {
                     page_index,
-                    x: 600.0 * page_index as f32,
-                    y: 0.0,
-                    width: 600.0,
-                    height: 800.0,
+                    rect: crate::display::Rect::new(600.0 * page_index as f32, 0.0, 600.0, 800.0),
+                    side: crate::book::PageSpreadSide::Center,
                     scale: 1.0,
                 })
                 .collect(),
@@ -5024,7 +7104,7 @@ mod tests {
         let mut session = Engine::new().session(book).unwrap();
         drop(armed);
         let layout = session
-            .fixed_layout_spread_page_typeset(&spread, 1200.0, 800.0, &settings())
+            .fixed_layout_spread_page_typeset(&spread, Size::new(1200.0, 800.0), &settings())
             .unwrap();
         let fonts = layout
             .warnings
@@ -5096,14 +7176,18 @@ mod tests {
             session
                 .fixed_layout_spread_page_typeset_with(
                     &spread,
-                    600.0,
-                    800.0,
+                    Size::new(600.0, 800.0),
                     &settings(),
                     control(),
                 )
                 .map(drop),
             session
-                .fixed_layout_single_page_typeset_with(0, 600.0, 800.0, &settings(), control())
+                .fixed_layout_single_page_typeset_with(
+                    0,
+                    Size::new(600.0, 800.0),
+                    &settings(),
+                    control(),
+                )
                 .map(drop),
         ];
         for result in kinds {
@@ -5187,12 +7271,13 @@ mod tests {
         book.chapters[0].xhtml = format!(
             "<html><body>{}</body></html>",
             "<p>章を順に組む。</p>".repeat(200)
-        );
+        )
+        .into();
         let engine = Engine::new();
         let session = engine.session(book).unwrap();
         let token = CancelToken::new();
         token.cancel();
-        let shared = layout::RunShared::for_call(Some(&token));
+        let shared = layout::RunShared::for_call(Some(&token), Default::default());
         let mut state = session.fonts.lock();
         let outcome = layout::layout_chapter_of(
             &mut state.system,
@@ -5222,7 +7307,7 @@ mod tests {
         let page = |body: String| format!("<html><body>{body}</body></html>");
         let one = |body: String| {
             let mut book = many_chapters(1);
-            book.chapters[0].xhtml = page(body);
+            book.chapters[0].xhtml = page(body).into();
             book
         };
         let paragraph = one(format!("<p>{}</p>", "章を順に組む。".repeat(500)));
@@ -5237,7 +7322,8 @@ mod tests {
             (1..12)
                 .map(|i| format!("<p><a href=\"c{i}.xhtml#top\">{i} 章</a></p>").repeat(4))
                 .collect(),
-        );
+        )
+        .into();
         vec![
             ("paragraph", paragraph),
             ("table", table),
@@ -5330,8 +7416,7 @@ mod tests {
 #[cfg(test)]
 mod hidden_text_tests {
     use super::*;
-    use crate::search::{search_book, HitVisibility, SearchError};
-    use crate::speech::{book_ssml, speech_segments};
+    use crate::search::HitVisibility;
     use crate::{CharOffset, WritingMode};
 
     fn book(style: &str, body: &str) -> Book {
@@ -5343,6 +7428,33 @@ mod hidden_text_tests {
         Engine::new().session(book(style, body)).unwrap()
     }
 
+    #[test]
+    fn ssml_reports_each_chapter_and_stops_when_cancelled() {
+        let mut built = book("", "<p>一つ。</p>");
+        let chapter = built.chapters[0].clone();
+        built.chapters.extend([chapter.clone(), chapter]);
+        let mut session = Engine::new().session(built).unwrap();
+        let settings = LayoutSettings::default();
+        let options = crate::speech::SsmlOptions::default();
+        let mut seen = Vec::new();
+        let control = LayoutControl::new().on_progress(|progress| {
+            seen.push((progress.done, progress.total, progress.chapter_index));
+        });
+        let told = session.ssml_with(&settings, &options, control).unwrap();
+        assert_eq!(seen, [(1, 3, 0), (2, 3, 1), (3, 3, 2)]);
+        assert_eq!(told, session.ssml(&settings, &options).unwrap());
+
+        let cancel = CancelToken::new();
+        let mut seen = 0;
+        let control = LayoutControl::new().cancel_token(&cancel).on_progress(|_| {
+            seen += 1;
+            cancel.cancel();
+        });
+        let error = session.ssml_with(&settings, &options, control).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Cancelled);
+        assert_eq!(seen, 1);
+    }
+
     /// 当たりごとの、本文の中の始まりと隠れた印。
     fn found(
         session: &mut BookSession,
@@ -5351,8 +7463,9 @@ mod hidden_text_tests {
         options: &SearchOptions,
     ) -> Vec<(usize, bool)> {
         session
-            .search(settings, query, options)
+            .search(query, settings, options)
             .unwrap()
+            .hits
             .iter()
             .map(|hit| {
                 let hidden = hit.visibility == HitVisibility::Hidden;
@@ -5363,8 +7476,9 @@ mod hidden_text_tests {
 
     fn texts(session: &mut BookSession, options: &SpeechOptions) -> Vec<String> {
         session
-            .speech_segments(&LayoutSettings::default(), 0, options)
+            .speech_segments(0, &LayoutSettings::default(), options)
             .unwrap()
+            .segments
             .into_iter()
             .map(|segment| segment.text)
             .collect()
@@ -5386,7 +7500,7 @@ mod hidden_text_tests {
             [false, true, false, true, true, false]
         );
         // 本だけを受ける検索は印を付けず、当たりは変わらない。
-        let plain = search_book(session.book(), "猫", &options).unwrap();
+        let plain = session.book().search("猫", &options).unwrap().hits;
         assert_eq!(plain.len(), hits.len());
         assert!(plain
             .iter()
@@ -5400,10 +7514,8 @@ mod hidden_text_tests {
         let shown = found(&mut session, &settings, "猫", &skip);
         assert_eq!(shown, [hits[0], hits[2], hits[5]]);
         // 本だけの検索は黙って全部返さない。
-        assert!(matches!(
-            search_book(session.book(), "猫", &skip),
-            Err(SearchError::InvalidInput(_))
-        ));
+        let error = session.book().search("猫", &skip).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -5414,14 +7526,15 @@ mod hidden_text_tests {
         );
         let settings = LayoutSettings::default();
         let spoken = session
-            .speech_segments(&settings, 0, &SpeechOptions::default())
-            .unwrap();
+            .speech_segments(0, &settings, &SpeechOptions::default())
+            .unwrap()
+            .segments;
         assert_eq!(spoken.len(), 1);
         for at in [0, 2, 5, 7] {
             let position = BookPosition::new(0, CharOffset::new(at));
-            let sentence = session.sentence_range_at(&settings, position).unwrap();
+            let sentence = session.sentence_range_at(position, &settings).unwrap();
             assert_eq!(sentence, Some(spoken[0].range), "{at}");
-            let word = session.word_range_at(&settings, position).unwrap().unwrap();
+            let word = session.word_range_at(position, &settings).unwrap().unwrap();
             assert_eq!(
                 (word.range().start().get(), word.range().end().get()),
                 (0, 7),
@@ -5430,23 +7543,24 @@ mod hidden_text_tests {
         }
         // Past the end is the last character that is shown.
         let past = BookPosition::new(0, CharOffset::new(99));
-        let sentence = session.sentence_range_at(&settings, past).unwrap();
+        let sentence = session.sentence_range_at(past, &settings).unwrap();
         assert_eq!(sentence, Some(spoken[0].range));
         assert!(session
-            .word_range_at(&settings, past)
+            .word_range_at(past, &settings)
             .unwrap()
             .is_some_and(|word| word.range().end().get() == 7));
         // In hidden text after the last sentence there is no sentence.
         let tail = BookPosition::new(0, CharOffset::new(9));
-        assert_eq!(session.sentence_range_at(&settings, tail).unwrap(), None);
+        assert_eq!(session.sentence_range_at(tail, &settings).unwrap(), None);
         // A book alone reads the hidden text.
         let alone = session
             .book()
-            .sentence_range_at(BookPosition::new(0, CharOffset::new(0)));
+            .sentence_range_at(BookPosition::new(0, CharOffset::new(0)))
+            .unwrap();
         assert_ne!(alone, Some(spoken[0].range));
         let other = BookPosition::new(1, CharOffset::new(0));
-        assert_eq!(session.sentence_range_at(&settings, other).unwrap(), None);
-        assert_eq!(session.word_range_at(&settings, other).unwrap(), None);
+        assert_eq!(session.sentence_range_at(other, &settings).unwrap(), None);
+        assert_eq!(session.word_range_at(other, &settings).unwrap(), None);
     }
 
     #[test]
@@ -5511,14 +7625,23 @@ mod hidden_text_tests {
                 "尻"
             ]
         );
-        let plain: Vec<String> = speech_segments(session.book(), 0, &options)
+        let plain: Vec<String> = session
+            .book()
+            .chapter(0)
+            .unwrap()
+            .speech_segments(&options)
+            .unwrap()
+            .segments
             .into_iter()
             .map(|segment| segment.text)
             .collect();
         assert_eq!(plain, texts(&mut session, &all));
 
         // 範囲は、最初の見える字から最後の見える字まで。
-        let segments = session.speech_segments(&settings, 0, &options).unwrap();
+        let segments = session
+            .speech_segments(0, &settings, &options)
+            .unwrap()
+            .segments;
         let chapter: Vec<char> = crate::html::chapter_plain_text(&session.book().chapters[0])
             .chars()
             .collect();
@@ -5536,8 +7659,8 @@ mod hidden_text_tests {
 
         let ssml_options = SsmlOptions::default();
         for ssml in [
-            session.chapter_ssml(&settings, 0, &ssml_options).unwrap(),
-            session.book_ssml(&settings, &ssml_options).unwrap(),
+            session.chapter_ssml(0, &settings, &ssml_options).unwrap(),
+            session.ssml(&settings, &ssml_options).unwrap(),
         ] {
             let marks: Vec<_> = ssml.marks.iter().map(|mark| mark.range).collect();
             let ranges: Vec<_> = segments.iter().map(|segment| segment.range).collect();
@@ -5550,25 +7673,38 @@ mod hidden_text_tests {
             assert!(ssml.text.contains("<sub alias=\"つぎ\">次</sub>だ。"));
             assert!(!ssml.text.contains("秘密") && !ssml.text.contains("見えない"));
         }
-        assert!(book_ssml(session.book(), &ssml_options)
+        assert!(session
+            .book()
+            .ssml(&ssml_options)
+            .unwrap()
             .text
             .contains("秘密"));
     }
 
     #[test]
-    fn a_search_error_keeps_its_kind() {
+    fn a_refused_search_has_the_same_kind_from_a_book_and_a_session() {
         let mut session = session("", "<p>猫</p>");
-        let options = SearchOptions::default();
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
         let long = "猫".repeat(100_000);
-        let error = session
-            .search(&LayoutSettings::default(), &long, &options)
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        let source = std::error::Error::source(&error).unwrap();
-        assert_eq!(
-            source.downcast_ref::<SearchError>(),
-            Some(&SearchError::QueryTooLong)
-        );
+        for (query, options, kind) in [
+            (
+                long.as_str(),
+                SearchOptions::default(),
+                ErrorKind::InvalidInput,
+            ),
+            (long.as_str(), regex.clone(), ErrorKind::InvalidInput),
+            ("(", regex, ErrorKind::InvalidRegex),
+        ] {
+            let from_book = session.book().search(query, &options).unwrap_err();
+            let from_session = session
+                .search(query, &LayoutSettings::default(), &options)
+                .unwrap_err();
+            assert_eq!(from_book.kind(), kind);
+            assert_eq!(from_session.kind(), kind);
+        }
     }
 
     /// ページに塗られる字形が置かれた本文の位置。見えない字は、場所を取る透明な字形になる。
@@ -5577,7 +7713,7 @@ mod hidden_text_tests {
             .iter()
             .flat_map(|page| &page.items)
             .filter_map(|item| match item {
-                crate::DisplayItem::Glyph(glyph) if !glyph.annotation && glyph.color.a != 0 => {
+                crate::DisplayItem::Glyph(glyph) if !glyph.annotation() && glyph.color.a != 0 => {
                     Some(glyph)
                 }
                 _ => None,
@@ -5637,7 +7773,7 @@ mod hidden_text_tests {
         };
         assert!(settings.page_width >= 500.0);
         let engine = Engine::new();
-        let shared = || layout::RunShared::for_call(None);
+        let shared = || layout::RunShared::for_call(None, Default::default());
         for round in 0..150 {
             let mut body = String::new();
             for _ in 0..1 + next(4) {
@@ -5656,7 +7792,7 @@ mod hidden_text_tests {
             let chars: Vec<char> = crate::html::chapter_plain_text(&book.chapters[0])
                 .chars()
                 .collect();
-            let hidden = layout::hidden_ranges_of(&book, 0, &settings, &shared());
+            let hidden = layout::hidden_ranges_of(&book, 0, &settings, &shared()).unwrap();
             let pages = engine
                 .session(book)
                 .unwrap()
@@ -5716,12 +7852,13 @@ mod hidden_text_tests {
                 ..SearchOptions::default()
             };
             for (query, count) in [("猫", 0), ("犬", 0), ("鳥", 1)] {
-                let hits = session.search(&settings, query, &skip).unwrap();
+                let hits = session.search(query, &settings, &skip).unwrap().hits;
                 assert_eq!(hits.len(), count, "{writing_mode:?} {query}");
             }
             let spoken: Vec<String> = session
-                .speech_segments(&settings, 0, &SpeechOptions::default())
+                .speech_segments(0, &settings, &SpeechOptions::default())
                 .unwrap()
+                .segments
                 .into_iter()
                 .map(|segment| segment.text)
                 .collect();
@@ -5807,15 +7944,17 @@ mod hidden_text_tests {
 
     #[test]
     fn a_chapter_that_cannot_hide_text_has_no_hidden_ranges() {
-        let shared = layout::RunShared::for_call(None);
+        let shared = layout::RunShared::for_call(None, Default::default());
         let settings = LayoutSettings::default();
         let plain = book(
             "p { display: block; border: none }",
             "<p style=\"color: red\">猫</p>",
         );
-        assert!(layout::hidden_ranges_of(&plain, 0, &settings, &shared).is_empty());
+        assert!(layout::hidden_ranges_of(&plain, 0, &settings, &shared)
+            .unwrap()
+            .is_empty());
         let template = book("", "<p>猫</p><template><p>犬</p></template>");
-        let ranges = layout::hidden_ranges_of(&template, 0, &settings, &shared);
+        let ranges = layout::hidden_ranges_of(&template, 0, &settings, &shared).unwrap();
         let text = crate::html::chapter_plain_text(&template.chapters[0]);
         assert_eq!(
             ranges.iter().map(|r| r.len()).sum::<usize>(),

@@ -24,6 +24,16 @@ pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Two tokens are equal when they are the same token: one is a clone of the
+/// other, and cancelling either cancels both. Two new tokens are not equal.
+impl PartialEq for CancelToken {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+}
+
+impl Eq for CancelToken {}
+
 impl CancelToken {
     /// A token that is not cancelled.
     pub fn new() -> Self {
@@ -38,6 +48,15 @@ impl CancelToken {
     /// Whether [`CancelToken::cancel`] was called.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+/// `Err` of the kind [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled)
+/// once `cancel` is cancelled.
+pub(crate) fn stop_if_cancelled(cancel: Option<&CancelToken>) -> Result<()> {
+    match cancel {
+        Some(cancel) if cancel.is_cancelled() => Err(Error::cancelled()),
+        _ => Ok(()),
     }
 }
 
@@ -66,12 +85,12 @@ pub struct Progress {
 ///
 /// # fn main() -> hayate_kumihan::Result<()> {
 /// let mut engine = Engine::new();
-/// # // テスト用の字体は公開するクレートに入らないので、無い所では組まずに終える。
+/// # // The test font is not part of the published crate, so end without typesetting where it is missing.
 /// # let font = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts/HayateTestSerif.ttf");
 /// # let Ok(font) = std::fs::read(font) else { return Ok(()) };
 /// # engine.load_user_font_bytes(&font)?;
 /// let book = hayate_kumihan::Book::from_html("<p>text</p>", "title")?;
-/// let mut session = engine.session(book)?;
+/// let mut session = engine.session(&book)?;
 /// let token = CancelToken::new();
 /// // Keep a clone to cancel from another thread.
 /// let for_ui = token.clone();
@@ -157,6 +176,13 @@ impl<'a> LayoutControl<'a> {
                 chapter_index,
             });
         }
+    }
+}
+
+/// The same as `LayoutControl::new().cancel_token(token)`.
+impl<'a> From<&CancelToken> for LayoutControl<'a> {
+    fn from(token: &CancelToken) -> Self {
+        Self::new().cancel_token(token)
     }
 }
 

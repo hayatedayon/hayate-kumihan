@@ -1,11 +1,13 @@
 //! `transform` のある字の下線・傍線・背景が、字と同じ行列で描かれること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::Transform, formats::Format, DisplayItem, Engine, LayoutSettings, OpenOptions, Page,
+    display::Transform, formats::Format, Engine, LayoutSettings, OpenOptions, Page,
 };
 
 const FONT: &str = concat!(
@@ -48,7 +50,7 @@ fn lay(body: &str, vertical: bool) -> Vec<Page> {
 }
 
 /// 項目の行列を、ページの座標の行列にする（描く側は項目の左上を原点にする）。
-fn page_matrix(item: &DisplayItem) -> Transform {
+fn page_matrix(item: Flat<'_>) -> Transform {
     let o = item.bounds();
     let own = item.effects().transform.unwrap_or(Transform::identity());
     Transform::translate(o.x, o.y)
@@ -57,7 +59,7 @@ fn page_matrix(item: &DisplayItem) -> Transform {
 }
 
 /// 項目の 4 隅が描かれる所。
-fn corners(item: &DisplayItem) -> [(f32, f32); 4] {
+fn corners(item: Flat<'_>) -> [(f32, f32); 4] {
     let (r, m) = (item.bounds(), page_matrix(item));
     [
         (r.x, r.y),
@@ -89,12 +91,11 @@ fn decorations_move_with_their_transformed_characters() {
             let base = lay(&body(template, ""), vertical);
             let moved = lay(&body(template, "transform:translate(20px,10px)"), vertical);
             let label = format!("{template} vertical={vertical}");
-            assert_eq!(base[0].items().len(), moved[0].items().len(), "{label}");
-            assert!(base[0]
-                .items()
-                .iter()
-                .any(|i| matches!(i, DisplayItem::Rect(_))));
-            for (a, b) in base[0].items().iter().zip(moved[0].items()) {
+            assert_eq!(flat(&base[0]).len(), flat(&moved[0]).len(), "{label}");
+            assert!(flat(&base[0])
+                .into_iter()
+                .any(|i| matches!(i, Flat::Rect(_))));
+            for (a, b) in flat(&base[0]).into_iter().zip(flat(&moved[0])) {
                 for ((ax, ay), (bx, by)) in corners(a).into_iter().zip(corners(b)) {
                     assert!(
                         (ax + 20.0 - bx).abs() < 0.01 && (ay + 10.0 - by).abs() < 0.01,
@@ -112,11 +113,11 @@ fn decorations_share_the_matrix_of_their_transformed_characters() {
     for vertical in [false, true] {
         for template in BODIES {
             let pages = lay(&body(template, "transform:rotate(10deg)"), vertical);
-            let items = pages[0].items();
+            let items = flat(&pages[0]);
             let glyph = items
                 .iter()
-                .find(|i| matches!(i, DisplayItem::Glyph(_)))
-                .map(page_matrix)
+                .find(|i| matches!(i, Flat::Glyph(_)))
+                .map(|&i| page_matrix(i))
                 .unwrap();
             for item in items {
                 let m = page_matrix(item);
@@ -137,14 +138,14 @@ fn decorations_of_a_transformed_span_follow_each_character() {
             "<p><span style=\"transform:rotate(30deg);text-decoration:underline;background:#ddd\">あい</span></p>",
             vertical,
         );
-        let items = pages[0].items();
+        let items = flat(&pages[0]);
         let glyphs: Vec<Transform> = items
             .iter()
-            .filter(|i| matches!(i, DisplayItem::Glyph(_)))
-            .map(page_matrix)
+            .filter(|i| matches!(i, Flat::Glyph(_)))
+            .map(|&i| page_matrix(i))
             .collect();
         assert_eq!(glyphs.len(), 2);
-        for item in items.iter().filter(|i| matches!(i, DisplayItem::Rect(_))) {
+        for &item in items.iter().filter(|i| matches!(i, Flat::Rect(_))) {
             let m = page_matrix(item);
             assert!(
                 glyphs

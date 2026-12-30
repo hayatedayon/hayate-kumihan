@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use hayate_kumihan::display::Rect;
 use hayate_kumihan::{
     BookPosition, CharOffset, Color, ColorScheme, GenericFamily, Hyphenation, LayoutSettings,
-    NonLinear, PageSide, Utf16Offset, WritingMode,
+    LinePitchMode, NonLinear, PageSide, WritingMode,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -32,6 +32,7 @@ fn every_field() -> LayoutSettings {
             (GenericFamily::Monospace, vec!["Mono D".to_string()]),
         ]))
         .with_line_pitch(30.0)
+        .with_line_pitch_mode(LinePitchMode::Base)
         .with_ruby_scale(0.4)
         .with_ruby_visible(false)
         .with_letter_spacing(1.5)
@@ -88,7 +89,6 @@ fn every_published_version_has_samples_that_are_read() {
         }
         let _: BookPosition = parse(version, "book-position");
         let _: CharOffset = parse(version, "char-offset");
-        let _: Utf16Offset = parse(version, "utf16-offset");
         let _: Color = parse(version, "color");
         let _: Rect = parse(version, "rect");
     }
@@ -113,7 +113,6 @@ fn the_newest_samples_are_what_is_written() {
     check("layout-settings-every-field", every_field());
     check("book-position", BookPosition::new(3, CharOffset::new(123)));
     check("char-offset", CharOffset::new(123));
-    check("utf16-offset", Utf16Offset::new(456));
     check("color", Color::rgba(1, 2, 254, 255));
     check("rect", Rect::new(1.5, 2.0, 30.0, 40.0));
 }

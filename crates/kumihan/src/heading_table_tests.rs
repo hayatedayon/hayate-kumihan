@@ -48,7 +48,7 @@ fn the_heading_toc_does_not_change() {
             String::from_iter(&plain)
         ));
         for entry in &book.toc {
-            let at = entry.char_offset.map(|o| {
+            let at = entry.at.map(|o| {
                 let start = o.get().min(plain.len());
                 let end = (start + 4).min(plain.len());
                 format!("{} {:?}", o.get(), String::from_iter(&plain[start..end]))

@@ -21,7 +21,7 @@ fn chapter_pages(
 pub fn run(args: &Args) -> Result<()> {
     let (engine, settings) = args.engine()?;
     let mut session = engine.session(args.open()?)?;
-    let chapters = session.book().chapters.len();
+    let chapters = session.book().chapters().len();
     let mut renderer = Renderer::new();
 
     // 最初のページは、1 章目を組めば出せる。
@@ -53,7 +53,7 @@ pub fn run(args: &Args) -> Result<()> {
     let position = BookPosition::at_page(&pages, index).ok_or("no page")?;
     let saved = session
         .book()
-        .cfi_for_position(position)
+        .cfi_for_position(position)?
         .ok_or("the position has no CFI")?;
     println!("saved {saved}");
 
@@ -63,6 +63,14 @@ pub fn run(args: &Args) -> Result<()> {
     let position = session.book().resolve_cfi(&saved)?;
     let pages = chapter_pages(&mut session, &larger, position.chapter_index)?;
     let index = position.page_in(&pages).ok_or("no page")?;
+    // 画面の下に出すページ番号。渡したページの並びの中での数。
+    if let Some(progress) = position.page_progress_in(&pages) {
+        println!(
+            "page {} of {} in this chapter",
+            progress.chapter_page_index + 1,
+            progress.chapter_total_pages
+        );
+    }
     args.save(&mut renderer, &pages[index], "larger.png")?;
     Ok(())
 }

@@ -8,7 +8,7 @@ fn lay(body: &str, vertical: bool) -> Page {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -36,7 +36,7 @@ fn lay(body: &str, vertical: bool) -> Page {
 fn marks(page: &Page) -> usize {
     page.items
         .iter()
-        .filter(|item| matches!(item, DisplayItem::Glyph(g) if g.annotation))
+        .filter(|item| matches!(item, DisplayItem::Glyph(g) if g.annotation()))
         .count()
 }
 

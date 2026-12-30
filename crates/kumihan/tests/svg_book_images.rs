@@ -1,10 +1,11 @@
 //! 章に書かれた `<svg>` の中の `<image>` が、本の中の画像を描くことを確かめる。
 //! 本は、テストの中で小さく作る。
 #![cfg(all(feature = "epub", feature = "svg"))]
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::*;
-use hayate_kumihan::DisplayItem;
 
 fn solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -30,16 +31,16 @@ fn drawn_centres(tag: &str, bytes: &[u8]) -> Vec<[u8; 4]> {
     assert!(errors.is_empty(), "{errors:?}");
     pages
         .iter()
-        .flat_map(|p| p.items())
+        .flat_map(flat)
         .filter_map(|i| match i {
-            DisplayItem::Image(img) => {
+            Flat::Image(img) => {
                 let d = img.image().decode().unwrap();
                 let at = (((d.height() / 2) * d.width() + d.width() / 2) * 4) as usize;
                 Some([
-                    d.rgba()[at],
-                    d.rgba()[at + 1],
-                    d.rgba()[at + 2],
-                    d.rgba()[at + 3],
+                    d.to_rgba()[at],
+                    d.to_rgba()[at + 1],
+                    d.to_rgba()[at + 2],
+                    d.to_rgba()[at + 3],
                 ])
             }
             _ => None,
@@ -196,8 +197,8 @@ fn laid_out(tag: &str, svg_inner: &str) -> (usize, std::time::Duration) {
     assert!(errors.is_empty(), "{tag}: {errors:?}");
     let drawn = pages
         .iter()
-        .flat_map(|p| p.items())
-        .filter(|i| matches!(i, DisplayItem::Image(_)))
+        .flat_map(flat)
+        .filter(|i| matches!(i, Flat::Image(_)))
         .count();
     (drawn, elapsed)
 }

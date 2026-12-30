@@ -23,6 +23,7 @@ fn epub_bytes(manifest: &str, spine: &str, entries: &[(&str, &[u8])]) -> Vec<u8>
     let own_page = entries.iter().any(|(name, _)| *name == "c.xhtml");
     for (name, bytes) in base
         .iter()
+        .filter(|(name, _)| !entries.iter().any(|(own, _)| own == name))
         .chain(page.iter().filter(|_| !own_page))
         .chain(entries)
     {
@@ -119,7 +120,13 @@ fn a_chapter_and_resources_the_book_does_not_hold_are_told() {
         r#"<itemref idref="d"/>"#,
         &[],
     ));
-    assert_eq!(book.chapters.len(), 1);
+    // 本に無い章も列に残り、本文を読むと失敗する。
+    assert_eq!(book.chapters.len(), 2);
+    let missing = book
+        .chapters()
+        .find(|chapter| chapter.href() == "d.xhtml")
+        .unwrap();
+    assert!(missing.xhtml().is_err());
     let mut got = said(&book);
     got.sort_by_key(|(_, href)| href.map(str::to_string));
     assert_eq!(
@@ -225,14 +232,14 @@ fn many_fonts_past_the_limit_are_not_expanded() {
 fn parts_of_the_package_that_lead_nowhere_are_told() {
     let nav = r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="c.xhtml">a</a></li><li><a href="gone.xhtml">b</a></li><li><a href="http://example.invalid/">c</a></li></ol></nav></body></html>"#;
     let book = open(&epub_bytes(
-        r#"<item id="n" href="n.xhtml" properties="nav" media-type="application/xhtml+xml"/><item id="p" href="p.png" media-type="image/png"/><item id="o" href="o.xhtml" media-type="application/xhtml+xml" media-overlay="s"/><item id="s" href="s.smil" media-type="application/smil+xml"/>"#,
+        r#"<item id="n" href="n.xhtml" properties="nav" media-type="application/xhtml+xml"/><item id="p" href="p.avif" media-type="image/avif"/><item id="o" href="o.xhtml" media-type="application/xhtml+xml" media-overlay="s"/><item id="s" href="s.smil" media-type="application/smil+xml"/>"#,
         r#"<itemref idref="nothing"/><itemref idref="p"/>"#,
-        &[("n.xhtml", nav.as_bytes()), ("p.png", b"x")],
+        &[("n.xhtml", nav.as_bytes()), ("p.avif", b"x")],
     ));
     let got = said(&book);
     for want in [
         (BookWarningKind::ChapterMissing, Some("nothing")),
-        (BookWarningKind::ResourceUnsupported, Some("p.png")),
+        (BookWarningKind::ResourceUnsupported, Some("p.avif")),
         (BookWarningKind::TocTargetMissing, Some("gone.xhtml")),
         (BookWarningKind::ResourceMissing, Some("s.smil")),
     ] {
@@ -574,4 +581,243 @@ fn a_table_of_contents_of_a_mobi_that_cannot_be_read_is_told() {
         .unwrap();
     assert!(book.toc.is_empty());
     assert_eq!(said(&book), [(BookWarningKind::TocUnreadable, None)]);
+}
+
+const NAV_ITEM: &str =
+    r#"<item id="n" href="n.xhtml" properties="nav" media-type="application/xhtml+xml"/>"#;
+
+/// 段が上限より 3 つ深い目次は、全部の項目を残して段を上限にそろえ、知らせる。
+fn assert_deep_contents_are_kept(book: &Book, levels: usize) {
+    assert_eq!(book.toc.len(), levels);
+    for (index, entry) in book.toc.iter().enumerate() {
+        assert_eq!(entry.label, format!("e{index}"));
+        assert_eq!(entry.level, index.min(crate::book::MAX_TOC_LEVEL));
+    }
+    assert_eq!(
+        said(book),
+        [(BookWarningKind::LimitReached(Limit::TocEntries), None)]
+    );
+}
+
+#[test]
+fn a_nav_deeper_than_the_levels_keeps_its_entries() {
+    let deep = |levels: usize| {
+        let mut list = String::new();
+        for index in 0..levels {
+            list.push_str(&format!(r#"<ol><li><a href="c.xhtml">e{index}</a>"#));
+        }
+        list.push_str(&"</li></ol>".repeat(levels));
+        let nav = format!(
+            r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc">{list}</nav></body></html>"#
+        );
+        open(&epub_bytes(NAV_ITEM, "", &[("n.xhtml", nav.as_bytes())]))
+    };
+    assert!(deep(crate::book::MAX_TOC_LEVEL + 1).warnings().is_empty());
+    let levels = crate::book::MAX_TOC_LEVEL + 4;
+    assert_deep_contents_are_kept(&deep(levels), levels);
+}
+
+#[test]
+fn an_ncx_deeper_than_the_levels_keeps_its_entries() {
+    let deep = |levels: usize| {
+        let mut points = String::new();
+        for index in 0..levels {
+            points.push_str(&format!(
+                r#"<navPoint><navLabel><text>e{index}</text></navLabel><content src="c.xhtml#{index}"/>"#
+            ));
+        }
+        points.push_str(&"</navPoint>".repeat(levels));
+        let ncx = format!("<ncx><navMap>{points}</navMap></ncx>");
+        open(&epub_bytes(
+            r#"<item id="t" href="t.ncx" media-type="application/x-dtbncx+xml"/>"#,
+            "",
+            &[("t.ncx", ncx.as_bytes())],
+        ))
+    };
+    assert!(deep(crate::book::MAX_TOC_LEVEL + 1).warnings().is_empty());
+    for levels in [crate::book::MAX_TOC_LEVEL + 4, 300] {
+        let book = deep(levels);
+        assert_deep_contents_are_kept(&book, levels);
+        for (index, entry) in book.toc.iter().enumerate() {
+            assert_eq!(entry.fragment.as_deref(), Some(index.to_string().as_str()));
+        }
+    }
+}
+
+#[test]
+fn an_ncx_entry_after_a_deep_one_keeps_its_own_level() {
+    let open_point = |name: &str| {
+        format!(r#"<navPoint><navLabel><text>{name}</text></navLabel><content src="c.xhtml"/>"#)
+    };
+    let mut points: String = (0..crate::book::MAX_TOC_LEVEL + 4)
+        .map(|index| open_point(&format!("e{index}")))
+        .collect();
+    points.push_str(&"</navPoint>".repeat(crate::book::MAX_TOC_LEVEL + 3));
+    points.push_str(&open_point("after"));
+    points.push_str("</navPoint></navPoint>");
+    points.push_str(&open_point("top"));
+    points.push_str("</navPoint>");
+    let ncx = format!("<ncx><navMap>{points}</navMap></ncx>");
+    let book = open(&epub_bytes(
+        r#"<item id="t" href="t.ncx" media-type="application/x-dtbncx+xml"/>"#,
+        "",
+        &[("t.ncx", ncx.as_bytes())],
+    ));
+    let last: Vec<(&str, usize)> = book.toc[book.toc.len() - 2..]
+        .iter()
+        .map(|e| (e.label.as_str(), e.level))
+        .collect();
+    assert_eq!(last, [("after", 1), ("top", 0)]);
+}
+
+#[test]
+fn access_modes_of_a_rendition_are_kept_up_to_the_cap_of_the_lists() {
+    let words = |n: usize| {
+        (0..n)
+            .map(|i| format!("m{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let in_container = |n: usize| {
+        let container = CONTAINER.replace(
+            "<rootfiles><rootfile ",
+            &format!(
+                r#"<rootfiles xmlns:rendition="http://www.idpf.org/2013/rendition"><rootfile rendition:accessMode="{}" "#,
+                words(n)
+            ),
+        );
+        open(&epub_bytes(
+            "",
+            "",
+            &[("META-INF/container.xml", container.as_bytes())],
+        ))
+    };
+    let max = crate::book::MAX_METADATA_VALUES;
+    for (n, kept, told) in [(40, 40, false), (max, max, false), (max + 1, max, true)] {
+        let book = in_container(n);
+        assert_eq!(book.renditions()[0].access_modes.len(), kept, "{n}");
+        let expected: &[_] = if told {
+            &[(BookWarningKind::LimitReached(Limit::MetadataEntries), None)]
+        } else {
+            &[]
+        };
+        assert_eq!(said(&book), expected, "{n}");
+    }
+}
+
+#[test]
+fn access_modes_in_the_package_of_a_rendition_are_kept_up_to_the_cap() {
+    let max = crate::book::MAX_METADATA_VALUES;
+    for (n, kept, told) in [(40, 40, false), (max + 1, max, true)] {
+        let modes: String = (0..n)
+            .map(|i| format!(r#"<meta property="schema:accessMode">m{i}</meta>"#))
+            .collect();
+        let opf = format!(
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="i"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="i">x</dc:identifier><dc:title>t</dc:title>{modes}</metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#
+        );
+        let book = open(&epub_bytes("", "", &[("p.opf", opf.as_bytes())]));
+        assert_eq!(book.renditions()[0].access_modes.len(), kept, "{n}");
+        assert_eq!(
+            !book.warnings().is_empty(),
+            told,
+            "{n} {:?}",
+            book.warnings()
+        );
+    }
+}
+
+#[test]
+fn epub_types_of_a_chapter_past_their_cap_are_told() {
+    let page = |n: usize, long: bool| {
+        let marks: String = (0..n)
+            .map(|i| format!(r#"<p epub:type="t{i}">a</p>"#))
+            .collect();
+        let long = if long {
+            format!(r#"<p epub:type="{}">a</p>"#, "x".repeat(129))
+        } else {
+            String::new()
+        };
+        format!(
+            r#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>{marks}{long}</body></html>"#
+        )
+    };
+    for (n, long, kept, told) in [
+        (256, false, 256, false),
+        (257, false, 256, true),
+        (1, true, 1, true),
+    ] {
+        let page = page(n, long);
+        let book = open(&epub_bytes("", "", &[("c.xhtml", page.as_bytes())]));
+        let chapter = book.chapter(0).unwrap();
+        assert_eq!(chapter.semantic_types().count(), kept, "{n} {long}");
+        let expected: &[_] = if told {
+            &[(BookWarningKind::LimitReached(Limit::MetadataEntries), None)]
+        } else {
+            &[]
+        };
+        assert_eq!(said(&book), expected, "{n} {long}");
+    }
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn the_parts_of_a_web_archive_past_the_limit_are_told() {
+    let archive = |parts: usize| {
+        let mut archive = String::from(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<html><body><p>text</p></body></html>\r\n",
+        );
+        archive.push_str(&"--b\r\nContent-Type: text/plain\r\n\r\nx\r\n".repeat(parts - 1));
+        archive.push_str("--b--\r\n");
+        OpenOptions::default()
+            .open_bytes(archive.as_bytes(), Format::Mhtml)
+            .unwrap()
+    };
+    let max = crate::formats::web_archive::MAX_ARCHIVE_PARTS;
+    assert!(archive(max).warnings().is_empty());
+    assert_eq!(
+        said(&archive(max + 1)),
+        [(BookWarningKind::LimitReached(Limit::Chapters), None)]
+    );
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn the_style_elements_of_an_html_document_past_the_limit_are_told() {
+    let filler = "/* */\n".repeat(16 * 1024 * 1024 / 6 + 1);
+    let html = format!(
+        "<html><head><style>{filler}</style><style>p{{}}</style></head><body><p>a</p></body></html>"
+    );
+    let book = OpenOptions::default()
+        .open_bytes(html.as_bytes(), Format::Html)
+        .unwrap();
+    assert_eq!(
+        said(&book),
+        [(
+            BookWarningKind::LimitReached(Limit::CssBytes),
+            Some("index.html")
+        )]
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn an_xps_document_with_too_many_pages_is_refused_rather_than_cut() {
+    let pages = "<PageContent Source=\"1.fpage\"/>".repeat(crate::book::MAX_CHAPTERS + 1);
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [
+        (
+            "Documents/1/FixedDocument.fdoc",
+            format!("<FixedDocument>{pages}</FixedDocument>"),
+        ),
+        ("Documents/1/1.fpage", "<FixedPage/>".to_string()),
+    ] {
+        zip.start_file(name, stored).unwrap();
+        zip.write_all(bytes.as_bytes()).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let refused = OpenOptions::default().open_bytes(&bytes, Format::Xps);
+    assert!(refused.is_err_and(|e| e.to_string().contains("page count")));
 }

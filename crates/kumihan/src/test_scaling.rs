@@ -100,9 +100,21 @@ fn require_measurable(label: &str, time: Duration) {
     );
 }
 
-/// これだけ長い測定は、ほかの処理に邪魔される割合が小さいので、超えていても測り直さずに落とす。
+/// 測定が短すぎるときに、大きさ（[`assert_not_quadratic`]）やまとめて呼ぶ回数（[`assert_within_factor`]）を 1 度に何倍にするか。
+const GROWTH: usize = 4;
+
+/// [`GROWTH`] 倍にする回数の上限。上限の 64 倍でも [`SHORTEST`] に届かなければ、
+/// 通すと何も確かめないことになるので、[`require_measurable`] で落とす。
+/// そうなったテストは、呼ぶ側の大きさを上げる。
+const MAX_GROWTHS: u32 = 3;
+
+/// これだけ長い測定は、超えたときの測り直しを [`LONG_ROUNDS`] 回でやめる。
 /// 2 乗の処理が遅い環境で何度も測り直して、何分もかかるのを避ける。
 const LONG_ENOUGH: Duration = Duration::from_secs(10);
+
+/// [`LONG_ENOUGH`] を超える測定でも、ここまでは測る。混んだマシンでは 1 回だけ 3 倍に延びることがあるので、
+/// 1 回の測定では落とさない。
+const LONG_ROUNDS: usize = 3;
 
 /// 比が上限を超えたとき、最低でもこの回数は測り直す（1 回ごとに、比べる 2 つを両方とも測り足す）。
 /// 混んだマシンでは、CPU 時間でも同じ仕事が 3 倍近くに延びる回があり、延びは数秒続くことがある。
@@ -137,7 +149,7 @@ pub fn keep_measuring(
     longest: Duration,
 ) -> bool {
     round < MAX_ROUNDS
-        && longest < LONG_ENOUGH
+        && (longest < LONG_ENOUGH || round < LONG_ROUNDS)
         && elapsed < GIVE_UP
         && (round < MIN_ROUNDS || measured < BUDGET)
 }
@@ -163,6 +175,9 @@ pub fn repeat_timed(times: usize, mut once: impl FnMut() -> Duration) -> Duratio
 /// `n` は、確かめる処理の 2 乗の部分が、線形の部分と同じ程度に効く大きさにする。
 /// 小さいと、2 乗の処理でも比が 4 倍に近く、見分けられない。
 /// また、小さい方の時間が数十ミリ秒以上になる大きさにする。短すぎると、比がタイマーや起動の手間でぶれる。
+///
+/// 大きい方が [`SHORTEST`] に届かないとき（最適化したビルドや速いマシン）は、`n` を [`GROWTH`] 倍にして、初めから測り直す。
+/// 増やすのは [`MAX_GROWTHS`] 回まで。
 pub fn assert_not_quadratic(label: &str, n: usize, mut run: impl FnMut(usize) -> Duration) {
     let _serial = one_at_a_time();
     let mut small = Duration::MAX;
@@ -170,9 +185,16 @@ pub fn assert_not_quadratic(label: &str, n: usize, mut run: impl FnMut(usize) ->
     let started = Instant::now();
     let mut measured = Duration::ZERO;
     let mut round = 0;
+    let (mut n, mut growths) = (n, 0);
     loop {
         let a: Duration = (0..SIZE_FACTOR).map(|_| run(n)).sum();
         let b = run(SIZE_FACTOR * n);
+        // 短い測定の比はタイマーのぶれで決まるので、通すにも落とすにも使わない。
+        if b < SHORTEST && growths < MAX_GROWTHS {
+            (n, growths) = (n * GROWTH, growths + 1);
+            (small, large, round) = (Duration::MAX, Duration::MAX, 0);
+            continue;
+        }
         measured += a + b;
         (small, large, round) = (small.min(a / SIZE_FACTOR as u32), large.min(b), round + 1);
         let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
@@ -202,6 +224,10 @@ pub fn assert_not_quadratic(label: &str, n: usize, mut run: impl FnMut(usize) ->
 /// 物差しの方は、測った時間の合計が `target` の 1 回に届くまで続けて測り（[`MAX_REPEATS`] 回まで）、その平均を 1 回の時間にする。
 /// 2 つを同じくらいの長さにわたって測るためで、理由はこのファイルの先頭に書いた。
 /// [`assert_not_quadratic`] と同じく、最小の時間どうしの比を取り、超えていたら同じ上限まで測り足す。
+///
+/// `target` が [`SHORTEST`] に届かないときは、2 つとも [`GROWTH`] 倍の回数をまとめて呼んで、初めから測り直す
+/// （入力の大きさは受け取らないので、回数を増やす）。増やすのは [`MAX_GROWTHS`] 回まで。
+/// まとめて呼ぶと、表示する時間はその回数分の合計になる。
 pub fn assert_within_factor(
     label: &str,
     max_factor: f64,
@@ -214,11 +240,17 @@ pub fn assert_within_factor(
     let started = Instant::now();
     let mut measured = Duration::ZERO;
     let mut round = 0;
+    let (mut calls, mut growths) = (1, 0);
     loop {
-        let a = target();
-        let (mut total, mut repeats) = (baseline(), 1);
+        let a = repeat_timed(calls, &mut target);
+        if a < SHORTEST && growths < MAX_GROWTHS {
+            (calls, growths) = (calls * GROWTH, growths + 1);
+            (slow, base, round) = (Duration::MAX, Duration::MAX, 0);
+            continue;
+        }
+        let (mut total, mut repeats) = (repeat_timed(calls, &mut baseline), 1);
         while total < a && repeats < MAX_REPEATS {
-            total += baseline();
+            total += repeat_timed(calls, &mut baseline);
             repeats += 1;
         }
         measured += a + total;

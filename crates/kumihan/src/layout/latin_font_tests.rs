@@ -3,9 +3,10 @@
 //! 欧文の字体にする `HayateTestHinted` は `A B C a b c 0-3` と少しのかなしか持たないので、ほかの字は
 //! 設定の字体（`HayateTestSerif`）に進む。
 
+use crate::book::Inner;
 use std::sync::Arc;
 
-use crate::book::{Book, Chapter};
+use crate::book::{Book, ChapterPart};
 use crate::display::DisplayItem;
 use crate::font_order::Os;
 use crate::{cache, Engine, FontAlias, LayoutSettings, WritingMode};
@@ -15,10 +16,10 @@ const HINTED: &[u8] = include_bytes!("../../tests/fonts/HayateTestHinted.ttf");
 const BOOK: &str = "book";
 
 fn book(css: &str, body: &str) -> Book {
-    Book {
-        chapters: vec![Chapter {
+    Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -26,6 +27,7 @@ fn book(css: &str, body: &str) -> Book {
         css: css.to_string(),
         ..Default::default()
     }
+    .into_test_book()
 }
 
 fn engine() -> Engine {
@@ -332,7 +334,9 @@ fn override_sets_japanese_in_the_mincho_and_not_in_the_book_font() {
         weight_max: 400,
         italic: false,
         actual: "Embedded".into(),
-        unicode_ranges: Vec::new(),
+        unicode_ranges: Default::default(),
+        lazy: false,
+        declared: Vec::new(),
     }];
     let book = book("p { font-family: Emb }", "<p>a漢</p>");
     for (family, latin) in [("Latin Only, serif", None), ("serif", Some("Latin Only"))] {

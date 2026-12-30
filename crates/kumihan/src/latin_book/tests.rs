@@ -1,21 +1,22 @@
 use super::is_latin;
 use crate::book::{BookParts, ChapterPart};
-use crate::{Book, Chapter, LayoutSettings};
+use crate::{Book, LayoutSettings};
 
-fn chapter(body: &str, linear: bool) -> Chapter {
+fn chapter(body: &str, linear: bool) -> ChapterPart {
     ChapterPart {
         href: "c.xhtml".into(),
-        xhtml: format!("<html><body>{body}</body></html>"),
+        xhtml: format!("<html><body>{body}</body></html>").into(),
         linear,
         spine_index: 0,
         idref: None,
         semantic_types: Default::default(),
         continued: false,
         itemref_id: None,
+        marks: Default::default(),
     }
 }
 
-fn book(language: Option<&str>, languages: &[&str], chapters: Vec<Chapter>) -> Book {
+fn book(language: Option<&str>, languages: &[&str], chapters: Vec<ChapterPart>) -> Book {
     let mut book = BookParts {
         chapters,
         ..BookParts::default()
@@ -86,7 +87,7 @@ fn a_book_whose_text_is_mostly_kanji_kana_or_hangul_is_not_latin() {
 fn the_sample_is_the_head_of_the_linear_chapters() {
     let japanese = "<p>日本語の章</p>";
     let latin =
-        |chapters: Vec<Chapter>| is_latin(&book(Some("en"), &[], chapters), &settings(None));
+        |chapters: Vec<ChapterPart>| is_latin(&book(Some("en"), &[], chapters), &settings(None));
     assert!(!latin(vec![chapter(japanese, true)]));
     assert!(latin(vec![
         chapter(japanese, false),
@@ -106,7 +107,7 @@ fn the_sample_is_the_head_of_the_linear_chapters() {
                 };
                 chapter(&format!("<p>{text}</p>"), true)
             })
-            .collect::<Vec<Chapter>>()
+            .collect::<Vec<ChapterPart>>()
     };
     assert!(latin(alternate(full)));
     assert!(!latin(alternate(full - 2)));
@@ -131,7 +132,8 @@ fn the_sample_starts_at_the_body() {
         let mut page = chapter("", true);
         page.xhtml = format!(
             "<html><head><style>{style}</style></head>{body_tag}<p>日本語の本文</p></body></html>"
-        );
+        )
+        .into();
         assert!(
             !is_latin(&book(Some("en"), &[], vec![page]), &settings(None)),
             "{body_tag}"
@@ -142,7 +144,7 @@ fn the_sample_starts_at_the_body() {
 #[test]
 fn the_sample_reads_within_its_limits() {
     let latin =
-        |chapters: Vec<Chapter>| is_latin(&book(Some("en"), &[], chapters), &settings(None));
+        |chapters: Vec<ChapterPart>| is_latin(&book(Some("en"), &[], chapters), &settings(None));
     // 読む量の上限は、字の途中でも切れる。
     for pad in 0..4 {
         let body = format!(
@@ -157,7 +159,8 @@ fn the_sample_reads_within_its_limits() {
     heavy.xhtml = format!(
         "<html><head><!--{}--></head><body><p>abc</p></body></html>",
         "x".repeat(super::BOOK_BYTES)
-    );
+    )
+    .into();
     assert!(is_latin(
         &book(
             Some("en"),
@@ -181,7 +184,8 @@ fn a_body_tag_inside_a_comment_or_a_script_is_not_the_body() {
         format!("<style>/* <body> */ {big}</style>"),
     ] {
         let mut page = chapter("", true);
-        page.xhtml = format!("<html><head>{head}</head><body><p>日本語の本文</p></body></html>");
+        page.xhtml =
+            format!("<html><head>{head}</head><body><p>日本語の本文</p></body></html>").into();
         assert!(
             !is_latin(&book(Some("en"), &[], vec![page]), &settings(None)),
             "{}",
@@ -190,7 +194,7 @@ fn a_body_tag_inside_a_comment_or_a_script_is_not_the_body() {
     }
 }
 
-fn parts(count: usize, letter: char) -> Vec<Chapter> {
+fn parts(count: usize, letter: char) -> Vec<ChapterPart> {
     let text = letter.to_string().repeat(super::CHAPTER_LETTERS);
     (0..count)
         .map(|_| chapter(&format!("<p>{text}</p>"), true))
@@ -216,4 +220,47 @@ fn the_sample_reads_a_limited_number_of_chapters() {
     let empty = (0..20_000).map(|_| chapter("<img/>", true)).collect();
     let read = super::sample(&book(Some("en"), &[], empty)).unwrap();
     assert_eq!((read.chapters, read.letters), (super::MAX_CHAPTERS, 0));
+}
+
+#[test]
+fn the_sample_reads_only_as_far_as_the_letters_it_takes() {
+    let body = "<p>abcdefghij</p>".repeat(3_000);
+    let book = english(&body);
+    crate::html::take_scanned();
+    assert!(!super::mostly_cjk(&book).unwrap());
+    let work = crate::html::take_scanned();
+    // 1 章から取るのは 500 字で、本文は 5 万バイトある。
+    assert!(work < body.len() / 20, "{work} / {}", body.len());
+}
+
+#[test]
+fn stopping_early_takes_the_same_letters_wherever_the_chapter_is_cut() {
+    let xhtml = concat!(
+        "<?xml version=\"1.0\"?><html xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>t</title>",
+        "<style>p{}</style></head><body><h1>Ti&#x74;le</h1>\n<p>ab <em>cd</em>&amp;ef&#28450;gh</p>",
+        "<!-- note --><p>ij<![CDATA[kl<m>]]>no<br/></br>pq</p><pre>\nrs  t</pre>",
+        "<p><ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp>字<rt>じ</rt></ruby>uv<ruby>w<ruby>x<rt>y</rt></ruby></ruby></p>",
+        "<template><p>no</p></template><epub:switch><epub:case required-namespace=\"urn:x\">no</epub:case>",
+        "<epub:default>zz</epub:default></epub:switch><table><caption>ca</caption><tr><td>da</td></tr></table>",
+        "<math alttext=\"e\"><mi>f</mi></math><svg><text>g</text></svg><script>var h;</script>",
+        "<hr/><ul><li>li</li></ul><html lang=\"en\"><div>mm <img alt=\"n\" src=\"a.png\"/> oo</div>",
+        "</body></html>after<p>tail",
+    );
+    let letters = |text: String, n: usize| -> String {
+        text.chars().filter(|c| c.is_alphabetic()).take(n).collect()
+    };
+    let cuts = xhtml.char_indices().map(|(at, _)| at).chain([xhtml.len()]);
+    for cut in cuts {
+        let head = &xhtml[..cut];
+        let whole = crate::html::plain_text_of_markup(head, "c.xhtml");
+        let total = whole.chars().filter(|c| c.is_alphabetic()).count();
+        for n in 0..=total + 1 {
+            let short = crate::html::plain_text_of_markup_letters(head, "c.xhtml", n);
+            assert_eq!(
+                letters(short, n),
+                letters(whole.clone(), n),
+                "{n} 字、{head:?}"
+            );
+        }
+    }
 }

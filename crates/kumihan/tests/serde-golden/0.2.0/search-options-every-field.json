@@ -1,0 +1,19 @@
+{
+  "case_sensitive": true,
+  "normalize_width": false,
+  "regex": true,
+  "chapter_start": 1,
+  "chapter_end": 3,
+  "after": {
+    "chapter": 1,
+    "start": 2,
+    "end": 4
+  },
+  "max_hits": 10,
+  "non_linear": "in-flow",
+  "readings": true,
+  "fold_kana": true,
+  "fold_diacritics": true,
+  "whole_words": true,
+  "skip_hidden": true
+}

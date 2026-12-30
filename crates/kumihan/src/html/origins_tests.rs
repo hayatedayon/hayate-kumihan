@@ -97,8 +97,22 @@ fn all_inputs() -> impl Iterator<Item = String> {
         .into_iter()
         .map(|c| format!("<html><body>{}</body></html>", c.body))
         .chain(raw_cases().into_iter().map(|c| c.xhtml))
+        .chain(
+            SPLIT_RUBY
+                .iter()
+                .map(|body| format!("<html><body>{body}</body></html>")),
+        )
         .chain(random_chapters(10_000))
 }
+
+/// 閉じる所でいくつもの行内に分かれるルビ。
+const SPLIT_RUBY: &[&str] = &[
+    "<p><ruby>漢\n<br/>\n  字</ruby>後</p>",
+    "<p><ruby> 漢<br/> 字 </ruby>後</p>",
+    "<p><ruby><br/>\n漢<br/><br/>\n字<br/></ruby>後</p>",
+    "<p><ruby>漢\n<br/>\n  字<rt>かんじ</rt></ruby>後</p>",
+    "<p><ruby>漢<span>\n\n字</span>\n体</ruby>後</p>",
+];
 
 fn traced(xhtml: &str) -> (Vec<char>, Vec<OriginRun>) {
     let mut runs = Vec::new();
@@ -113,6 +127,10 @@ fn traced(xhtml: &str) -> (Vec<char>, Vec<OriginRun>) {
             mark_headings: false,
             keep_blocks: false,
             media: None,
+            mark_empty: false,
+            number_elements: false,
+            mark_places: false,
+            all_attrs: false,
         },
         Some(&mut runs),
     );
@@ -157,20 +175,19 @@ fn text_runs_hold_the_characters_of_their_chunk() {
                 OriginKind::Text => {
                     let chunk = tree.chunk_at(run.src);
                     let chunk = chunk.unwrap_or_else(|| panic!("{xhtml:?} {run:?}"));
-                    // 本文の字になる改行とタブは、本文では空白。
-                    let text: Vec<char> = tree.chunks[chunk]
-                        .text
-                        .chars()
-                        .map(|c| if "\n\r\t".contains(c) { ' ' } else { c })
-                        .collect();
+                    // 本文の字になる改行とタブは、本文では空白か、空白を保つ要素の中ではそのまま。
+                    let text: Vec<char> = tree.chunk_text(chunk, &xhtml).chars().collect();
                     let before =
                         tree.chars_before(chunk, run.src, &xhtml, &mut CharCursor::default());
                     // 区画の中の位置から取り出した字が、本文の同じ所の字と同じ。
-                    assert_eq!(
-                        text.get(before..before + run.plain_len),
-                        plain.get(run.plain_start..run.plain_start + run.plain_len),
-                        "{xhtml:?} {run:?}"
-                    );
+                    let held = text.get(before..before + run.plain_len);
+                    let kept = plain.get(run.plain_start..run.plain_start + run.plain_len);
+                    let same = held.zip(kept).is_some_and(|(held, kept)| {
+                        held.iter().zip(kept).all(|(&held, &kept)| {
+                            held == kept || (kept == ' ' && "\n\r\t".contains(held))
+                        })
+                    });
+                    assert!(same, "{xhtml:?} {run:?} {held:?} {kept:?}");
                 }
                 OriginKind::Added | OriginKind::Anchor => {
                     assert_eq!(
@@ -200,14 +217,16 @@ fn elements_keep_the_order_of_their_opening_tags() {
     for xhtml in all_inputs() {
         let tree = CountTree::build(&xhtml);
         assert!(
-            tree.elements[1..].windows(2).all(|w| w[0].open < w[1].open),
+            tree.elements[1..]
+                .windows(2)
+                .all(|w| w[0].open() < w[1].open()),
             "{xhtml:?}"
         );
         for (index, element) in tree.elements.iter().enumerate().skip(1) {
-            assert_eq!(tree.opened_at(element.open), Some(index), "{xhtml:?}");
+            assert_eq!(tree.opened_at(element.open()), Some(index), "{xhtml:?}");
             // どの要素も、根から段をたどれる。根の外の要素も、根の子として指せる。
             if index != tree.root {
-                assert!(element.parent.is_some(), "{xhtml:?}");
+                assert!(element.parent().is_some(), "{xhtml:?}");
                 assert!(!tree.path(index).is_empty(), "{xhtml:?}");
             }
         }
@@ -240,16 +259,16 @@ fn an_unclosed_element_stays_under_the_element_that_closes() {
 
 #[test]
 fn elements_outside_the_root_have_their_own_steps() {
-    let tree = CountTree::build("<p>a</p>mid<p>b</p>");
+    let xhtml = "<p>a</p>mid<p>b</p>";
+    let tree = CountTree::build(xhtml);
     assert_eq!(tree.elements[tree.root].name, "p");
     let second = tree.path(2);
-    let mid = tree
-        .chunks
-        .iter()
-        .find(|c| c.text == "mid")
+    let mid = (0..tree.chunks.len())
+        .find(|&c| tree.chunk_text(c, xhtml) == "mid")
+        .map(|c| &tree.chunks[c])
         .expect("chunk between");
     // 根の末尾の区画（段 1）の後ろに続く。
-    assert_eq!(mid.step, 3);
+    assert_eq!(mid.step(), 3);
     assert_eq!(second, [(4, None)]);
 
     let tree = CountTree::build("<meta/>x<html><body/></html>");

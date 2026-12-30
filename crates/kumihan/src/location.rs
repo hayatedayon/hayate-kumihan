@@ -2,15 +2,17 @@
 
 use crate::book::Book;
 use crate::display::Page;
+use crate::search::UnreadChapter;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::{Add, AddAssign};
 
 /// A character offset in the plain text of one chapter, counted in Unicode
 /// scalar values (what `str::chars` counts).
 ///
-/// This is the unit the whole crate uses. Hayate Reader counts UTF-16 code
-/// units instead; those are [`Utf16Offset`], and the two cannot be mixed up
-/// because they are different types.
+/// This is the unit the whole crate uses. A host that counts UTF-16 code
+/// units, as web pages do, converts at its own edge.
 ///
 /// ```
 /// use hayate_kumihan::CharOffset;
@@ -24,12 +26,6 @@ use std::ops::{Add, AddAssign};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CharOffset(usize);
-
-/// An offset counted in UTF-16 code units, as Hayate Reader counts the text
-/// of a chapter. See [`CharOffset`] for the unit this crate uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Utf16Offset(usize);
 
 macro_rules! offset_type {
     ($name:ident) => {
@@ -93,7 +89,6 @@ macro_rules! offset_type {
 }
 
 offset_type!(CharOffset);
-offset_type!(Utf16Offset);
 
 /// A range of characters in the plain text of one chapter: [`start`](Self::start)
 /// is the first character and [`end`](Self::end) is the offset after the last
@@ -113,6 +108,11 @@ offset_type!(Utf16Offset);
 /// assert!(!range.contains(CharOffset::new(5)));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(from = "crate::serde_shapes::TextRangeShape")
+)]
 pub struct TextRange {
     start: CharOffset,
     end: CharOffset,
@@ -185,6 +185,14 @@ impl TextRange {
 /// assert!(!range.contains(range.end()));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(
+        from = "crate::serde_shapes::ChapterRangeShape",
+        into = "crate::serde_shapes::ChapterRangeShape"
+    )
+)]
 pub struct ChapterRange {
     chapter_index: usize,
     range: TextRange,
@@ -222,6 +230,7 @@ impl ChapterRange {
         BookPosition {
             chapter_index: self.chapter_index,
             char_offset: self.range.start,
+            object_index: None,
         }
     }
 
@@ -230,6 +239,7 @@ impl ChapterRange {
         BookPosition {
             chapter_index: self.chapter_index,
             char_offset: self.range.end,
+            object_index: None,
         }
     }
 
@@ -282,14 +292,22 @@ pub(crate) fn count_chapter_read() {
 /// assert!(!range.is_empty());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(from = "crate::serde_shapes::BookRangeShape")
+)]
 pub struct BookRange {
     start: BookPosition,
     end: BookPosition,
 }
 
 impl BookRange {
-    /// The stretch between `a` and `b`, given in either order.
+    /// The stretch between `a` and `b`, given in either order. A range is a
+    /// stretch of text, so the object index of either position is dropped
+    /// ([`BookPosition::text`]).
     pub fn new(a: BookPosition, b: BookPosition) -> Self {
+        let (a, b) = (a.text(), b.text());
         Self {
             start: a.min(b),
             end: a.max(b),
@@ -322,11 +340,20 @@ impl BookRange {
     /// chapter. A range that crosses chapters reads every chapter but the
     /// last to learn its length; a start past the end of its chapter stops at
     /// that end, while the last end offset is kept as written.
-    pub fn chapter_ranges(&self, book: &Book) -> Vec<ChapterRange> {
-        crate::book::guarded_default(|| {
+    ///
+    /// # Errors
+    ///
+    /// When reading a chapter whose length is needed fails in a way that may
+    /// succeed if tried again ([`ErrorKind::Io`](crate::ErrorKind::Io));
+    /// [`Error::chapter_index`](crate::Error::chapter_index) says which. A
+    /// chapter that is broken gets no range and is listed in
+    /// [`ChapterRanges::unread`].
+    pub fn chapter_ranges(&self, book: &Book) -> crate::Result<ChapterRanges> {
+        crate::book::guard(|| {
             let (start, end) = (self.start, self.end);
             let last = end.chapter_index.min(book.chapters.len().saturating_sub(1));
             let mut out = Vec::new();
+            let mut unread = Vec::new();
             for chapter_index in start.chapter_index..=last {
                 if chapter_index >= book.chapters.len() {
                     continue;
@@ -341,21 +368,38 @@ impl BookRange {
                 } else {
                     #[cfg(test)]
                     count_chapter_read();
-                    let length = CharOffset::new(book.chapter_chars(chapter_index));
+                    let length =
+                        CharOffset::new(book.chapter_chars_or_note(chapter_index, &mut unread)?);
                     (from.min(length), length)
                 };
                 if from < to {
                     out.push(ChapterRange::new(chapter_index, TextRange::new(from, to)));
                 }
             }
-            out
+            Ok(ChapterRanges {
+                ranges: out,
+                unread,
+            })
         })
     }
 }
 
+/// What [`BookRange::chapter_ranges`] found.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ChapterRanges {
+    /// The part of the range inside each chapter, in chapter order.
+    pub ranges: Vec<ChapterRange>,
+    /// The chapters that could not be read, in reading order. They have no
+    /// range.
+    pub unread: Vec<UnreadChapter>,
+}
+
 impl From<BookPosition> for BookRange {
-    /// The empty range at `position`.
+    /// The empty range at `position`, without its object index.
     fn from(position: BookPosition) -> Self {
+        let position = position.text();
         Self {
             start: position,
             end: position,
@@ -374,7 +418,7 @@ impl From<ChapterRange> for BookRange {
 
 /// The version of the shape of the values that carry no number of their own,
 /// when they are written with the `serde` feature: [`BookPosition`],
-/// [`CharOffset`], [`Utf16Offset`], [`Color`](crate::Color) and
+/// [`CharOffset`], [`Color`](crate::Color) and
 /// [`Rect`](crate::display::Rect), and the enums of the settings written on
 /// their own ([`WritingMode`](crate::WritingMode),
 /// [`PageSide`](crate::PageSide), [`NonLinear`](crate::NonLinear),
@@ -384,8 +428,25 @@ impl From<ChapterRange> for BookRange {
 /// changes. The shapes may change between versions of the library, and what an
 /// older version saved can still be read by a newer one: where a value cannot
 /// be read as it is, the version that changes the shape also gives a way to
-/// convert it. Settings as a whole have their own number,
+/// convert it. Version 2 added `object_index` to [`BookPosition`]; what
+/// version 1 wrote in a self-describing format such as JSON is read as it is
+/// (see [`BookPosition`] for the other formats). Settings as a whole have
+/// their own number,
 /// [`LayoutSettings::FORMAT`](crate::LayoutSettings::FORMAT).
+///
+/// The same number covers [`TextRange`], [`ChapterRange`], [`BookRange`],
+/// [`Highlight`](crate::Highlight) and
+/// [`SearchOptions`](crate::SearchOptions), which are written and read back.
+/// The facts of a book ([`BookInfo`](crate::BookInfo)) have their own number,
+/// [`BOOK_INFO_FORMAT`](crate::BOOK_INFO_FORMAT). The results that calls give
+/// (search hits, notes, progress, the accessibility tree and the like) are
+/// only written, under the names of their fields or of the methods that read
+/// them; fields may be added to them.
+///
+/// Reading a value back checks its shape only, and positions past the end of a
+/// book are taken as such by the calls they are given to. How deep the input
+/// may be nested is for the reader of the format to limit (`serde_json` stops
+/// at 128 levels).
 ///
 /// These values are small and often many, so an application that saves them by
 /// themselves keeps this number next to them, and checks it when it reads them
@@ -404,10 +465,11 @@ impl From<ChapterRange> for BookRange {
 /// # }
 /// # let _ = (position, VALUE_FORMAT);
 /// ```
-pub const VALUE_FORMAT: u32 = 1;
+pub const VALUE_FORMAT: u32 = 2;
 
-/// A position in a book: a chapter and a character offset in that
-/// chapter's plain text.
+/// A position in a book: a chapter, a character offset in that chapter's
+/// plain text, and, for a picture or another object that has no characters,
+/// which object at that offset.
 ///
 /// It does not depend on font size, margin or page size, so it survives a
 /// new layout: capture it from a page with [`BookPosition::at_page`] before
@@ -415,14 +477,26 @@ pub const VALUE_FORMAT: u32 = 1;
 /// layout with [`BookPosition::page_in`]. It is also what an EPUB CFI is
 /// resolved to and made from.
 ///
-/// Positions are ordered by chapter first and by offset second, which is
-/// reading order.
+/// Positions are ordered by chapter first, by offset second and by
+/// [`object_index`](Self::object_index) third, which is reading order: the
+/// objects at an offset come before the text there. So a position with an
+/// object index is not equal to the text position at the same offset; compare
+/// [`text`](Self::text) of both when only the place in the text matters.
 ///
 /// # Saving positions
 ///
 /// With the `serde` feature a position is written as
-/// `{"chapter":3,"offset":123}`, and [`VALUE_FORMAT`](crate::VALUE_FORMAT)
-/// tells the version of that shape. The offset counts characters of the text as
+/// `{"chapter":3,"offset":123}`, with `"object":0` added when there is an
+/// object index, and [`VALUE_FORMAT`](crate::VALUE_FORMAT) tells the version
+/// of that shape. A format that is not human readable (`is_human_readable`
+/// is false) always holds all three, so that it can be read by the order of
+/// the fields; a human readable one leaves `object` out when there is no
+/// object index, so a table such as CSV needs a column of its own for the
+/// text position and one for the index. A position that version 0.1 saved in
+/// a format that is not human readable cannot be read as a `BookPosition`:
+/// read it into a struct of your own that holds the two numbers, and make the
+/// position with [`BookPosition::new`]. An older version that reads a position
+/// with an object index from JSON drops the index. The offset counts characters of the text as
 /// this library reads it, so the same number may point at another character
 /// after the way of reading a book changes. For a bookmark or a note that is
 /// kept for a long time, save an EPUB CFI
@@ -438,8 +512,8 @@ pub const VALUE_FORMAT: u32 = 1;
 /// - A place that may have no target is an `Option<BookPosition>`.
 /// - The `u32` and `u16` fields of a glyph are sizes, kept small on purpose,
 ///   and are the only exception.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[non_exhaustive]
 pub struct BookPosition {
     /// Index of the chapter in the book.
@@ -448,6 +522,114 @@ pub struct BookPosition {
     /// Character offset in the chapter's plain text.
     #[cfg_attr(feature = "serde", serde(rename = "offset"))]
     pub char_offset: CharOffset,
+    /// `None` for the text at [`char_offset`](Self::char_offset).
+    /// `Some(k)` for the k-th object at that offset, counted from 0 in the
+    /// order of the chapter's markup: a picture (`img`, `image`, `svg`), a
+    /// rule (`hr`) or embedded content (`video`, `audio`, `object`, `embed`,
+    /// `iframe`, `canvas`), whether it is shown or not.
+    #[cfg_attr(feature = "serde", serde(rename = "object", default))]
+    pub object_index: Option<u32>,
+}
+
+/// Whether the target named by a link, an entry of the contents or a clip was
+/// found. See [`AnchoredPosition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
+pub enum AnchorMatch {
+    /// The target was found. A target without `#` is the start of its chapter,
+    /// and found.
+    Matched,
+    /// The chapter was read and has no element with the `id` after `#`.
+    MissingId,
+    /// The chapter is broken, so its `id`s cannot be told. Reading it again
+    /// gives the same answer.
+    UnreadableChapter,
+}
+
+impl AnchorMatch {
+    /// Whether the target was found.
+    pub fn is_matched(self) -> bool {
+        self == Self::Matched
+    }
+}
+
+/// Where an entry of the contents or a link leads, and whether its target was
+/// found. See [`Book::position_for_href`](crate::Book::position_for_href).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct AnchoredPosition {
+    /// The place. Unless [`anchor`](AnchoredPosition::anchor) is
+    /// [`AnchorMatch::Matched`] it is only the start of the chapter.
+    pub position: BookPosition,
+    /// Whether the target was found, and if not, why.
+    pub anchor: AnchorMatch,
+}
+
+impl AnchoredPosition {
+    /// 章 `chapter` の中の `#` の後ろ `fragment` の行き先。`fragment` が無いか空なら章の初め。
+    /// `anchors` は章の `id` の表で、`None` は読めない章。
+    pub(crate) fn in_chapter(
+        chapter: usize,
+        anchors: Option<&std::collections::HashMap<String, usize>>,
+        fragment: Option<&str>,
+    ) -> Self {
+        let (offset, anchor) = match fragment.filter(|fragment| !fragment.is_empty()) {
+            None => (0, AnchorMatch::Matched),
+            Some(fragment) => match anchors.map(|anchors| anchors.get(fragment)) {
+                Some(Some(&offset)) => (offset, AnchorMatch::Matched),
+                Some(None) => (0, AnchorMatch::MissingId),
+                None => (0, AnchorMatch::UnreadableChapter),
+            },
+        };
+        Self {
+            position: BookPosition::new(chapter, CharOffset::new(offset)),
+            anchor,
+        }
+    }
+}
+
+impl Ord for BookPosition {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let text = |p: &Self| (p.chapter_index, p.char_offset);
+        text(self)
+            .cmp(&text(other))
+            .then_with(|| match (self.object_index, other.object_index) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                // The objects at an offset come before its text.
+                (a, b) => a.is_none().cmp(&b.is_none()),
+            })
+    }
+}
+
+impl PartialOrd for BookPosition {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for BookPosition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // A format that is not human readable may read the fields by their order.
+        let write_object = self.object_index.is_some() || !serializer.is_human_readable();
+        let fields = 2 + usize::from(write_object);
+        let mut out = serializer.serialize_struct("BookPosition", fields)?;
+        out.serialize_field("chapter", &self.chapter_index)?;
+        out.serialize_field("offset", &self.char_offset)?;
+        if write_object {
+            out.serialize_field("object", &self.object_index)?;
+        } else {
+            out.skip_field("object")?;
+        }
+        out.end()
+    }
 }
 
 impl BookPosition {
@@ -462,6 +644,24 @@ impl BookPosition {
         Self {
             chapter_index,
             char_offset,
+            object_index: None,
+        }
+    }
+
+    /// The position of the `index`-th object at this offset
+    /// ([`object_index`](Self::object_index)).
+    pub const fn with_object(self, index: u32) -> Self {
+        Self {
+            object_index: Some(index),
+            ..self
+        }
+    }
+
+    /// The same place in the text, without the object index.
+    pub const fn text(self) -> Self {
+        Self {
+            object_index: None,
+            ..self
         }
     }
 
@@ -470,6 +670,7 @@ impl BookPosition {
         pages.get(page_index).map(|page| Self {
             chapter_index: page.chapter_index,
             char_offset: page.char_start,
+            object_index: None,
         })
     }
 
@@ -483,13 +684,22 @@ impl BookPosition {
     /// and holds only the offset it sits at. When a page with text starts at
     /// that same offset, the position is found on the page with text, and the
     /// page without text is found only by its index.
+    ///
+    /// The rows of a table that are set at its start or end although they are
+    /// written elsewhere (`thead`, `tfoot`) are outside the ranges of the
+    /// pages; an offset in their text belongs to the page that shows them. To
+    /// save the place being read on a page, use
+    /// [`Page::resume_position`](crate::Page::resume_position).
     pub fn page_in(&self, pages: &[Page]) -> Option<usize> {
-        self.page_among(pages.iter().map(|page| PageBounds {
-            chapter_index: page.chapter_index,
-            start: page.char_start,
-            end: page.char_end,
-            has_text: page.char_start < page.char_end || page.has_text(),
-        }))
+        self.moved_page_in(pages)
+            .or_else(|| self.page_among(pages.iter().map(PageBounds::of)))
+    }
+
+    /// 位置の字を、書いた順と違う所へ移して置いたページ（[`MovedText`]）。
+    pub(crate) fn moved_page_in(&self, pages: &[Page]) -> Option<usize> {
+        pages.iter().position(|page| {
+            page.chapter_index == self.chapter_index && page.holds_moved(self.char_offset)
+        })
     }
 
     /// The index of the page that holds this position, given each page's
@@ -531,6 +741,197 @@ impl BookPosition {
     }
 }
 
+/// 書いた順と違う所へ移して置いた字（表の先頭へ移した `thead`、末尾へ移した `tfoot` の行）の
+/// 範囲と、その字を置いたページ。ページの字の範囲には含めないので、位置からページを引くときは
+/// ページの境より先に見る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MovedText {
+    pub(crate) page: usize,
+    pub(crate) start: CharOffset,
+    pub(crate) end: CharOffset,
+}
+
+/// 移した字を、章ごとに始まりの順の重ならない範囲にする。同じ字を 2 ページ以上が持つときは、
+/// 前のページに付ける。位置からの引き当て（[`moved_page`]）とページ割りの控えは、この並びを使う。
+/// `chapter_of` はページの番号の章。同じ章のページは続いて並ぶ。
+pub(crate) fn settle_moved(
+    mut moved: Vec<MovedText>,
+    chapter_of: impl Fn(usize) -> usize,
+) -> Vec<MovedText> {
+    if moved.is_empty() {
+        return moved;
+    }
+    moved.sort_by_key(|m| m.page);
+    let mut settled = Vec::with_capacity(moved.len());
+    for chapter in moved.chunk_by(|a, b| chapter_of(a.page) == chapter_of(b.page)) {
+        // 始まりから、終わりとページを引く。
+        let mut spans: BTreeMap<CharOffset, (CharOffset, usize)> = BTreeMap::new();
+        for m in chapter {
+            let mut at = spans
+                .range(..=m.start)
+                .next_back()
+                .map_or(m.start, |(_, &(end, _))| m.start.max(end));
+            while at < m.end {
+                let next = spans.range(at..).next().map(|(&s, &(e, _))| (s, e));
+                let Some((start, end)) = next.filter(|&(start, _)| start < m.end) else {
+                    spans.insert(at, (m.end, m.page));
+                    break;
+                };
+                if at < start {
+                    spans.insert(at, (start, m.page));
+                }
+                at = end.max(at);
+            }
+        }
+        settled.extend(spans.into_iter().map(|(start, (end, page))| MovedText {
+            page,
+            start,
+            end,
+        }));
+    }
+    settled
+}
+
+/// `pages`（1 つの章のページの番号）に移して置いた字の中で、`offset` を持つページ。`moved` は
+/// [`settle_moved`] の並び。
+pub(crate) fn moved_page(
+    moved: &[MovedText],
+    pages: std::ops::Range<usize>,
+    offset: CharOffset,
+) -> Option<usize> {
+    if moved.is_empty() {
+        return None;
+    }
+    let from = moved.partition_point(|m| {
+        count_moved_work();
+        m.page < pages.start
+    });
+    let chapter = &moved[from..];
+    let chapter = &chapter[..chapter.partition_point(|m| {
+        count_moved_work();
+        m.page < pages.end
+    })];
+    let after = chapter.partition_point(|m| {
+        count_moved_work();
+        m.start <= offset
+    });
+    chapter[..after]
+        .last()
+        .filter(|m| offset < m.end)
+        .map(|m| m.page)
+}
+
+/// 移した字の範囲と比べた回数。手間が範囲の数の 2 乗にならないことを、時間でなく回数で確かめる。
+pub(crate) fn count_moved_work() {
+    #[cfg(test)]
+    MOVED_WORK.with(|work| work.set(work.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MOVED_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// ページに戻る位置。章の中の文字の位置と、同じ文字の位置にある字の無い物の番号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResumePoint {
+    pub(crate) offset: CharOffset,
+    /// 字の無い物の番号。今の引き当ては物を区別しないので、いつも `None`。
+    pub(crate) object: Option<u32>,
+}
+
+/// ページ `index`（始まりは `start`）の、`resume_points` の一覧から引いた位置。
+pub(crate) fn resume_point(
+    points: &[(usize, Option<ResumePoint>)],
+    index: usize,
+    start: CharOffset,
+) -> Option<ResumePoint> {
+    points
+        .binary_search_by_key(&index, |&(page, _)| page)
+        .map_or(
+            Some(ResumePoint {
+                offset: start,
+                object: None,
+            }),
+            |i| points[i].1,
+        )
+}
+
+/// ページの位置を引き直すと同じページに戻る位置が、そのページの始まりと違うページの一覧。ページの
+/// 番号の順で、`None` はどの位置でも戻れないページ。引き方は [`moved_page`] と
+/// [`BookPosition::page_among`] に合わせる。`moved` は [`settle_moved`] の並び。
+pub(crate) fn resume_points(
+    pages: &[PageBounds],
+    moved: &[MovedText],
+) -> Vec<(usize, Option<ResumePoint>)> {
+    // 移した字のあるページの、最初の字。
+    let mut firsts: Vec<(usize, CharOffset)> = moved.iter().map(|m| (m.page, m.start)).collect();
+    firsts.sort_unstable();
+    firsts.dedup_by_key(|&mut (page, _)| page);
+    let mut points = Vec::new();
+    let mut base = 0;
+    for chapter in pages.chunk_by(|a, b| a.chapter_index == b.chapter_index) {
+        let range = base..base + chapter.len();
+        base = range.end;
+        // 後ろの、字のあるページの始まりのうち、最初のもの。
+        let mut next_text = vec![None; chapter.len()];
+        let mut next = None;
+        for (at, page) in next_text.iter_mut().zip(chapter).rev() {
+            *at = next;
+            if page.has_text {
+                next = Some(page.start);
+            }
+        }
+        // 前の字のあるページが引き受ける位置の終わりと、前の字の無いページの位置。
+        let mut taken = CharOffset::new(0);
+        let mut blank = None;
+        for ((index, page), next) in range.clone().zip(chapter).zip(next_text) {
+            let moved_first = firsts
+                .binary_search_by_key(&index, |&(page, _)| page)
+                .ok()
+                .map(|i| firsts[i].1);
+            let offset = if page.start < page.end {
+                // 前のページと重なる所は避ける。
+                page.start
+                    .max(taken)
+                    .min(CharOffset::new(page.end.get() - 1))
+            } else {
+                moved_first.filter(|_| page.has_text).unwrap_or(page.start)
+            };
+            let found = match moved_page(moved, range.clone(), offset) {
+                Some(found) => found == index,
+                None => {
+                    offset >= taken
+                        && if page.start < page.end {
+                            true
+                        } else {
+                            offset == page.start
+                                && (page.has_text
+                                    || (blank != Some(offset) && next.is_none_or(|s| s > offset)))
+                        }
+                }
+            };
+            let point = found.then_some(offset);
+            if point != Some(page.start) {
+                points.push((
+                    index,
+                    point.map(|offset| ResumePoint {
+                        offset,
+                        object: None,
+                    }),
+                ));
+            }
+            if page.has_text {
+                let end = page.end.max(CharOffset::new(page.start.get() + 1));
+                taken = taken.max(end);
+            } else {
+                blank = Some(page.start);
+            }
+        }
+    }
+    points
+}
+
 /// What the search for the page of a position needs to know of one page.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PageBounds {
@@ -540,13 +941,73 @@ pub(crate) struct PageBounds {
     pub(crate) has_text: bool,
 }
 
+impl PageBounds {
+    pub(crate) fn of(page: &Page) -> Self {
+        PageBounds {
+            chapter_index: page.chapter_index,
+            start: page.char_start,
+            end: page.char_end,
+            has_text: page.char_start < page.char_end || page.has_text(),
+        }
+    }
+}
+
+/// What [`BookPosition::page_among`] answers for each of `positions`, given as
+/// chapter and offset, with one pass over the pages. The pages may be in any
+/// order.
+pub(crate) fn pages_among(
+    positions: &[(usize, CharOffset)],
+    bounds: impl Iterator<Item = PageBounds>,
+) -> Vec<Option<usize>> {
+    let mut answers = vec![None; positions.len()];
+    let mut waiting: BTreeSet<(usize, CharOffset, usize)> = positions
+        .iter()
+        .enumerate()
+        .map(|(n, &(chapter, offset))| (chapter, offset, n))
+        .collect();
+    // The first page without text at a place, and for a chapter its last page
+    // and its last page with text.
+    let mut sitting: HashMap<(usize, CharOffset), usize> = HashMap::new();
+    let mut last: HashMap<usize, (usize, Option<usize>)> = HashMap::new();
+    for (i, page) in bounds.enumerate() {
+        let chapter = page.chapter_index;
+        let seen = last.entry(chapter).or_insert((i, None));
+        seen.0 = i;
+        if !page.has_text {
+            sitting.entry((chapter, page.start)).or_insert(i);
+            continue;
+        }
+        seen.1 = Some(i);
+        // Every position still waiting that is before the end of this page is
+        // on it, or before it.
+        let end = page.end.max(page.start + 1);
+        let before_end = (chapter, CharOffset::new(0), 0)..(chapter, end, 0);
+        let found: Vec<_> = waiting.range(before_end).copied().collect();
+        for key @ (_, offset, n) in found {
+            waiting.remove(&key);
+            answers[n] = if offset >= page.start {
+                Some(i)
+            } else {
+                Some(sitting.get(&(chapter, offset)).copied().unwrap_or(i))
+            };
+        }
+    }
+    for (chapter, offset, n) in waiting {
+        answers[n] = sitting
+            .get(&(chapter, offset))
+            .copied()
+            .or_else(|| last.get(&chapter).map(|&(any, text)| text.unwrap_or(any)));
+    }
+    answers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::display::Page;
 
     fn page(chapter_index: usize, start: usize, end: usize) -> Page {
-        let mut page = Page::new(100.0, 100.0);
+        let mut page = Page::new((100.0, 100.0));
         page.chapter_index = chapter_index;
         page.char_start = CharOffset::new(start);
         page.char_end = CharOffset::new(end);
@@ -579,10 +1040,6 @@ mod tests {
         assert_eq!(at, top);
         assert_eq!(CharOffset::new(3).distance(CharOffset::new(9)), 0);
         assert_eq!(top.distance(CharOffset::new(0)), usize::MAX);
-        assert_eq!(
-            Utf16Offset::new(usize::MAX) + 1,
-            Utf16Offset::new(usize::MAX)
-        );
     }
 
     #[test]
@@ -649,15 +1106,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn utf16_offsets_behave_the_same_but_are_a_separate_type() {
-        let a = Utf16Offset::new(7);
-        assert_eq!((a + 1).get(), 8);
-        assert_eq!(Utf16Offset::new(9).distance(a), 2);
-        assert_eq!(a.saturating_sub(10), Utf16Offset::new(0));
-        assert_eq!(a.to_string(), "7");
     }
 
     #[test]

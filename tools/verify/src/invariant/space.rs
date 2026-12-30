@@ -14,9 +14,7 @@ use super::xml::{tokens, Kind, Token};
 use super::*;
 
 /// 中の空白が折りたたまれない（か、別の決まりがある）要素。
-const KEPT: &[&str] = &[
-    "pre", "textarea", "ruby", "rp", "rt", "script", "style", "math", "svg",
-];
+const KEPT: &[&str] = &["pre", "textarea", "script", "style", "math", "svg"];
 
 /// 前と後に空白を足すブロックの要素。表の中の境目は、下の組の検査で見る。
 const BLOCKS: &[&str] = &[
@@ -140,23 +138,12 @@ fn collapsible_whitespace_reads_as_one_space() {
     check(&Whitespace, &[]);
 }
 
-/// 表の升目の間の空白が次の升目に混ざり、升目の末の空白が列の幅に数えられる。
-fn moves_the_columns(d: &Difference) -> bool {
-    d.kind == super::observe::Kind::Pages
-}
-
 #[test]
 fn whitespace_around_table_cells_changes_nothing() {
     let pair = |to: &str| {
         let table = |cells: &str| super::tests::book(&format!("<table><tr>{cells}</tr></table>"));
         (table("<td>abc名前</td><td>word</td>"), table(to))
     };
-    let known = [Known {
-        transform: "whitespace-in-table",
-        books: &["one"],
-        matches: moves_the_columns,
-        reason: "升目の前後の空白が列の幅に入る",
-    }];
     for to in [
         "<td>abc名前</td>\n    <td>word</td>",
         "<td>abc名前 </td><td>word</td>",
@@ -166,7 +153,7 @@ fn whitespace_around_table_cells_changes_nothing() {
                 "whitespace-in-table",
                 &[pair(to)],
                 Compare::NoPositions,
-                &known
+                &[]
             ),
             Ok(()),
             "{to:?}"

@@ -1,0 +1,16 @@
+{
+  "notes": [
+    {
+      "kind": "footnote",
+      "id": "n1",
+      "range": {
+        "chapter": 0,
+        "start": 8,
+        "end": 12
+      },
+      "text": "注の文",
+      "truncated": false
+    }
+  ],
+  "truncated": false
+}

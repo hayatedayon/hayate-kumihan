@@ -195,7 +195,16 @@ pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>> {
     bytes
         .try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))
         .map_err(|_| Error::limit_exceeded("file size"))?;
-    Stoppable(file).read_to_end(&mut bytes)?;
+    // `Stoppable` を通して読むと、標準ライブラリが読む先を先に 0 で埋めるので、
+    // ファイルから `STEP` ずつ直に読む。
+    loop {
+        if is_cancelled() {
+            return Err(std::io::Error::other("the opening was cancelled").into());
+        }
+        if (&file).take(STEP as u64).read_to_end(&mut bytes)? == 0 {
+            break;
+        }
+    }
     Ok(bytes)
 }
 

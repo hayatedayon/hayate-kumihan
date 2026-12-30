@@ -114,6 +114,16 @@ The secret scan and the workflow lint use the same tools as CI, installed from t
 
 `tools/verify/baseline/` holds a page-by-page summary of the display lists of the synthetic books, typeset with the test font only. `cargo test -p hayate-kumihan-verify` compares the current typesetting with this summary and fails with the differing pages and items (it is also part of `cargo test --workspace`). When you change typesetting on purpose, rewrite the values with `cargo run -p hayate-kumihan-verify -- baseline update` and include the difference in the same pull request. Each item is one line of text, so a reviewer can read whether only the pages and items you meant to change have changed.
 
+`cargo test -p hayate-kumihan-verify` は、合成の本と乱数で作った章を、意味を変えずに書き換えても組版が変わらないことも確かめます。
+違いが出ると、要らない要素を削った書き換え前後の本を、一時フォルダの `kumihan-invariant`（環境変数 `VERIFY_INVARIANT_OUT` で変更）に書き出します。
+この検査は CI では Linux の Test (Rust 1.96) で動き、落ちたときは同じ例がジョブの成果物 `kumihan-invariant` に残ります。
+意図して残す違いは、`tools/verify/src/invariant/` の表（`Known`）に理由と一緒に書き、直したらその行を消します。
+
+`cargo test -p hayate-kumihan-verify` also rewrites the synthetic books and random chapters in ways that do not change their meaning, and checks that the typesetting stays the same.
+When it differs, the check writes the books before and after the rewrite, with unneeded elements removed, to `kumihan-invariant` in the temporary directory (set `VERIFY_INVARIANT_OUT` to change it).
+CI runs this check on Linux in Test (Rust 1.96), and a failed run keeps the same examples as the job artifact `kumihan-invariant`.
+A difference you keep on purpose goes into the `Known` table under `tools/verify/src/invariant/` with its reason; remove the row once it is fixed.
+
 合成の本は `tools/verify/src/synth.rs` が作り、`cargo run -p hayate-kumihan-verify -- synth <フォルダ>` で EPUB に書き出して、`hayate-kumihan-cli` で見られます。
 本に字を足したときは、`cargo run -p hayate-kumihan-verify -- missing-chars` でテスト用の字体に無い字がないかを確かめます。
 

@@ -3,9 +3,12 @@
 //! 行ごとの並びは `rtl_order.rs` が確かめる。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod rtl_books;
 
-use hayate_kumihan::{formats::Format, DisplayItem, Engine, LayoutSettings, WritingMode};
+use hayate_kumihan::LayoutWarningKind;
+use hayate_kumihan::{formats::Format, Engine, LayoutSettings, WritingMode};
 
 fn settings(width: f32, vertical: bool) -> LayoutSettings {
     let mut s = LayoutSettings::default();
@@ -36,13 +39,16 @@ fn every_rtl_book_opens_and_lays_out_without_panicking() {
             let book = hayate_kumihan::OpenOptions::default()
                 .open_bytes(&rtl.epub, Format::Epub)
                 .unwrap_or_else(|e| panic!("{}: open: {e}", rtl.name));
-            assert_eq!(book.chapters.len(), 1, "{}", rtl.name);
+            assert_eq!(book.chapters().len(), 1, "{}", rtl.name);
             let laid = engine
                 .session(book)
                 .and_then(|mut session| session.layout(&settings(width, vertical)))
                 .unwrap_or_else(|e| panic!("{}: layout at {width}: {e}", rtl.name));
+            // テスト用の字体に無い字がある本は、その知らせだけは出る。
             assert!(
-                laid.warnings.is_empty(),
+                laid.warnings
+                    .iter()
+                    .all(|w| w.kind == LayoutWarningKind::GlyphsMissing),
                 "{}: {:?}",
                 rtl.name,
                 laid.warnings
@@ -51,8 +57,8 @@ fn every_rtl_book_opens_and_lays_out_without_panicking() {
             let glyphs = laid
                 .pages
                 .iter()
-                .flat_map(|page| page.items())
-                .filter(|item| matches!(item, DisplayItem::Glyph(_)))
+                .flat_map(flat)
+                .filter(|item| matches!(item, Flat::Glyph(_)))
                 .count();
             assert!(glyphs > 0, "{}: no text was placed", rtl.name);
         }

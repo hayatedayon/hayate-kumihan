@@ -225,7 +225,7 @@ impl<'a> RubyEnds<'a> {
                 let closing = tag.starts_with('/');
                 let self_closing = tag.ends_with('/');
                 let name = tag_local_name(tag);
-                if SKIP_TAGS.contains(&name.as_str()) {
+                if SKIP_TAGS.contains(&&*name) {
                     if closing {
                         skip_depth = skip_depth.saturating_sub(1);
                     } else if !self_closing {

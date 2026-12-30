@@ -2,14 +2,16 @@
 //! fixed-layout image pages.
 
 use crate::book::BookParts;
+use crate::book::RenditionSpread;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::book::*;
 use crate::formats::{is_image_name, MAX_IMAGE_BYTES};
-use crate::html::decode_entities;
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
+use crate::xml_text::XmlText;
 
 /// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
 /// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
@@ -87,6 +89,56 @@ pub(crate) struct ComicFacts {
     pub(crate) metadata: Metadata,
 }
 
+/// `Year`・`Month`・`Day` を、ある所まで `YYYY`・`YYYY-MM`・`YYYY-MM-DD` にする。暦に無い
+/// 月と日は落とす。年が 4 桁の数でなければ、書いてあるとおりの年だけを返す。
+fn comic_date(year: String, month: Option<&str>, day: Option<&str>) -> String {
+    let number = |text: &str| {
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse().ok())?
+    };
+    let Some(of_year) = number(&year).filter(|_| year.len() == 4) else {
+        return year;
+    };
+    let of_year: u32 = of_year;
+    let Some(month) = month.and_then(number).filter(|m| (1..=12).contains(m)) else {
+        return year;
+    };
+    let leap = of_year % 4 == 0 && (of_year % 100 != 0 || of_year % 400 == 0);
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    match day.and_then(number).filter(|d| (1..=last).contains(d)) {
+        Some(day) => format!("{year}-{month:02}-{day:02}"),
+        None => format!("{year}-{month:02}"),
+    }
+}
+
+/// `ComicInfo.xml` の、値を読む要素。
+const COMIC_INFO_FIELDS: [&str; 18] = [
+    "Title",
+    "Series",
+    "Number",
+    "Manga",
+    "Writer",
+    "Penciller",
+    "Inker",
+    "Colorist",
+    "Letterer",
+    "CoverArtist",
+    "Editor",
+    "LanguageISO",
+    "Publisher",
+    "Summary",
+    "Year",
+    "Month",
+    "Day",
+    "Genre",
+];
+
 /// The facts of a comic, from its `ComicInfo.xml` when it has one. `path`
 /// names the book when that gives no title.
 pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
@@ -101,20 +153,37 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
     if let Some(info) = comic_info {
         let mut reader = quick_xml::Reader::from_str(info);
         let mut capture: Option<String> = None;
+        let mut xml = XmlText::default();
+        let mut text = String::new();
         let mut series = String::new();
         let mut number = String::new();
         let mut info_title = String::new();
+        let [mut year, mut month, mut day] = [const { None::<String> }; 3];
         loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) => {
-                    capture = Some(e.name().as_ref().to_string());
-                }
-                Ok(quick_xml::events::Event::Text(t)) => {
-                    let value = decode_entities(&t).trim().to_string();
-                    if value.is_empty() {
-                        continue;
+            let event = reader.read_event().unwrap_or(quick_xml::events::Event::Eof);
+            let closes = match &event {
+                quick_xml::events::Event::Start(e) => {
+                    let name = e.name();
+                    if COMIC_INFO_FIELDS.contains(&name.as_ref()) {
+                        capture = Some(name.as_ref().to_string());
+                        text.clear();
                     }
-                    match capture.as_deref() {
+                    false
+                }
+                quick_xml::events::Event::End(e) => capture.as_deref() == Some(e.name().as_ref()),
+                quick_xml::events::Event::Eof => true,
+                // 値を読んでいない間の字は写さない。文書型宣言の実体は、いつでも覚える。
+                other => {
+                    if capture.is_some() || matches!(other, quick_xml::events::Event::DocType(_)) {
+                        xml.push(&mut text, other);
+                    }
+                    false
+                }
+            };
+            if let Some(field) = capture.take_if(|_| closes) {
+                let value = text.trim().to_string();
+                if !value.is_empty() {
+                    match Some(field.as_str()) {
                         Some("Title") if info_title.is_empty() => info_title = value,
                         Some("Series") if series.is_empty() => series = value,
                         Some("Number") if number.is_empty() => number = value,
@@ -128,7 +197,7 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
                             for name in value.split(',') {
                                 let name = name.trim();
                                 if !name.is_empty()
-                                    && metadata.creators.len() < 256
+                                    && metadata.creators.len() <= crate::book::MAX_METADATA_VALUES
                                     && !metadata.creators.iter().any(|c| c == name)
                                 {
                                     metadata.creators.push(name.to_string());
@@ -144,11 +213,15 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
                         Some("Summary") if metadata.description.is_none() => {
                             metadata.description = Some(value)
                         }
-                        Some("Year") if metadata.date.is_none() => metadata.date = Some(value),
+                        Some("Year") if year.is_none() => year = Some(value),
+                        Some("Month") if month.is_none() => month = Some(value),
+                        Some("Day") if day.is_none() => day = Some(value),
                         Some("Genre") => {
                             for genre in value.split(',') {
                                 let genre = genre.trim();
-                                if !genre.is_empty() && metadata.subjects.len() < 256 {
+                                if !genre.is_empty()
+                                    && metadata.subjects.len() <= crate::book::MAX_METADATA_VALUES
+                                {
                                     metadata.subjects.push(genre.to_string());
                                 }
                             }
@@ -156,10 +229,12 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
                         _ => {}
                     }
                 }
-                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-                _ => {}
+            }
+            if matches!(event, quick_xml::events::Event::Eof) {
+                break;
             }
         }
+        metadata.date = year.map(|year| comic_date(year, month.as_deref(), day.as_deref()));
         if !info_title.is_empty() {
             title = info_title;
         } else if !series.is_empty() {
@@ -191,7 +266,7 @@ pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
 pub(crate) fn comic_book(
     path: &Path,
     media_type: &str,
-    mut entries: Vec<(String, Vec<u8>)>,
+    mut entries: Vec<(String, Arc<[u8]>)>,
     comic_info: Option<String>,
     warnings: Warnings,
 ) -> Result<BookParts> {
@@ -210,7 +285,7 @@ pub(crate) fn comic_book(
         metadata,
     } = comic_facts(path, comic_info.as_deref());
 
-    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
     let mut total_image_bytes = 0usize;
     let mut pages: Vec<FixedLayoutPage> = Vec::new();
     for (index, (name, bytes)) in entries.into_iter().enumerate() {
@@ -228,6 +303,9 @@ pub(crate) fn comic_book(
         let page_media_type = guess_image_media_type(&name, &bytes);
         images.insert(name.clone(), bytes);
         pages.push(FixedLayoutPage {
+            has_more_than_image: false,
+            reflowable: false,
+            stretched: Default::default(),
             spine_index: index,
             chapter_index: None,
             href: name.clone(),
@@ -242,6 +320,7 @@ pub(crate) fn comic_book(
                 height,
             }),
             page_spread: None,
+            text_map: None,
         });
     }
     if pages.is_empty() {
@@ -260,12 +339,12 @@ pub(crate) fn comic_book(
         } else {
             PageProgressionDirection::Ltr
         },
-        images: shared_images(images),
+        images,
         cover,
         fixed_layout: true,
         rendition: Rendition {
             layout: Some("pre-paginated".to_string()),
-            spread: Some("auto".to_string()),
+            spread: Some(RenditionSpread::Auto),
             ..Rendition::default()
         },
         fixed_layout_pages: pages,
@@ -300,10 +379,11 @@ pub(crate) fn open_cbz(path: &Path, max_image_bytes: usize) -> Result<BookParts>
 /// [`open_cbz`] for any archive that can be read and sought. `path` only
 /// names the book (its title) when the comic has no title of its own.
 pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
-    source: R,
+    mut source: R,
     path: &Path,
     max_image_bytes: usize,
 ) -> Result<BookParts> {
+    let holds = source.seek(std::io::SeekFrom::End(0))?;
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -327,7 +407,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
             if names.len() >= MAX_SPINE_ITEMS {
                 return Err(Error::limit_exceeded("comic page count"));
             }
-            // `read_resource` が読まない大きすぎる項目は、合計に入れない。
+            // `read_resource_shared` が読まない大きすぎる項目は、合計に入れない。
             if entry.size() <= MAX_RESOURCE_BYTES {
                 declared_total = declared_total.saturating_add(entry.size());
             }
@@ -340,7 +420,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
         }
     }
     let comic_info = comic_info.and_then(|name| {
-        let info = read_entry(&mut zip, &name).ok();
+        let info = read_xml_entry(&mut zip, &name).ok();
         if info.is_none() {
             warnings.push(unread_kind(&mut zip, &name, MAX_ENTRY_BYTES), Some(&name));
         }
@@ -349,8 +429,10 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
     let mut entries = Vec::new();
     // 申告を信用しないので、実際に読んだ量でも合計を数え、超えたらその場でやめる。
     let mut total = 0usize;
+    // 項目が言う大きさを先に取る量の残り。
+    let mut reserve = max_image_bytes as u64;
     for name in names {
-        if let Some(bytes) = read_resource(&mut zip, &name) {
+        if let Some(bytes) = read_resource_shared(&mut zip, &name, holds, &mut reserve) {
             total = total.saturating_add(bytes.len());
             if total > max_image_bytes {
                 return Err(Error::limit_exceeded("total image bytes"));
@@ -412,7 +494,7 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
         sevenz_rust2::Error::MaxMemLimited { .. } => Error::limit_exceeded("cb7 decoder memory"),
         _ => Error::unsupported("cb7 archive"),
     })?;
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut entries: Vec<(String, Arc<[u8]>)> = Vec::new();
     let mut comic_info: Option<String> = None;
     let mut total = 0usize;
     let mut count = 0usize;
@@ -464,7 +546,7 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
         if is_info {
             comic_info = Some(String::from_utf8_lossy(&bytes).into_owned());
         } else {
-            entries.push((name, bytes));
+            entries.push((name, bytes.into()));
         }
         Ok(true)
     });
@@ -523,7 +605,7 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
     } else {
         bytes
     };
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut entries: Vec<(String, Arc<[u8]>)> = Vec::new();
     let mut comic_info: Option<String> = None;
     let mut total = 0usize;
     let mut count = 0usize;
@@ -635,7 +717,7 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
                     if total > MAX_TOTAL_IMAGE_BYTES {
                         return Err(Error::limit_exceeded("total image bytes"));
                     }
-                    entries.push((name, body.to_vec()));
+                    entries.push((name, body.into()));
                 } else if wanted && is_unread_picture(&name) {
                     warnings.push(BookWarningKind::ResourceUnsupported, Some(&name));
                 }

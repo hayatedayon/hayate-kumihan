@@ -18,7 +18,7 @@ pub(crate) use crate::aozora::open_aozora;
 #[cfg(feature = "aozora")]
 pub(crate) use crate::aozora::parse_aozora_text;
 use crate::book::{
-    Book, BookParts, BookWarningKind, Chapter, Error, Metadata, OpenOptions,
+    Book, BookParts, BookWarningKind, ChapterPart, Error, Metadata, OpenOptions,
     PageProgressionDirection, Result, TocEntry, Warnings,
 };
 #[cfg(feature = "comic")]
@@ -28,7 +28,7 @@ pub(crate) use crate::comic::parse_cbt_book;
 #[cfg(feature = "documents")]
 pub(crate) use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
 #[cfg(feature = "epub")]
-pub use crate::epub::list_renditions;
+pub use crate::epub::list_epub_renditions;
 #[cfg(feature = "epub")]
 pub(crate) use crate::epub::open_epub_bytes;
 #[cfg(feature = "kfx")]
@@ -152,12 +152,16 @@ impl KfxHeader {
     }
 }
 
-/// 先頭の並びが KFX の入れ物の頭か。`CONT` は英単語の始まりでもあるので、版と、頭が指す範囲まで見る。
-/// ファイルの全部は無いことがあるので、範囲は大きさの上限と比べる。版は、読み手は使わないが、
-/// ここでは知っている 1 と 2 だけを当てる。
-fn sniff_kfx(bytes: &[u8]) -> bool {
+/// 先頭の並びが、大きさ `total` の KFX の入れ物の頭か。`CONT` は英単語の始まりでもあるので、版と、
+/// 頭が指す範囲まで見る。版は、読み手は使わないが、ここでは知っている 1 と 2 だけを当てる。
+fn is_kfx_header(bytes: &[u8], total: u64) -> bool {
     KfxHeader::read(bytes)
-        .is_some_and(|header| matches!(header.version, 1 | 2) && header.fits(MAX_KFX_BYTES))
+        .is_some_and(|header| matches!(header.version, 1 | 2) && header.fits(total))
+}
+
+/// [`is_kfx_header`]。ファイルの全部は無いことがあるので、範囲は大きさの上限と比べる。
+fn sniff_kfx(bytes: &[u8]) -> bool {
+    is_kfx_header(bytes, MAX_KFX_BYTES)
 }
 
 /// 文字で書く形式（HTML・FB2・MHTML）を、始まりの部分から見分ける。
@@ -186,6 +190,11 @@ fn sniff_markup(head: &[u8]) -> Option<Format> {
 /// finds it from the start of the file ([`Format::sniff`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum Format {
     /// EPUB (a zip with `META-INF/container.xml`).
     Epub,
@@ -235,9 +244,9 @@ pub enum Format {
     Odt,
     /// XML Paper Specification (`.xps`, `.oxps`).
     Xps,
-    /// A plain `.zip`: an EPUB, Aozora text with illustrations, comic
-    /// pages or one text file. Which one it is, is decided when the file is
-    /// opened.
+    /// A ZIP: an EPUB, DOCX, XPS, ODT, a Web Publication, a KFX package,
+    /// FBZ, Aozora text with illustrations, comic pages or one text file.
+    /// Which one it is, is decided by the entries when the file is opened.
     Zip,
 }
 
@@ -281,11 +290,10 @@ impl Format {
     ///
     /// A ZIP is not looked into: one that begins with the `mimetype` entry of
     /// EPUB or OpenDocument is told apart, and every other ZIP is
-    /// [`Format::Zip`]. Opening as [`Format::Zip`] reads an EPUB, comic pages,
-    /// Aozora text with its illustrations, or one text file. It does not read
-    /// DOCX, XPS, FBZ, a Web Publication or a KFX package, though they are
-    /// answered `Zip` too (opening fails, or takes the pictures inside for
-    /// comic pages): name their format yourself.
+    /// [`Format::Zip`]. Opening as [`Format::Zip`] looks at the names of the
+    /// entries and reads an EPUB, DOCX, XPS, ODT, a Web Publication, a KFX
+    /// package, FBZ, comic pages, Aozora text with its illustrations, or one
+    /// text file.
     ///
     /// ```
     /// use hayate_kumihan::Format;
@@ -438,8 +446,11 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
     crate::cancel::scope(options.cancel_token.as_ref(), || {
+        let stamp = crate::resource::Stamp::before(path, format);
         let parts = open_path_as(path, format, options)?;
-        within_limits(with_format(parts, format).into_book(), options)
+        let mut book = within_limits(with_format(parts, format).into_book(), options)?;
+        crate::resource::keep_path(&mut book, path, stamp);
+        Ok(book)
     })
 }
 
@@ -447,6 +458,10 @@ pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> R
 /// fixed limits, and some stop early at the asked ones; this holds every format
 /// to what was asked.
 fn within_limits(mut book: Book, options: &OpenOptions) -> Result<Book> {
+    let font_limit = options.font_byte_limit();
+    if font_limit != crate::book::MAX_TOTAL_FONT_BYTES {
+        book.inner_mut().font_byte_limit = Some(font_limit);
+    }
     let comic = matches!(book.format, Some(Format::Cbz | Format::Cb7 | Format::Cbt));
     let chapters = if comic {
         book.fixed_layout_pages.len()
@@ -483,14 +498,15 @@ fn drop_fonts_past_limit(book: &mut Book, options: &OpenOptions) {
     if book.fonts.values().map(|bytes| bytes.len()).sum::<usize>() <= limit {
         return;
     }
-    let mut names: Vec<String> = book.fonts.keys().cloned().collect();
+    let inner = book.inner_mut();
+    let mut names: Vec<String> = inner.fonts.keys().cloned().collect();
     names.sort();
-    let mut warnings = Warnings(std::mem::take(&mut book.warnings));
+    let mut warnings = Warnings(std::mem::take(&mut inner.warnings));
     let mut total = 0usize;
     for name in names {
-        let len = book.fonts.get(&name).map_or(0, |bytes| bytes.len());
+        let len = inner.fonts.get(&name).map_or(0, |bytes| bytes.len());
         if total + len > limit {
-            book.fonts.remove(&name);
+            inner.fonts.remove(&name);
             warnings.push(
                 BookWarningKind::LimitReached(crate::Limit::FontBytes),
                 Some(&name),
@@ -499,7 +515,7 @@ fn drop_fonts_past_limit(book: &mut Book, options: &OpenOptions) {
             total += len;
         }
     }
-    book.warnings = warnings.0;
+    inner.warnings = warnings.0;
 }
 
 /// `html` as a book, for [`Book::from_html`].
@@ -531,6 +547,12 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
                 ArchiveKind::Epub => crate::epub::open_epub_path(path, options),
                 #[cfg(not(feature = "epub"))]
                 ArchiveKind::Epub => Err(stub::disabled!("epub")),
+                ArchiveKind::Packaged(format) => match not_built(format) {
+                    Some(error) => Err(error),
+                    None => {
+                        open_path_as(path, format, options).map(|book| with_format(book, format))
+                    }
+                },
                 ArchiveKind::Zip(kind) => {
                     open_zip_kind(path, zip, kind, options.image_byte_limit())
                 }
@@ -559,7 +581,7 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
         #[cfg(not(feature = "mobi"))]
         Format::Mobi => Err(stub::disabled!("mobi")),
         #[cfg(feature = "kfx")]
-        Format::Kfx => open_kfx(path),
+        Format::Kfx => open_kfx(path, !options.skip_page_text_positions),
         #[cfg(not(feature = "kfx"))]
         Format::Kfx => Err(stub::disabled!("kfx")),
         #[cfg(feature = "mobi")]
@@ -567,7 +589,11 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
         #[cfg(not(feature = "mobi"))]
         Format::Pdb => Err(stub::disabled!("mobi")),
         #[cfg(feature = "pdf")]
-        Format::Pdf => open_pdf(path, options.password.as_deref()),
+        Format::Pdf => open_pdf(
+            path,
+            options.password.as_deref(),
+            !options.skip_page_text_positions,
+        ),
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),
         #[cfg(feature = "comic")]
@@ -620,7 +646,10 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
 pub(crate) fn open_bytes_with(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
     crate::cancel::scope(options.cancel_token.as_ref(), || {
         let parts = open_bytes_as(bytes, format, options)?;
-        within_limits(with_format(parts, format).into_book(), options)
+        let media = parts.media;
+        let mut book = within_limits(with_format(parts, format).into_book(), options)?;
+        crate::resource::keep_bytes(&mut book, bytes, media)?;
+        Ok(book)
     })
 }
 
@@ -638,11 +667,11 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
         reader.seek(SeekFrom::Start(0))?;
         let book = match format {
             #[cfg(feature = "epub")]
-            Format::Epub => crate::cancel::watched(reader, |reader| {
+            Format::Epub => crate::cancel::watched(&mut reader, |reader| {
                 crate::epub::open_epub_archive(reader, options)
             })?,
             #[cfg(feature = "comic")]
-            Format::Cbz => crate::cancel::watched(reader, |reader| {
+            Format::Cbz => crate::cancel::watched(&mut reader, |reader| {
                 crate::comic::open_cbz_reader(
                     reader,
                     Path::new(NO_TITLE),
@@ -650,7 +679,7 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
                 )
             })?,
             #[cfg(feature = "cb7")]
-            Format::Cb7 => crate::cancel::watched(reader, |reader| {
+            Format::Cb7 => crate::cancel::watched(&mut reader, |reader| {
                 crate::comic::open_cb7_reader(reader, Path::new(NO_TITLE))
             })?,
             // A format that is not built is refused before anything is read.
@@ -658,7 +687,7 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
             _ => {
                 let cap = crate::info::reader_cap(format);
                 let mut bytes = Vec::new();
-                crate::cancel::Stoppable(reader)
+                crate::cancel::Stoppable(&mut reader)
                     .take(cap + 1)
                     .read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > cap {
@@ -667,7 +696,10 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
                 open_bytes_as(&bytes, format, options)?
             }
         };
-        within_limits(with_format(book, format).into_book(), options)
+        let media = book.media;
+        let mut book = within_limits(with_format(book, format).into_book(), options)?;
+        crate::resource::keep_reader(&mut book, reader, media);
+        Ok(book)
     })
 }
 
@@ -722,7 +754,7 @@ fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<
         #[cfg(not(feature = "mobi"))]
         Format::Mobi => Err(stub::disabled!("mobi")),
         #[cfg(feature = "kfx")]
-        Format::Kfx => parse_kfx_book(bytes),
+        Format::Kfx => parse_kfx_book(bytes, !options.skip_page_text_positions),
         #[cfg(not(feature = "kfx"))]
         Format::Kfx => Err(stub::disabled!("kfx")),
         #[cfg(feature = "mobi")]
@@ -739,7 +771,12 @@ fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<
             if bytes.len() as u64 > crate::pdf::MAX_PDF_BYTES {
                 return Err(Error::limit_exceeded("pdf file bytes"));
             }
-            parse_pdf_book(bytes, Path::new(""), options.password.as_deref())
+            parse_pdf_book(
+                bytes,
+                Path::new(""),
+                options.password.as_deref(),
+                !options.skip_page_text_positions,
+            )
         }
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),
@@ -837,13 +874,20 @@ mod tests;
 pub(crate) mod web_archive;
 #[cfg(feature = "web")]
 mod webpub;
+#[cfg(feature = "web")]
+pub(crate) use webpub::resource_facts as webpub_resource_facts;
 #[cfg(feature = "aozora")]
 mod zip_book;
 
+pub(crate) use self::common::chapter;
 #[cfg(test)]
 pub(crate) use self::common::percent_decode;
+#[cfg(feature = "kfx")]
+pub(crate) use self::common::push_escaped;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 pub(crate) use self::common::{decode_entities, escape_html, heading_toc, is_image_name};
+#[cfg(feature = "epub")]
+pub(crate) use self::common::{is_picture_media, picture_xhtml};
 #[cfg(feature = "mobi")]
 use self::ereader::*;
 #[cfg(feature = "fb2")]
@@ -865,7 +909,7 @@ pub(crate) use self::palmdoc::open_pdb;
 #[cfg(feature = "mobi")]
 pub(crate) use self::palmdoc::parse_pdb_book;
 pub(crate) use self::single_html::parse_html_book;
-pub(crate) use self::single_html::{html_book, text_book};
+pub(crate) use self::single_html::{html_book, text_book, text_xhtml};
 #[allow(unused_imports)]
 pub use self::stub::*;
 #[cfg(feature = "aozora")]
@@ -873,7 +917,7 @@ pub(crate) use self::zip_book::open_zip_book;
 #[cfg(all(test, feature = "aozora"))]
 use self::zip_book::*;
 #[cfg(feature = "aozora")]
-pub(crate) use self::zip_book::{classify_archive, open_zip_kind, ArchiveKind, ZipKind};
+pub(crate) use self::zip_book::{classify_archive, not_built, open_zip_kind, ArchiveKind, ZipKind};
 #[cfg(feature = "markup")]
 pub(crate) use self::{markdown::open_markdown, markup::open_markup};
 #[cfg(feature = "web")]

@@ -1,10 +1,18 @@
 //! タグ・属性・コメント・実体参照を文字の並びから読む。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::*;
 
 pub(crate) fn decode_entities(s: &str) -> String {
+    decode_entities_with(s, |_| None)
+}
+
+/// [`decode_entities`] で解けない名前は `named` で引く。解くのは 1 回だけなので、`&amp;hellip;` は
+/// `&hellip;` の字になる。
+pub(crate) fn decode_entities_with(s: &str, named: fn(&str) -> Option<&'static str>) -> String {
     // Only the five predefined entities and numeric references
     // are expanded; unknown entities (including any defined by a
     // DOCTYPE internal subset) stay literal, so entity-expansion
@@ -41,7 +49,7 @@ pub(crate) fn decode_entities(s: &str) -> String {
                     .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()));
                 match code.and_then(char::from_u32) {
                     Some(c) => out.push(c),
-                    None => out.push_str(&tail[..=end]),
+                    None => out.push_str(named(entity).unwrap_or(&tail[..=end])),
                 }
             }
         }
@@ -196,11 +204,45 @@ impl<'a> Iterator for Attrs<'a> {
 
 /// [`Attrs`] が返した値を、上限の長さに切って、実体参照を 1 回だけ戻す。実体参照が無ければ借りる。
 pub(crate) fn attr_value(raw: &str) -> Cow<'_, str> {
-    let raw = &raw[..raw.floor_char_boundary(MAX_ATTR_VALUE_BYTES)];
+    value_within(raw, MAX_ATTR_VALUE_BYTES)
+}
+
+/// [`attr_value`] の、上限を指定する形。
+pub(crate) fn value_within(raw: &str, limit: usize) -> Cow<'_, str> {
+    let raw = match raw.len() {
+        len if len <= limit => raw,
+        _ => &raw[..raw.floor_char_boundary(limit)],
+    };
     if raw.contains('&') {
         Cow::Owned(decode_entities(raw))
     } else {
         Cow::Borrowed(raw)
+    }
+}
+
+/// `name` の値を行き先として引くときの上限。行き先でない属性は [`MAX_ATTR_VALUE_BYTES`]。
+fn value_limit(name: &str) -> usize {
+    let destination = ["src", "srcset", "href", "xlink:href", "poster", "data-src"]
+        .into_iter()
+        .any(|other| name.eq_ignore_ascii_case(other));
+    if destination {
+        MAX_DESTINATION_VALUE_BYTES
+    } else {
+        MAX_ATTR_VALUE_BYTES
+    }
+}
+
+/// 絵と媒体の行き先の値を引くときの上限。`data:` の URL と、後ろの候補が `data:` でもよい
+/// `srcset` は、中身を書けるだけ長く読む。
+fn media_limit(name: &str, raw: &str) -> usize {
+    let data = raw
+        .trim_start()
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("data:"));
+    if data || name.eq_ignore_ascii_case("srcset") {
+        MAX_DATA_URL_VALUE_BYTES
+    } else {
+        MAX_DESTINATION_VALUE_BYTES
     }
 }
 
@@ -211,7 +253,14 @@ pub(crate) fn attr_value(raw: &str) -> Cow<'_, str> {
 pub(crate) fn tag_attr<'a>(tag: &'a str, name: &str) -> Option<Cow<'a, str>> {
     attributes(tag)
         .find(|a| a.usable && a.name.eq_ignore_ascii_case(name))
-        .map(|a| attr_value(a.value))
+        .map(|a| value_within(a.value, value_limit(name)))
+}
+
+/// [`tag_attr`] の、絵と媒体の行き先（`src`・`srcset`・`poster` など）を読む形。
+pub(crate) fn media_attr<'a>(tag: &'a str, name: &str) -> Option<Cow<'a, str>> {
+    attributes(tag)
+        .find(|a| a.usable && a.name.eq_ignore_ascii_case(name))
+        .map(|a| value_within(a.value, media_limit(name, a.value)))
 }
 
 /// 本文の要素が読む属性を、タグを 1 回だけ読んで集めたもの。値は戻す前の字。
@@ -267,8 +316,18 @@ impl<'a> ElemAttrs<'a> {
         self.id.or(self.xml_id).map(attr_value)
     }
 
-    pub(super) fn style(&self) -> Option<String> {
-        self.style.map(|v| attr_value(v).into_owned())
+    /// `style` の値。上限より長ければ、`url(data:…)` を名前に置き換えてから切る。置き換えた URL は
+    /// `named` に足す。
+    pub(super) fn style(&self, named: &mut HashMap<String, Arc<str>>) -> Option<String> {
+        let raw = self.style?;
+        if raw.len() <= MAX_DESTINATION_VALUE_BYTES {
+            return Some(value_within(raw, MAX_DESTINATION_VALUE_BYTES).into_owned());
+        }
+        let full = value_within(raw, MAX_DATA_URL_VALUE_BYTES);
+        let mut value =
+            crate::css::name_data_urls(&full, named).unwrap_or_else(|| full.into_owned());
+        value.truncate(value.floor_char_boundary(MAX_DESTINATION_VALUE_BYTES));
+        Some(value)
     }
 
     pub(super) fn epub_type(&self) -> Option<Cow<'a, str>> {
@@ -279,24 +338,22 @@ impl<'a> ElemAttrs<'a> {
     pub(super) fn href(&self) -> Option<String> {
         self.href
             .or(self.xlink_href)
-            .map(|v| attr_value(v).into_owned())
+            .map(|v| value_within(v, MAX_DESTINATION_VALUE_BYTES).into_owned())
     }
 
     pub(super) fn colspan(&self) -> usize {
-        span_value(self.colspan)
+        span_value(self.colspan).map_or(1, |n| n.clamp(1, 64))
     }
 
+    /// 0 は行の集まりの終わりまで。上限は HTML の決まりの 65,534。覆う行は、表にある行で切る。
     pub(super) fn rowspan(&self) -> usize {
-        span_value(self.rowspan)
+        span_value(self.rowspan).map_or(1, |n| n.min(65_534))
     }
 }
 
-/// Parse a `colspan`/`rowspan` value (1 when absent/invalid).
-fn span_value(raw: Option<&str>) -> usize {
-    raw.and_then(|v| attr_value(v).trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(1)
-        .min(64)
+/// Parse a `colspan`/`rowspan` value (`None` when absent/invalid).
+fn span_value(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| attr_value(v).trim().parse().ok())
 }
 
 /// タグの中身の先頭の名前（接頭辞を含む。閉じタグの `/` は飛ばす）。大文字・小文字はそのまま。
@@ -319,23 +376,28 @@ pub(super) fn local_name_slice(tag: &str) -> &str {
 
 /// Split a raw tag body into (prefix, local name), lowercased.
 /// `epub:switch` -> (`Some("epub")`, `"switch"`); hyphenated
-/// custom-element names keep their hyphens.
-pub(crate) fn tag_qname(tag: &str) -> (Option<String>, String) {
-    let qname: String = tag
-        .trim_start_matches('/')
-        .chars()
-        .take_while(|&c| is_name_char(c))
-        .collect::<String>()
-        .to_ascii_lowercase();
+/// custom-element names keep their hyphens. 大文字が無ければ `tag` の一部を借りて返し、
+/// 文字列を作らない。
+pub(crate) fn tag_qname(tag: &str) -> (Option<Cow<'_, str>>, Cow<'_, str>) {
+    let qname = qname_slice(tag);
     match qname.split_once(':') {
-        Some((prefix, local)) => (Some(prefix.to_string()), local.to_string()),
-        None => (None, qname),
+        Some((prefix, local)) => (Some(lowercased(prefix)), lowercased(local)),
+        None => (None, lowercased(qname)),
+    }
+}
+
+/// ASCII の小文字にした名前。大文字が無ければ借りる。
+fn lowercased(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
     }
 }
 
 /// Local name of a raw tag body (see [`tag_qname`]).
-pub(crate) fn tag_local_name(tag: &str) -> String {
-    tag_qname(tag).1
+pub(crate) fn tag_local_name(tag: &str) -> Cow<'_, str> {
+    lowercased(local_name_slice(tag))
 }
 
 pub(crate) const EPUB_OPS_NS: &str = "http://www.idpf.org/2007/ops";
@@ -417,19 +479,20 @@ pub(crate) fn html_comment_len(tail: &str) -> Option<usize> {
     Some(tail.len())
 }
 
-/// 根の要素（`html`）の属性のうち、言語（`xml:lang`・`lang`）だけ。根の行はほかの属性を持たないので、
-/// 言語だけを足す。要素の言語が漢字の字形を選ぶ道（`ElemRef::attrs`）は、根の要素にも通る。
+/// 根の要素（`html`）の属性のうち、言語（`xml:lang`・`lang`）と `dir` だけ。根の行はほかの属性を
+/// 持たないので、この 2 つだけを足す。要素の言語が漢字の字形を選ぶ道（`ElemRef::attrs`）は、根の
+/// 要素にも通る。`dir` は、書字の向きを決める UA の指定が読む。
 pub(super) fn root_language_attrs(tag: &str) -> Vec<(String, String)> {
     parse_attrs(tag)
         .into_iter()
-        .filter(|(name, _)| name == "lang" || name == "xml:lang")
+        .filter(|(name, _)| name == "lang" || name == "xml:lang" || name == "dir")
         .collect()
 }
 
 /// Parse all attributes out of a raw tag body (capped).
 pub(crate) fn parse_attrs(tag: &str) -> Vec<(String, String)> {
     attributes(tag)
-        .take(32)
+        .take(MAX_ATTRIBUTES)
         .map(|a| {
             (
                 a.name.to_ascii_lowercase(),
@@ -498,5 +561,100 @@ mod attribute_reader_tests {
         assert!(matches!(tag_attr("p a=\"&lt;\"", "a"), Some(Cow::Owned(v)) if v == "<"));
         assert_eq!(tag_attr("p a='x", "a"), None);
         assert_eq!(tag_attr("p a", "a"), None);
+    }
+}
+
+#[cfg(test)]
+mod tag_name_tests {
+    use std::borrow::Cow;
+
+    use super::{tag_local_name, tag_qname};
+
+    /// 名前を作り直す前と同じ結果になる、手本。
+    fn expected(tag: &str) -> (Option<String>, String) {
+        let name = tag.trim_start_matches('/');
+        let end = name
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_:.".contains(c)))
+            .unwrap_or(name.len());
+        match name[..end].split_once(':') {
+            Some((prefix, local)) => (
+                Some(prefix.to_ascii_lowercase()),
+                local.to_ascii_lowercase(),
+            ),
+            None => (None, name[..end].to_ascii_lowercase()),
+        }
+    }
+
+    #[test]
+    fn names_are_lowercased_and_borrowed_when_already_lowercase() {
+        let long = "a".repeat(100_000);
+        let upper = "A".repeat(100_000);
+        let tags = [
+            "p",
+            "/p",
+            "P class=\"x\"",
+            "BR/",
+            "epub:switch",
+            "EPUB:Switch",
+            "epub:CASE x",
+            "svg:image",
+            "a:b:C",
+            ":a",
+            "a:",
+            "my-element",
+            "",
+            "/",
+            "//Div",
+            " p",
+            "p<q",
+            "朝",
+            "p朝",
+            "!DOCTYPE html",
+            "?xml version",
+            long.as_str(),
+            upper.as_str(),
+        ];
+        for tag in tags {
+            let (prefix, local) = tag_qname(tag);
+            let found = (prefix.as_deref().map(str::to_string), local.to_string());
+            assert_eq!(found, expected(tag), "{tag:.40}");
+            assert_eq!(tag_local_name(tag), expected(tag).1, "{tag:.40}");
+            let named = tag.trim_start_matches('/');
+            let has_upper = named
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "-_:.".contains(c)))
+                .map_or(named, |end| &named[..end])
+                .bytes()
+                .any(|b| b.is_ascii_uppercase());
+            if !has_upper {
+                assert!(matches!(local, Cow::Borrowed(_)), "{tag:.40}");
+                assert!(!matches!(prefix, Some(Cow::Owned(_))), "{tag:.40}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_case_of_tag_names_does_not_change_what_is_read() {
+        let lower = "<html><body><h1 id=\"a\">題</h1><p>朝の<ruby>海<rt>うみ</rt></ruby></p>\
+                     <table><tr><td>x</td></tr></table><pre>a\nb</pre><p>閉じない<b>太字</p></body></html>";
+        let mut upper = String::new();
+        let mut in_name = false;
+        for c in lower.chars() {
+            if in_name && !(c.is_ascii_alphanumeric() || c == '/') {
+                in_name = false;
+            }
+            upper.push(if in_name { c.to_ascii_uppercase() } else { c });
+            in_name |= c == '<';
+        }
+        assert!(upper.contains("<TABLE>") && upper.contains("</RUBY>"));
+        let read = |xhtml: &str| {
+            let chapter = crate::book::ChapterPart {
+                href: "a.xhtml".into(),
+                xhtml: xhtml.to_string().into(),
+                ..Default::default()
+            };
+            crate::book::chapter_plain_text(&chapter)
+        };
+        assert_eq!(read(&upper), read(lower));
+        assert!(read(lower).contains('海'));
     }
 }

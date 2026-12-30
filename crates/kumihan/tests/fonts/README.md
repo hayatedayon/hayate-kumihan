@@ -39,6 +39,14 @@ pyftsubset HayateTestSerif.ttf --unicodes=U+0041,U+300C,U+3042 --name-IDs=0,13,1
 python3 -I build_offsets.py sub.ttf HayateTestOffsets.ttf
 ```
 
+## Far-reaching glyph test font
+
+`HayateTestReach.ttf` (cut from `HayateTestSerif.ttf`, same license) has glyphs that go far past their cells, so a test can check that a window holding only the far end of one still draws it. `build_reach.py` documents it.
+
+```sh
+python3 -I build_reach.py HayateTestSerif.ttf .
+```
+
 ## Decomposed-letter test fonts
 
 `HayateTestDecomposed.ttf` ("e" and U+0301, no U+00E9, no mark anchor) and `HayateTestPrecomposed.ttf` (U+00E9) are cut from `HayateTestSerif.ttf`, same license. A test uses them to check that a letter the shaper has to split takes a font that has it whole. `build_decomposed.py` documents them.
@@ -67,9 +75,13 @@ python3 -I build_locl.py HayateTestSerif.ttf .
 
 ## Glyph-image test fonts
 
-`HayateTestColor.ttf`, `HayateTestVariable.ttf`, `HayateTestBitmap.ttf`, `HayateTestCbdt.ttf`, `HayateTestHinted.ttf`, the three fonts of the kinds of index and PNG that a colour bitmap font holds, `HayateTestCbdtWide.ttf`, `HayateTestCff.otf`, `HayateTestCollection.ttc`, `HayateTestBomb.ttf`, `HayateTestBombVar.ttf`, `HayateTestBombSmall.ttf`, `HayateTestBang.ttf`, `HayateTestIvs.ttf`, `HayateTestIndic.ttf`, `HayateTestNotdef.ttf` and the three fonts built to be refused (below) are small fonts for the tests and the baseline of glyph images (`tools/verify`, `glyph-images.tsv`). All are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`).
+`HayateTestColor.ttf`, `HayateTestColorLayers.ttf`, `HayateTestColorPaint.ttf`, `HayateTestColorVar.ttf`, `HayateTestStroke.ttf`, `HayateTestVariable.ttf`, `HayateTestBitmap.ttf`, `HayateTestCbdt.ttf`, `HayateTestHinted.ttf`, the three fonts of the kinds of index and PNG that a colour bitmap font holds, `HayateTestCbdtWide.ttf`, `HayateTestCff.otf`, `HayateTestCollection.ttc`, `HayateTestBomb.ttf`, `HayateTestBombVar.ttf`, `HayateTestBombSmall.ttf`, `HayateTestBang.ttf`, `HayateTestIvs.ttf`, `HayateTestIndic.ttf`, `HayateTestNotdef.ttf` and the three fonts built to be refused (below) are small fonts for the tests and the baseline of glyph images (`tools/verify`, `glyph-images.tsv`). All are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`).
 
 - `HayateTestColor.ttf`: U+1F600 is a colour glyph (COLR version 0: a red circle under a translucent blue star, one CPAL palette). The glyphs of the other characters are the plain outlines of the test font.
+- `HayateTestColorLayers.ttf`: colour glyphs (COLR version 0) at the edges: a layer in the colour of the text, 1,025 layers with and without an outline, a blank layer, more layers than a glyph gets painted, 1,024 layers, layers that are blank or cannot be read over an outline of the glyph, and one opaque layer.
+- `HayateTestColorVar.ttf`: one gradient glyph (COLR version 1) on a weight axis, whose stops meet at the heavy end.
+- `HayateTestStroke.ttf`: two outlines whose lines are refused: a curve that turns back on itself, and a comb of upright edges.
+- `HayateTestColorPaint.ttf`: colour glyphs (COLR version 1): gradients, a composite, transforms, the colour of the text, and glyphs that are drawn in one colour instead (over a limit, or a paint graph the crate does not draw). One more glyph clips many layers to a glyph without any line. Two glyphs have layers of version 0 as well, used when version 1 is refused. A plain glyph with many edges is too much work to draw once it is large. Two more check a sweep of no width and a clip box that is not the outermost.
 - `HayateTestVariable.ttf`: has a `wght` axis from 100 to 900 (default 400). The glyph outlines widen and flatten as the weight goes up, so a different weight draws different pixels.
 - `HayateTestBitmap.ttf`: colour bitmap glyphs in an `sbix` table (PNG). U+1F600 is a bitmap of 255 x 255 pixels in a strike of 1 ppem, which is small to carry and very large once scaled (a test that a glyph like this is refused before it is drawn). U+1F601 is 2 x 2 pixels in the same strike; U+1F602 is 8 x 8 pixels in a strike of 8 ppem.
 - `HayateTestCbdt.ttf`: the first two bitmaps again (255 x 255 and 2 x 2 at 1 ppem), in `CBLC` and `CBDT` tables (format 17, PNG), because a font with both kinds of table uses only `sbix`.
@@ -90,6 +102,7 @@ python3 -I build_locl.py HayateTestSerif.ttf .
 - `HayateTestCollection.ttc`: two faces in one collection, `HayateTestCollA` (the test outlines) and `HayateTestCollB` (the same glyphs, 1.25 times wider and 0.8 times as tall), so that the second face of a collection is drawn.
 - `HayateTestCentered.ttf` (built by `build_centered.py`, outlines drawn there): U+3002 in the middle of its box, as in Traditional Chinese fonts, U+300D in the upper left, U+3042, and U+203C narrower than the em. The tests check that punctuation is not tightened where that would lay one glyph over the next.
 - `HayateTestMath.ttf` (built by `build_math.py`, outlines drawn there): U+1D465 and U+1D42F and no Latin letters, so the MathML tests can tell that a letter was moved to its math alphanumeric code point.
+- `HayateTestMathTable.ttf` and `HayateTestMathTableBad.ttf` (built by `build_math_table.py`, plain boxes drawn there): fonts with an OpenType `MATH` table. In the first, every constant the tests read differs from the fixed ratios of the typesetter, and it has larger versions and parts of "(", of the radical and of the sum sign, an italics correction and a kern for "a", and a script form of "2"; in the second, those constants are outside the accepted ranges, so the tests check that the fixed ratios are kept. `HayateTestMathPieces.ttf`, built by the same script, has no `MATH` table and maps the parts of a tall "(" to their code points, for fences that are built without a table. `HayateTestMathCff.otf`, also built by it, is the first font with CFF outlines, the same parts, a horizontal assembly of the arrow and an ideographic full stop, for a font of the book with CFF outlines.
 - `HayateTestSerifItalic.ttf` (built by `build_italic.py`, same license as `HayateTestSerif.ttf`): the italic face of that family with U+0078 only, so the MathML tests can tell which face a letter was taken from.
 
 The seeds of the fuzz target `shape_text` (`crates/kumihan/fuzz/seeds/shape_text/`) each hold a copy of one of these fonts (or of the font of a test of the shaper), after four bytes and before the text, so they are under the same license (`OFL.txt`, in this folder). The name records for the copyright and the license (0, 13 and 14) are kept in every font here, and so in the seeds.
@@ -99,4 +112,12 @@ The seeds of the fuzz target `shape_text` (`crates/kumihan/fuzz/seeds/shape_text
 ```sh
 python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted] \
     [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png] [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic] [notdef]
+```
+
+## Ligature test fonts
+
+`HayateTestLigatures.ttf` and the other `HayateTestLigatures*.ttf` hold only a few letters drawn as plain boxes by `build_ligatures.py`, so they contain no outline of another font. They ligate "fi", "ffi", the Arabic lam-alef and two em dashes, with caret positions inside the ligatures in `GDEF`, without them, with one that moves with a `wght` axis, with the positions listed from the right, and with "fi" coming out as a mark glyph followed by the ligature.
+
+```sh
+python3 -I build_ligatures.py OUTDIR
 ```

@@ -9,7 +9,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use resvg::usvg::roxmltree::{Document, Error, Node, NodeId, ParsingOptions};
 
@@ -298,14 +298,14 @@ enum Slot {
     MarkerEnd,
 }
 
-type Refs = Rc<BTreeSet<(Slot, u32)>>;
+type Refs = Arc<BTreeSet<(Slot, u32)>>;
 
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 struct Context {
     in_text: bool,
     refs: Refs,
     /// いま中身を辿っている参照先。ここへ戻る参照は、usvg が切るので辿らない。
-    within: Rc<BTreeSet<u32>>,
+    within: Arc<BTreeSet<u32>>,
 }
 
 /// CSS のセレクタを、usvg と同じ当て方で当てる。
@@ -619,13 +619,13 @@ fn references<'a>(
 
 /// `refs` に、この要素の指定する塗りと矢印の参照を足したもの。
 fn inherit(refs: &Refs, found: &[(&str, &str)], ids: &Ids<'_, '_>) -> Result<Refs, CountError> {
-    let mut below = Rc::clone(refs);
+    let mut below = Arc::clone(refs);
     for &(property, id) in found {
         if let Some(named) = ids.get(id) {
             for &slot in slots(property) {
                 for target in named.each() {
                     if !below.contains(&(slot, target.id().get())) {
-                        Rc::make_mut(&mut below).insert((slot, target.id().get()));
+                        Arc::make_mut(&mut below).insert((slot, target.id().get()));
                     }
                 }
             }
@@ -1020,11 +1020,11 @@ pub(super) fn count(document: &Document<'_>) -> Result<Expanded, CountError> {
     // `context-fill` があれば、矢印の中身は指した図形の塗りを写す。
     let context_paint = document.input_text().contains("context-");
     // 参照先の中身は、置かれた場所の親から指定を受け継ぐ。
-    let outside = |target: Node, within: &Rc<BTreeSet<u32>>| {
+    let outside = |target: Node, within: &Arc<BTreeSet<u32>>| {
         let refs = target
             .parent_element()
             .and_then(|parent| elements.get(&parent.id()))
-            .map_or_else(Refs::default, |parent| Rc::clone(&parent.placed));
+            .map_or_else(Refs::default, |parent| Arc::clone(&parent.placed));
         Context {
             in_text: false,
             refs,
@@ -1084,7 +1084,7 @@ pub(super) fn count(document: &Document<'_>) -> Result<Expanded, CountError> {
         let below = Context {
             in_text,
             refs: inherit(&context.refs, &element.found, &ids)?,
-            within: Rc::clone(&context.within),
+            within: Arc::clone(&context.within),
         };
 
         // 辿る先と、その回数と、作り直さない参照先か。
@@ -1152,7 +1152,7 @@ pub(super) fn count(document: &Document<'_>) -> Result<Expanded, CountError> {
                         .refs
                         .iter()
                         .filter(|(slot, _)| matches!(slot, Slot::Fill | Slot::Stroke));
-                    Rc::make_mut(&mut into.refs).extend(paints.copied());
+                    Arc::make_mut(&mut into.refs).extend(paints.copied());
                 }
                 next.push((target, into, times, shared));
             }
@@ -1207,9 +1207,9 @@ pub(super) fn count(document: &Document<'_>) -> Result<Expanded, CountError> {
 }
 
 /// `within` に `target` を足したもの。
-fn entered(within: &Rc<BTreeSet<u32>>, target: Node<'_, '_>) -> Rc<BTreeSet<u32>> {
-    let mut within = Rc::clone(within);
-    Rc::make_mut(&mut within).insert(target.id().get());
+fn entered(within: &Arc<BTreeSet<u32>>, target: Node<'_, '_>) -> Arc<BTreeSet<u32>> {
+    let mut within = Arc::clone(within);
+    Arc::make_mut(&mut within).insert(target.id().get());
     within
 }
 

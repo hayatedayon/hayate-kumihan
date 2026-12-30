@@ -25,6 +25,6 @@ pub(crate) use disabled;
 
 /// EPUB の rendition の一覧を返す。feature `epub` が無効なので、常に `Unsupported` を返す。
 #[cfg(not(feature = "epub"))]
-pub fn list_renditions(path: &Path) -> Result<Vec<crate::book::PublicationRendition>> {
+pub fn list_epub_renditions(path: &Path) -> Result<Vec<crate::book::PublicationRendition>> {
     Err(disabled!("epub"))
 }

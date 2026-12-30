@@ -31,7 +31,7 @@ use crate::book::BookParts;
 use std::io::{Read, Seek};
 use std::path::Path;
 
-use crate::book::{Chapter as BookChapter, Creator, Error, Metadata, Result};
+use crate::book::{ChapterPart as BookChapter, Creator, Error, Metadata, Result};
 use markup::Piece;
 pub(crate) use text::{looks_like_aozora, MAX_TEXT_BYTES};
 
@@ -204,7 +204,7 @@ fn build(
         .enumerate()
         .map(|(index, section)| BookChapter {
             href: href(index),
-            xhtml: self::document(&section.html),
+            xhtml: self::document(&section.html).into(),
             linear: true,
             spine_index: index,
             idref: Some(format!("aozora-{index}")),
@@ -212,6 +212,7 @@ fn build(
             ..Default::default()
         })
         .collect();
+    let headings: usize = sections.iter().map(|section| section.headings.len()).sum();
     let toc = crate::book::resolve_toc_entries(toc(&sections), &chapters);
 
     let mut warnings = crate::book::Warnings::default();
@@ -219,6 +220,12 @@ fn build(
         warnings.push(crate::BookWarningKind::AnnotationIgnored, Some(note));
     }
 
+    if headings > MAX_TOC_ENTRIES {
+        warnings.push(
+            crate::BookWarningKind::LimitReached(crate::Limit::TocEntries),
+            None,
+        );
+    }
     BookParts {
         warnings: warnings.0,
         title,
@@ -765,7 +772,15 @@ mod tests {
         assert_eq!(fragments, [Some("heading-0"), Some("heading-1")]);
         assert!(book.toc.iter().all(|item| item.href == "aozora-0000.xhtml"));
         // 目次は、見出しのある場所の文字の位置まで指す
-        assert!(book.toc[1].char_offset.unwrap() > book.toc[0].char_offset.unwrap());
+        assert!(book.toc[0].fragment.is_some());
+        let offset = |i: usize| {
+            book.toc_position(&book.toc[i])
+                .unwrap()
+                .unwrap()
+                .position
+                .char_offset
+        };
+        assert!(offset(1) > offset(0));
         assert!(book.chapters[0]
             .xhtml
             .contains("<h3 id=\"heading-1\" class=\"heading\""));

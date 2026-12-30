@@ -296,7 +296,7 @@ impl Inert<'_> {
                 continue;
             };
             let (prefix, local) = tag_qname(tag);
-            let name = match local.as_str() {
+            let name = match &*local {
                 "case" => CASE,
                 "default" => DEFAULT,
                 _ => continue,

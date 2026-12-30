@@ -2,7 +2,8 @@
 //! 使えないページになる、のではなく、`InvalidInput` で返る。
 
 use hayate_kumihan::{
-    Book, BookSession, Chapter, Engine, ErrorKind, LayoutSettings, ScrollMode, WritingMode,
+    Book, BookBuilder, BookSession, Engine, ErrorKind, LayoutSettings, ScrollMode, Size,
+    WritingMode,
 };
 use std::sync::mpsc;
 use std::time::Duration;
@@ -28,15 +29,12 @@ fn settings(family: &str) -> LayoutSettings {
 }
 
 fn book(chapters: usize) -> Book {
-    let mut book = Book::default();
+    let mut book = BookBuilder::new();
     for i in 0..chapters {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
-        chapter.xhtml = "<p>これは本文です。これは本文です。これは本文です。</p>".repeat(5);
-        chapter.linear = true;
-        book.chapters.push(chapter);
+        let xhtml = "<p>これは本文です。これは本文です。これは本文です。</p>".repeat(5);
+        book = book.chapter_html(format!("c{i}.xhtml"), xhtml);
     }
-    book
+    book.build().unwrap()
 }
 
 /// 戻らない組版は、このテストを止めずに落とす（別のスレッドで組んで、時間で見切る）。
@@ -107,7 +105,7 @@ fn every_entry_point_checks_the_settings() {
     }
     assert_eq!(
         session
-            .fixed_layout_single_page_typeset(0, 800.0, 600.0, &bad)
+            .fixed_layout_single_page_typeset(0, Size::new(800.0, 600.0), &bad)
             .map_err(kind)
             .unwrap_err(),
         ErrorKind::InvalidInput
@@ -207,7 +205,7 @@ fn a_chapter_that_is_not_in_the_book_is_refused() {
 #[test]
 fn a_book_without_chapters_is_refused() {
     let (engine, family) = engine();
-    let mut session = engine.session(Book::default()).unwrap();
+    let mut session = engine.session(BookBuilder::new().build().unwrap()).unwrap();
     assert_eq!(
         session.layout(&settings(&family)).unwrap_err().kind(),
         ErrorKind::InvalidInput

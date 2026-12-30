@@ -1,0 +1,20 @@
+{
+  "position": {
+    "chapter": 1,
+    "offset": 2
+  },
+  "chapter_fraction": 0.5,
+  "book_fraction": 0.25,
+  "chars_before": 10,
+  "total_chars": 40,
+  "remaining_chars": 30,
+  "unread": [
+    {
+      "chapter_index": 4,
+      "error": {
+        "kind": "corrupt",
+        "message": "broken chapter"
+      }
+    }
+  ]
+}

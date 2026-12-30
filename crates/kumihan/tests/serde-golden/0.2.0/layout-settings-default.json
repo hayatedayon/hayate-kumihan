@@ -15,6 +15,7 @@
   "latin_font_family": null,
   "generic_families": {},
   "line_pitch": null,
+  "line_pitch_mode": "override",
   "ruby_scale": 0.5,
   "ruby_visible": true,
   "letter_spacing": 0.0,

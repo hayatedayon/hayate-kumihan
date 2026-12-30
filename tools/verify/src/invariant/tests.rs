@@ -272,24 +272,15 @@ fn miss(offset: usize) -> Miss {
 }
 
 /// 式のある合成の本。
-const FORMULA_BOOKS: &[&str] = &["h-math-1", "v-math-1"];
+const FORMULA_BOOKS: &[&str] = &["h-math-1", "v-math-1", "h-lh-tight"];
 
-/// 式は 1 つのまとまりなので、中を指す CFI は式の後ろへ寄る。式の字形の位置も、分数などの並びでは
-/// 本文の字とずれる。[`Known`] の行は乱数の章にも掛かるので、[`FORMULA_BOOKS`] だけをこの表に照らす。
-const FORMULAS: &[Known] = &[
-    Known {
-        transform: "cfi-roundtrip",
-        books: FORMULA_BOOKS,
-        matches: |d| d.kind == Kind::Roundtrip,
-        reason: "式の中の位置は、式の後ろへ寄る",
-    },
-    Known {
-        transform: "misplaced",
-        books: FORMULA_BOOKS,
-        matches: |d| d.kind == Kind::Misplaced,
-        reason: "式の字形の位置が、並びの違う本文の字を指す",
-    },
-];
+/// 式は 1 つのまとまりなので、中を指す CFI は式の後ろへ寄る。[`Known`] の行は乱数の章にも掛かるので、[`FORMULA_BOOKS`] だけをこの表に照らす。
+const FORMULAS: &[Known] = &[Known {
+    transform: "cfi-roundtrip",
+    books: FORMULA_BOOKS,
+    matches: |d| d.kind == Kind::Roundtrip,
+    reason: "式の中の位置は、式の後ろへ寄る",
+}];
 
 #[test]
 fn every_book_lays_out_roundtrips_its_cfis_and_places_its_own_text() {
@@ -340,7 +331,6 @@ fn every_book_lays_out_roundtrips_its_cfis_and_places_its_own_text() {
         }
     }
     report.push_str(&ledger.stale("cfi-roundtrip"));
-    report.push_str(&ledger.stale("misplaced"));
     assert!(report.is_empty(), "\n{report}");
 }
 

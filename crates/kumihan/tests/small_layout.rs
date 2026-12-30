@@ -1,9 +1,13 @@
 //! 本を開かずに、文字列や HTML を 1 枚に組む口。
 
+mod items;
+
+use hayate_kumihan::display::LinkTarget;
 use hayate_kumihan::{
-    Book, BookPosition, CancelToken, ChapterRange, CharOffset, DisplayItem, Engine, ErrorKind,
-    LayoutControl, LayoutSettings, Page, PageLayout, Rect, ScrollMode, TextRange, WritingMode,
+    Book, BookPosition, CancelToken, ChapterRange, CharOffset, Engine, ErrorKind, LayoutControl,
+    LayoutSettings, Page, PageLayout, Rect, ScrollMode, TextRange, WritingMode,
 };
+use items::{flat, Flat};
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -26,10 +30,10 @@ fn engine_and_settings() -> (Engine, LayoutSettings) {
 
 /// (字, 欄) を置いた順に。
 fn glyphs(page: &Page) -> Vec<(char, Rect)> {
-    page.items()
-        .iter()
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some((g.source_char(), g.cell())),
+            Flat::Glyph(g) => Some((g.source_char(), g.cell())),
             _ => None,
         })
         .collect()
@@ -37,7 +41,7 @@ fn glyphs(page: &Page) -> Vec<(char, Rect)> {
 
 fn whole_text(book: &Book) -> String {
     let all = TextRange::new(CharOffset::new(0), CharOffset::new(usize::MAX));
-    book.text_in(ChapterRange::new(0, all))
+    book.text_in(ChapterRange::new(0, all)).unwrap()
 }
 
 #[test]
@@ -48,13 +52,14 @@ fn the_text_of_a_book_from_text_is_the_text_with_newlines_normalized() {
         ("a\r\nb\rc", "a\nb\nc"),
         ("a\n\nb\n\n\nc", "a\n\nb\n\n\nc"),
         ("\na\n", "\na\n"),
-        ("  lead\n\u{3000}字下げ\nend  ", "lead\n\u{3000}字下げ\nend"),
+        (
+            "  lead\n\u{3000}字下げ\nend  ",
+            "  lead\n\u{3000}字下げ\nend  ",
+        ),
         ("<b>&amp;</b>", "<b>&amp;</b>"),
-        // 今の版はタブを空白 1 つにまとめ、空白だけの 1 行には字を残さない。組版の側が直ったら、
-        // この 2 つの期待値を替える。
-        ("a\tb", "a b"),
+        ("a\tb", "a\tb"),
         ("", ""),
-        ("   ", ""),
+        ("   ", "   "),
     ] {
         let book = Book::from_text(input, "t").unwrap();
         assert_eq!(whole_text(&book), expected, "{input:?}");
@@ -73,13 +78,13 @@ fn from_text_reads_no_markup_or_notation() {
 #[test]
 fn a_writing_mode_name_in_the_text_does_not_turn_the_book() {
     let book = Book::from_text("writing-mode: vertical-rl", "t").unwrap();
-    assert!(!book.vertical);
+    assert_eq!(book.writing_mode(), WritingMode::Horizontal);
 }
 
 #[test]
 fn the_title_hint_names_a_book_from_text() {
     let book = Book::from_text("本文", "題").unwrap();
-    assert_eq!(book.title, "題");
+    assert_eq!(book.title(), "題");
 }
 
 #[test]
@@ -118,7 +123,7 @@ fn layout_html_gives_the_items_of_the_scroll_layout() {
     let near = engine.layout_html(html, &settings).unwrap().page;
     let far = by_hand(&engine, Book::from_html(html, "").unwrap(), &settings).page;
     assert_eq!(glyphs(&near), glyphs(&far));
-    assert_eq!(near.items().len(), far.items().len());
+    assert_eq!(flat(&near).len(), flat(&far).len());
     assert_eq!((near.width(), near.height()), (far.width(), far.height()));
 }
 
@@ -132,10 +137,12 @@ fn a_page_without_a_book_belongs_to_no_chapter() {
         engine.layout_text("", &settings).unwrap().page,
     ] {
         assert_eq!(page.range().chapter_index(), ChapterRange::DETACHED);
-        assert_eq!(page.position().chapter_index, ChapterRange::DETACHED);
+        assert_eq!(page.range().start().chapter_index, ChapterRange::DETACHED);
         for link in page.links() {
-            let at = link.target().position().unwrap();
-            assert_eq!(at.chapter_index, ChapterRange::DETACHED);
+            let LinkTarget::Internal { chapter_index, .. } = link.target() else {
+                panic!("{:?}", link.target());
+            };
+            assert_eq!(*chapter_index, ChapterRange::DETACHED);
         }
     }
     let page = engine.layout_html(html, &settings).unwrap().page;
@@ -174,9 +181,9 @@ fn ink_bounds_surrounds_what_is_placed() {
 fn a_page_with_nothing_on_it_has_no_ink_bounds() {
     let (engine, settings) = engine_and_settings();
     let page = engine.layout_text("", &settings).unwrap().page;
-    assert!(page.items().is_empty());
+    assert!(flat(&page).is_empty());
     assert_eq!(page.ink_bounds(), None);
-    assert_eq!(Page::new(10.0, 10.0).ink_bounds(), None);
+    assert_eq!(Page::new((10.0, 10.0)).ink_bounds(), None);
 }
 
 #[test]
@@ -240,7 +247,7 @@ fn a_layout_of_one_document_can_be_cancelled_and_reports_once() {
 fn a_position_on_a_page_without_a_book_says_so() {
     let (engine, settings) = engine_and_settings();
     let page = engine.layout_text("あ", &settings).unwrap().page;
-    assert!(page.position().is_detached());
+    assert!(page.range().start().is_detached());
     assert!(!BookPosition::new(0, CharOffset::new(0)).is_detached());
 }
 
@@ -322,8 +329,7 @@ fn layout_html_runs_no_script_and_reads_no_file() {
     let plain = engine.layout_html("<p>あ</p>", &settings).unwrap().page;
     assert_eq!(drawn(&page), "あ");
     assert_eq!(glyphs(&page)[0].1, glyphs(&plain)[0].1);
-    assert!(!page
-        .items()
-        .iter()
-        .any(|item| matches!(item, DisplayItem::Image(_))));
+    assert!(!flat(&page)
+        .into_iter()
+        .any(|item| matches!(item, Flat::Image(_))));
 }

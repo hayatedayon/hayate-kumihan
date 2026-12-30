@@ -9,10 +9,11 @@
 use std::error::Error;
 
 use hayate_kumihan::display::{BlendMode, GlyphOrientation, ItemMut};
-use hayate_kumihan::search::{search_book, search_highlights, SearchOptions};
-use hayate_kumihan::speech::{speech_segments, SpeechOptions};
+use hayate_kumihan::search::SearchOptions;
+use hayate_kumihan::speech::SpeechOptions;
 use hayate_kumihan::{
-    Color, DisplayItem, Engine, Fonts, GlyphImageKind, LayoutSettings, Page, Rect, RectPlacement,
+    Color, Engine, Fonts, GlyphImageKind, Highlight, Item, LayoutSettings, Page, Rect,
+    RectPlacement,
 };
 
 /// A renderer of your own, as small as it can be: RGBA pixels, one per page unit.
@@ -52,10 +53,11 @@ impl Canvas {
         // out here.
         for item in page.items() {
             match item {
-                DisplayItem::Rect(rect) => canvas.fill(rect.rect(), rect.color()),
-                DisplayItem::Image(image) => {
+                Item::Rect(rect) => canvas.fill(rect.rect(), rect.color()),
+                Item::Image(image) => {
                     let to = image.rect();
-                    let source = image.image().decode()?;
+                    // Pictures far larger than the page are decoded smaller.
+                    let source = image.image().decode_scaled((width as u32, height as u32))?;
                     // The crop is in pixels of the image, and the pixels decoded
                     // can be fewer (a heavy SVG).
                     let fx = source.width() as f32 / image.image().width() as f32;
@@ -74,12 +76,14 @@ impl Canvas {
                             height: crop.height * fy,
                         },
                     );
+                    // For a gray image this makes a copy: once, not for every pixel.
+                    let rgba = source.to_rgba();
                     for y in to.y as i32..(to.y + to.height) as i32 {
                         for x in to.x as i32..(to.x + to.width) as i32 {
                             let u = from.x + (x as f32 - to.x) / to.width * from.width;
                             let v = from.y + (y as f32 - to.y) / to.height * from.height;
                             let at = (v as usize * source.width() as usize + u as usize) * 4;
-                            if let Some(&[r, g, b, a]) = source.rgba().get(at..at + 4) {
+                            if let Some(&[r, g, b, a]) = rgba.get(at..at + 4) {
                                 // The pixels are premultiplied by their alpha.
                                 let plain = |c: u8| {
                                     (u32::from(c) * 255 / u32::from(a.max(1))).min(255) as u8
@@ -89,39 +93,46 @@ impl Canvas {
                         }
                     }
                 }
-                DisplayItem::Glyph(glyph) => {
-                    let Ok(Some(bitmap)) = fonts.glyph_image(glyph, 1.0) else {
-                        continue;
-                    };
-                    let at = glyph.image_position(&bitmap);
-                    let sideways = glyph.orientation() == GlyphOrientation::Sideways;
-                    for row in 0..bitmap.height {
-                        for column in 0..bitmap.width {
-                            let index = (row * bitmap.width + column) as usize;
-                            let color = match bitmap.kind {
-                                GlyphImageKind::Color => bitmap
-                                    .data()
-                                    .get(index * 4..index * 4 + 4)
-                                    .and_then(|p| p.try_into().ok()),
-                                _ => bitmap.data().get(index).map(|&coverage| {
-                                    let mut color = glyph.color().to_array();
-                                    color[3] =
-                                        (u32::from(color[3]) * u32::from(coverage) / 255) as u8;
-                                    color
-                                }),
-                            };
-                            // A sideways glyph is turned a quarter clockwise.
-                            let (dx, dy) = if sideways {
-                                (bitmap.height - 1 - row, column)
-                            } else {
-                                (column, row)
-                            };
-                            if let Some(color) = color {
-                                canvas.blend(
-                                    at.x as i32 + dx as i32,
-                                    at.y as i32 + dy as i32,
-                                    color,
-                                );
+                // Glyphs that share a look come together as a run.
+                Item::Glyphs(run) => {
+                    for glyph in run.glyphs() {
+                        let Ok(Some(bitmap)) = fonts.glyph_image(glyph, 1.0) else {
+                            continue;
+                        };
+                        let at = glyph.image_position(&bitmap);
+                        let orientation = glyph.orientation();
+                        for row in 0..bitmap.height {
+                            for column in 0..bitmap.width {
+                                let index = (row * bitmap.width + column) as usize;
+                                let color = match bitmap.kind {
+                                    GlyphImageKind::Color => bitmap
+                                        .data()
+                                        .get(index * 4..index * 4 + 4)
+                                        .and_then(|p| p.try_into().ok()),
+                                    _ => bitmap.data().get(index).map(|&coverage| {
+                                        let mut color = glyph.color().to_array();
+                                        color[3] =
+                                            (u32::from(color[3]) * u32::from(coverage) / 255) as u8;
+                                        color
+                                    }),
+                                };
+                                // A sideways or turned glyph is turned a quarter.
+                                let (dx, dy) = match orientation {
+                                    GlyphOrientation::Sideways | GlyphOrientation::TurnedRight => {
+                                        (bitmap.height - 1 - row, column)
+                                    }
+                                    GlyphOrientation::TurnedLeft => {
+                                        (row, bitmap.width - 1 - column)
+                                    }
+                                    _ => (column, row),
+                                };
+                                if let Some(color) = color {
+                                    canvas.blend(
+                                        at.x as i32 + dx as i32,
+                                        at.y as i32 + dy as i32,
+                                        color,
+                                    );
+                                }
                             }
                         }
                     }
@@ -145,6 +156,14 @@ impl Canvas {
     }
 }
 
+/// The glyphs of a run, or 1 for a rectangle or an image.
+fn count(item: Item<'_>) -> usize {
+    match item {
+        Item::Glyphs(run) => run.glyphs().len(),
+        _ => 1,
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let (Some(book_path), Some(font_path)) = (args.next(), args.next()) else {
@@ -163,21 +182,36 @@ fn main() -> Result<(), Box<dyn Error>> {
     let canvas = Canvas::draw(&page, session.fonts())?;
     println!(
         "page at {:?}, {:?}: {} items, {} dark pixels",
-        page.position(),
+        page.range().start(),
         page.writing_mode(),
-        page.items().len(),
+        page.items().map(count).sum::<usize>(),
         canvas.inked()
     );
 
     // 2. Mark search hits, and the sentence being read aloud, behind the text.
     let book = session.book();
-    let word: String = speech_segments(book, chapter, &SpeechOptions::default())
+    let word: String = book
+        .chapter(chapter)
+        .ok_or("no chapter")?
+        .speech_segments(&SpeechOptions::default())
+        .unwrap()
+        .segments
         .first()
         .map(|sentence| sentence.text.chars().take(2).collect())
         .unwrap_or_default();
-    let hits = search_book(book, &word, &SearchOptions::default())?;
-    page.apply_highlights(&search_highlights(&hits, Color::rgb(255, 230, 0)));
-    if let Some(sentence) = speech_segments(book, chapter, &SpeechOptions::default()).first() {
+    let hits = book.search(&word, &SearchOptions::default())?.hits;
+    let color = Color::rgb(255, 230, 0);
+    let marks: Vec<_> = hits
+        .iter()
+        .map(|h| Highlight::new(h.range, color))
+        .collect();
+    page.apply_highlights(&marks);
+    let spoken = book
+        .chapter(chapter)
+        .ok_or("no chapter")?
+        .speech_segments(&SpeechOptions::default())
+        .unwrap();
+    if let Some(sentence) = spoken.segments.first() {
         let marks = page.highlight_rects(sentence.range, Color::rgb(180, 220, 255));
         println!(
             "read aloud: {:?} in {} rectangles",
@@ -211,7 +245,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .clone()
                 .with_color(Color::rgba(color.r, color.g, color.b, color.a / 2));
         }
-        ItemMut::Glyph(mut glyph) if glyph.source_char() == '朝' => {
+        ItemMut::Glyph(mut glyph) if glyph.glyph().source_char() == '朝' => {
             glyph.effects_mut().blend_mode = Some(BlendMode::Multiply);
         }
         _ => {}
@@ -219,10 +253,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     for link in page.links() {
         let area = link.rect();
         let (x, y) = (area.x + area.width / 2.0, area.y + area.height / 2.0);
-        if let Some(found) = page.link_at_point(x, y) {
+        if let Some(found) = page.link_at_point((x, y)) {
             println!("link at ({x:.0}, {y:.0}): {}", found.target().href());
         }
     }
-    println!("{} items after marking", page.items().len());
+    println!(
+        "{} items after marking",
+        page.items().map(count).sum::<usize>()
+    );
     Ok(())
 }

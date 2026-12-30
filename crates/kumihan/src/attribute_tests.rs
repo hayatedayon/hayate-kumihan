@@ -13,7 +13,7 @@ fn layout(body: &str, css: &str) -> Vec<Page> {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: chapter(body),
+            xhtml: chapter(body).into(),
             linear: true,
             ..Default::default()
         }],
@@ -51,7 +51,7 @@ fn text(body: &str, css: &str) -> String {
 fn plain(body: &str) -> String {
     crate::book::chapter_plain_text(&ChapterPart {
         href: "OEBPS/c.xhtml".to_string(),
-        xhtml: chapter(body),
+        xhtml: chapter(body).into(),
         linear: true,
         ..Default::default()
     })
@@ -62,8 +62,8 @@ fn link_targets(body: &str) -> Vec<String> {
         .iter()
         .flat_map(|p| &p.links)
         .map(|l| match &l.target {
-            LinkTarget::Internal { href, .. } => href.clone(),
-            LinkTarget::External { href, .. } => href.clone(),
+            LinkTarget::Internal { href, .. } => href.to_string(),
+            LinkTarget::External { href, .. } => href.to_string(),
         })
         .collect();
     out.dedup();
@@ -71,8 +71,12 @@ fn link_targets(body: &str) -> Vec<String> {
 }
 
 fn anchors(body: &str) -> Vec<String> {
-    let (_, _, anchors) =
-        crate::html::parse_blocks_for_layout(&chapter(body), "OEBPS/c.xhtml", Default::default());
+    let (_, _, anchors) = crate::html::parse_blocks_for_layout(
+        &chapter(body),
+        "OEBPS/c.xhtml",
+        Default::default(),
+        false,
+    );
     let mut ids: Vec<String> = anchors.into_keys().collect();
     ids.sort();
     ids
@@ -80,8 +84,12 @@ fn anchors(body: &str) -> Vec<String> {
 
 /// 表のセルの `colspan`（閉じタグの順）。
 fn colspans(body: &str) -> Vec<u8> {
-    let (blocks, elems, _) =
-        crate::html::parse_blocks_for_layout(&chapter(body), "OEBPS/c.xhtml", Default::default());
+    let (blocks, elems, _) = crate::html::parse_blocks_for_layout(
+        &chapter(body),
+        "OEBPS/c.xhtml",
+        Default::default(),
+        false,
+    );
     blocks
         .iter()
         .flat_map(|b| &b.inlines)
@@ -183,9 +191,10 @@ fn a_value_is_decoded_once() {
 #[cfg(feature = "epub")]
 #[test]
 fn a_value_in_the_table_of_contents_is_decoded_once() {
-    let entries = crate::package::parse_nav(
+    let entries = crate::package::parse_nav_document(
         r#"<nav epub:type="toc"><ol><li><a href="c.xhtml?a=&amp;amp;b">章</a></li></ol></nav>"#,
-    );
+    )
+    .toc;
     assert_eq!(entries[0].1, "c.xhtml?a=&amp;b");
     let entries = crate::package::parse_ncx(
         r#"<navMap><navPoint><navLabel><text>章</text></navLabel><content src="c.xhtml?a=&amp;amp;b"/></navPoint></navMap>"#,
@@ -207,14 +216,14 @@ fn a_prefixed_name_is_another_attribute() {
         let book = BookParts {
             chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
-                xhtml: chapter(body),
+                xhtml: chapter(body).into(),
                 linear: true,
                 ..Default::default()
             }],
             ..Default::default()
         }
         .into_book();
-        crate::notes::footnotes(&book).len()
+        book.footnotes().unwrap().notes.len()
     };
     assert_eq!(
         footnotes(r#"<aside data-epub:type="footnote" id="n">注</aside>"#),
@@ -249,8 +258,12 @@ fn the_language_of_an_element_is_read_from_lang() {
 
 /// 画像の行き先（本文の順）。
 fn image_sources(body: &str) -> Vec<String> {
-    let (blocks, _, _) =
-        crate::html::parse_blocks_for_layout(&chapter(body), "OEBPS/c.xhtml", Default::default());
+    let (blocks, _, _) = crate::html::parse_blocks_for_layout(
+        &chapter(body),
+        "OEBPS/c.xhtml",
+        Default::default(),
+        false,
+    );
     blocks
         .iter()
         .flat_map(|b| &b.inlines)
@@ -294,4 +307,55 @@ fn an_image_without_a_source_of_its_own_is_read_from_data_src() {
         image_sources(r#"<p><image data-src="b.png" xlink:href="a.png"/></p>"#),
         ["OEBPS/a.png"]
     );
+}
+
+#[test]
+fn one_link_shares_one_string_from_the_parse_to_the_page() {
+    // 字の並びが分かれ、行も分かれるリンク。
+    let body = format!(
+        r##"<p><a href="#far">{}</a></p>"##,
+        "<b>あ</b>い".repeat(60)
+    );
+    let parsed = crate::html::parse_chapter(&chapter(&body), "OEBPS/c.xhtml");
+    let parsed_links: Vec<_> = parsed.blocks[0]
+        .inlines
+        .iter()
+        .filter_map(|inline| match inline {
+            crate::html::Inline::Text { ctx, .. } => ctx.link.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parsed_links.len(), 120);
+    assert!(parsed_links
+        .iter()
+        .all(|link| std::sync::Arc::ptr_eq(link, &parsed_links[0])));
+
+    let pages = layout(&body, "");
+    let areas: Vec<_> = pages
+        .iter()
+        .flat_map(|page| &page.links)
+        .map(|area| match &area.target {
+            LinkTarget::Internal { href, .. } | LinkTarget::External { href } => href,
+        })
+        .collect();
+    assert!(areas.len() > 1, "{}", areas.len());
+    assert!(areas
+        .iter()
+        .all(|href| std::sync::Arc::ptr_eq(href, areas[0])));
+}
+
+#[test]
+fn a_comment_in_a_style_attribute_is_not_read() {
+    let body = "<p style=\"color: #f00; /* x; color: #00f; */\">字</p>\
+        <p style=\"/* ; */ color/**/: /* : */ #0f0\">字</p>";
+    let pages = layout(body, "");
+    let colors: Vec<_> = pages
+        .iter()
+        .flat_map(|page| page.items())
+        .filter_map(|item| match item {
+            crate::display::Item::Glyphs(run) => Some(run.color().to_array()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors, [[255, 0, 0, 255], [0, 255, 0, 255]]);
 }

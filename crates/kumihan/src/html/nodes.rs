@@ -9,7 +9,7 @@ use super::*;
 /// 開きタグ。
 pub(crate) struct OpenTag<'a> {
     /// 小文字にした名前（接頭辞を含む）。
-    pub(crate) name: String,
+    pub(crate) name: Cow<'a, str>,
     /// `<` と `>` を除いた中身。属性を読むのに使う。
     pub(crate) tag: &'a str,
     pub(crate) self_closing: bool,
@@ -32,7 +32,7 @@ pub(crate) fn local_of(name: &str) -> &str {
 pub(crate) enum Node<'a> {
     Open(OpenTag<'a>),
     /// 閉じタグの、小文字にした名前。
-    Close(String),
+    Close(Cow<'a, str>),
     /// 実体参照を戻した字か、CDATA の区画の中身そのまま。
     Text(Cow<'a, str>),
 }
@@ -47,6 +47,8 @@ pub(crate) struct Nodes<'a> {
     /// 次の字は `script`・`style` の中身。
     raw: bool,
     done: bool,
+    /// 字の参照の名前のうち、XML の 5 つと `nbsp` のほかを解く。
+    names: fn(&str) -> Option<&'static str>,
 }
 
 impl<'a> Nodes<'a> {
@@ -57,7 +59,14 @@ impl<'a> Nodes<'a> {
             queued: None,
             raw: false,
             done: false,
+            names: |_| None,
         }
+    }
+
+    /// 字の参照の名前も `names` で解く。
+    pub(crate) fn with_names(mut self, names: fn(&str) -> Option<&'static str>) -> Self {
+        self.names = names;
+        self
     }
 
     /// 読んでいる文書。
@@ -68,10 +77,11 @@ impl<'a> Nodes<'a> {
     /// 次の塊の前の字と、塊が表す節。
     fn step(&mut self) -> (Option<Cow<'a, str>>, Option<Node<'a>>) {
         let raw = std::mem::take(&mut self.raw);
+        let names = self.names;
         let text = |s: &'a str| {
             (!raw && !s.is_empty()).then(|| {
                 if s.contains('&') {
-                    Cow::Owned(decode_entities(s))
+                    Cow::Owned(decode_entities_with(s, names))
                 } else {
                     Cow::Borrowed(s)
                 }
@@ -102,7 +112,13 @@ impl<'a> Nodes<'a> {
     }
 
     fn tag(&mut self, tag: &'a str, start: usize) -> Option<Node<'a>> {
-        let name = qname_slice(tag).to_ascii_lowercase();
+        // たいていの本のタグ名は小文字なので、そのときは写さない。
+        let name = qname_slice(tag);
+        let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
         if name.is_empty() {
             return None;
         }

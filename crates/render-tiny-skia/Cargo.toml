@@ -13,15 +13,25 @@ categories = ["rendering", "graphics"]
 # `.crate` に入れるのはビルドに要る物と利用条件の文だけ。テストの字体と見本は入れない。
 include = ["/src/**", "/LICENSE"]
 
+[features]
+# `library_scan` の見本が、調べた書誌を JSON で書き出す。
+serde = ["hayate-kumihan/serde"]
+
 [dependencies]
-hayate-kumihan = { workspace = true }
+# 色の層の字形を色のまま描く。tiny-skia はこのクレートも使うので、増える物は無い。
+hayate-kumihan = { workspace = true, features = ["color-glyphs"] }
 tiny-skia.workspace = true
 
 [dev-dependencies]
 # tests/images.rs draws SVG images.
 # tests/rtl_fixtures.rs opens the EPUBs that `kumihan/tests/rtl_books` builds (a ZIP, embedded fonts).
-hayate-kumihan = { workspace = true, features = ["epub", "svg"] }
+# tests/gray_images.rs opens a comic (CBZ) to draw its spreads.
+hayate-kumihan = { workspace = true, features = ["comic", "epub", "svg", "test-strict-panics"] }
+# 透明の無い絵を作る（tests/image_memory.rs と取り消しのテスト）。
+image.workspace = true
 zip.workspace = true
+# `serde` の機能を入れた `library_scan` の見本が使う。
+serde_json = "1"
 
 # `wasm32-unknown-unknown` で実際に組んで描く確かめ（tools/wasm-smoke.mjs が読み込む）。
 [[example]]

@@ -1,14 +1,16 @@
 //! ページの上の点と本文の位置が、行き来できること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
     display::{GlyphRole, Transform},
     formats::Format,
-    Book, BookPosition, BookRange, Chapter, ChapterRange, CharOffset, Color, DisplayItem, Engine,
-    GlyphPlacement, LayoutSettings, OpenOptions, Page, TextRange,
+    BookBuilder, BookPosition, BookRange, ChapterRange, CharOffset, Color, Engine, Glyph,
+    LayoutSettings, OpenOptions, Page, TextRange,
 };
 
 const FONT: &str = concat!(
@@ -53,9 +55,9 @@ fn lay(body: &str, vertical: bool) -> Vec<Page> {
         .pages
 }
 
-fn glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|item| match item {
-        DisplayItem::Glyph(glyph) => Some(glyph),
+fn glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|item| match item {
+        Flat::Glyph(glyph) => Some(glyph),
         _ => None,
     })
 }
@@ -66,14 +68,14 @@ fn base_range(pages: &[Page], chars: &str) -> ChapterRange {
         .iter()
         .flat_map(glyphs)
         .filter(|g| g.role() == GlyphRole::Base && chars.contains(g.source_char()))
-        .map(GlyphPlacement::text_range)
+        .map(|g| g.text_range())
         .collect();
     let start = ranges.iter().map(|r| r.start()).min().unwrap();
     let end = ranges.iter().map(|r| r.end()).max().unwrap();
     ChapterRange::new(0, TextRange::new(start, end))
 }
 
-fn center(g: &GlyphPlacement) -> (f32, f32) {
+fn center(g: Glyph<'_>) -> (f32, f32) {
     let cell = g.cell();
     (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
 }
@@ -90,12 +92,12 @@ fn assert_marks_give_their_base(pages: &[Page], marks: &str, base: &str) -> usiz
             }
             let (x, y) = center(g);
             assert_eq!(
-                page.char_at_point(x, y),
+                page.char_at_point((x, y)),
                 Some(expected),
                 "{}",
                 g.source_char()
             );
-            let at = page.position_at_point(x, y).unwrap();
+            let at = page.position_at_point((x, y)).unwrap();
             assert!(
                 at >= expected.start() && at <= expected.end(),
                 "{}: {at:?} not in {expected:?}",
@@ -156,13 +158,13 @@ fn a_point_on_an_emphasis_mark_gives_the_character_it_marks() {
         let page = &lay("<p>これは<em>傍点</em>です</p>", vertical)[0];
         let marked: Vec<TextRange> = glyphs(page)
             .filter(|g| g.role() == GlyphRole::Base && "傍点".contains(g.source_char()))
-            .map(GlyphPlacement::text_range)
+            .map(|g| g.text_range())
             .collect();
         let found: Vec<ChapterRange> = glyphs(page)
             .filter(|g| g.role() == GlyphRole::Annotation)
             .map(|g| {
                 let (x, y) = center(g);
-                page.char_at_point(x, y).unwrap()
+                page.char_at_point((x, y)).unwrap()
             })
             .collect();
         assert_eq!(
@@ -183,7 +185,7 @@ fn a_reading_split_over_two_lines_gives_the_whole_base() {
     );
     for vertical in [false, true] {
         let pages = lay(&body, vertical);
-        let cross = |g: &GlyphPlacement| {
+        let cross = |g: Glyph<'_>| {
             let cell = g.cell();
             (if vertical { cell.x } else { cell.y }) as i32
         };
@@ -209,7 +211,7 @@ fn the_gap_between_the_letters_of_a_spread_reading_is_part_of_it() {
             .collect();
         let ((ax, ay), (bx, by)) = (center(marks[0]), center(marks[1]));
         assert_eq!(
-            page.char_at_point((ax + bx) / 2.0, (ay + by) / 2.0),
+            page.char_at_point(((ax + bx) / 2.0, (ay + by) / 2.0)),
             Some(base_range(std::slice::from_ref(page), "大丈夫")),
         );
     }
@@ -225,7 +227,7 @@ fn warichu_is_body_text_under_a_point() {
         for g in glyphs(page) {
             let (x, y) = center(g);
             assert_eq!(
-                page.char_at_point(x, y),
+                page.char_at_point((x, y)),
                 Some(ChapterRange::new(0, g.text_range()))
             );
         }
@@ -242,7 +244,7 @@ fn a_point_on_the_reading_of_a_link_is_on_the_link() {
         let mut seen = 0;
         for g in glyphs(page).filter(|g| g.role() == GlyphRole::Annotation) {
             let (x, y) = center(g);
-            assert!(page.link_at_point(x, y).is_some(), "{}", g.source_char());
+            assert!(page.link_at_point((x, y)).is_some(), "{}", g.source_char());
             seen += 1;
         }
         assert_eq!(seen, 2);
@@ -257,7 +259,7 @@ fn a_point_on_the_reading_of_a_link_is_on_the_link() {
             let (x, y) = center(g);
             let linked = g.source_char() != 'か' && g.source_char() != 'わ';
             assert_eq!(
-                page.link_at_point(x, y).is_some(),
+                page.link_at_point((x, y)).is_some(),
                 linked,
                 "{}",
                 g.source_char()
@@ -280,7 +282,7 @@ fn a_cluster_drawn_with_two_glyphs_stays_on_one_line_and_is_one_range() {
                 .filter(|(_, g)| "ｶﾞ".contains(g.source_char()))
                 .collect();
             assert_eq!(found.len(), 2, "{before}");
-            let cross = |g: &GlyphPlacement| {
+            let cross = |g: Glyph<'_>| {
                 let cell = g.cell();
                 if vertical {
                     cell.x
@@ -297,7 +299,7 @@ fn a_cluster_drawn_with_two_glyphs_stays_on_one_line_and_is_one_range() {
                     continue;
                 }
                 let (x, y) = center(g);
-                assert_eq!(page.char_at_point(x, y), Some(both), "{before}");
+                assert_eq!(page.char_at_point((x, y)), Some(both), "{before}");
             }
         }
     }
@@ -317,7 +319,7 @@ fn a_point_on_a_glyph_gives_its_character_and_the_caret_beside_it() {
                 continue;
             }
             let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
-            let found = page.char_at_point(x, y);
+            let found = page.char_at_point((x, y));
             if g.role() == GlyphRole::Base {
                 assert_eq!(
                     found,
@@ -331,7 +333,7 @@ fn a_point_on_a_glyph_gives_its_character_and_the_caret_beside_it() {
                     (cell.x + cell.width / 4.0, y)
                 };
                 assert_eq!(
-                    page.position_at_point(qx, qy),
+                    page.position_at_point((qx, qy)),
                     Some(BookPosition::new(0, g.text_range().start()))
                 );
                 base += 1;
@@ -346,9 +348,9 @@ fn a_point_on_a_glyph_gives_its_character_and_the_caret_beside_it() {
         assert!(base >= 10, "{base}");
         assert!(annotations >= 5, "{annotations}");
         // 余白には字が無い。挿入位置は、いちばん近い字から決まる。
-        assert_eq!(page.char_at_point(1.0, 1.0), None);
-        assert!(page.position_at_point(1.0, 1.0).is_some());
-        assert_eq!(page.char_at_point(f32::NAN, f32::NAN), None);
+        assert_eq!(page.char_at_point((1.0, 1.0)), None);
+        assert!(page.position_at_point((1.0, 1.0)).is_some());
+        assert_eq!(page.char_at_point((f32::NAN, f32::NAN)), None);
     }
 }
 
@@ -368,7 +370,7 @@ fn a_range_of_another_chapter_covers_nothing_on_the_page() {
 }
 
 #[test]
-fn a_ligature_covers_all_its_characters() {
+fn a_point_on_a_ligature_gives_the_letter_under_it() {
     let page = &lay("<p>office affix fi fl</p>", false)[0];
     let mut ligatures = 0;
     for g in glyphs(page) {
@@ -376,10 +378,12 @@ fn a_ligature_covers_all_its_characters() {
             continue;
         }
         let cell = g.cell();
-        for part in [0.1, 0.9] {
+        let (start, end) = (g.text_range().start().get(), g.text_range().end().get());
+        for (share, letter) in [(0.05, start), (0.95, end - 1)] {
+            let range = TextRange::new(CharOffset::new(letter), CharOffset::new(letter + 1));
             assert_eq!(
-                page.char_at_point(cell.x + cell.width * part, cell.y + cell.height / 2.0),
-                Some(ChapterRange::new(0, g.text_range()))
+                page.char_at_point((cell.x + cell.width * share, cell.y + cell.height / 2.0)),
+                Some(ChapterRange::new(0, range))
             );
         }
         ligatures += 1;
@@ -407,7 +411,7 @@ fn a_glyph_of_a_turned_box_is_found_where_it_is_drawn() {
             let (lx, ly) = (cell.width / 2.0, cell.height / 2.0);
             let (x, y) = (cell.x + a * lx + c * ly + e, cell.y + b * lx + d * ly + f);
             assert_eq!(
-                page.char_at_point(x, y),
+                page.char_at_point((x, y)),
                 Some(ChapterRange::new(0, g.text_range())),
                 "{turn} {}",
                 g.source_char()
@@ -420,18 +424,14 @@ fn a_glyph_of_a_turned_box_is_found_where_it_is_drawn() {
 
 #[test]
 fn a_range_over_two_chapters_covers_each_page_and_gives_the_whole_text() {
-    let mut first = Chapter::default();
-    first.linear = true;
-    first.xhtml = "<html><body><p>あいうえお</p></body></html>".to_string();
-    let mut second = Chapter::default();
-    second.linear = true;
-    second.xhtml = "<html><body><p>かきくけこ</p></body></html>".to_string();
-    let mut book = Book::default();
-    book.chapters.push(first);
-    book.chapters.push(second);
+    let book = BookBuilder::new()
+        .chapter_html("a.xhtml", "<html><body><p>あいうえお</p></body></html>")
+        .chapter_html("b.xhtml", "<html><body><p>かきくけこ</p></body></html>")
+        .build()
+        .unwrap();
     let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
     let range = BookRange::new(at(0, 3), at(1, 2));
-    assert_eq!(book.text_in(range), "えおかき");
+    assert_eq!(book.text_in(range).unwrap(), "えおかき");
     let engine = Engine::builder().system_fonts(false).build();
     let mut engine = engine;
     let font = engine.load_user_font_file(FONT).unwrap();
@@ -447,12 +447,12 @@ fn a_range_over_two_chapters_covers_each_page_and_gives_the_whole_text() {
         let rects = page.rects_for_range(range);
         glyphs(page)
             .filter(|g| {
-                let (x, y) = center(g);
+                let (x, y) = center(*g);
                 rects
                     .iter()
                     .any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
             })
-            .map(GlyphPlacement::source_char)
+            .map(|g| g.source_char())
             .collect::<String>()
     };
     assert_eq!(pages.iter().map(chars).collect::<String>(), "えおかき");
@@ -469,8 +469,8 @@ fn text_hidden_with_visibility_cannot_be_pointed_at() {
         let mut seen = 0;
         for g in glyphs(page).filter(|g| "隠れた".contains(g.source_char())) {
             let (x, y) = center(g);
-            assert_eq!(page.char_at_point(x, y), None, "{}", g.source_char());
-            let at = page.position_at_point(x, y).unwrap().char_offset;
+            assert_eq!(page.char_at_point((x, y)), None, "{}", g.source_char());
+            let at = page.position_at_point((x, y)).unwrap().char_offset;
             assert!(
                 at.get() <= hidden.start().get() || at.get() >= hidden.end().get(),
                 "{at:?}"
@@ -492,7 +492,7 @@ fn text_that_is_only_transparent_can_still_be_pointed_at() {
     for g in glyphs(page) {
         let (x, y) = center(g);
         assert_eq!(
-            page.char_at_point(x, y),
+            page.char_at_point((x, y)),
             Some(ChapterRange::new(0, g.text_range()))
         );
     }
@@ -508,8 +508,8 @@ fn the_two_point_lookups_choose_the_same_box_where_boxes_overlap() {
     )[0];
     for g in glyphs(page) {
         let (x, y) = center(g);
-        let found = page.char_at_point(x, y).unwrap();
-        let at = page.position_at_point(x, y).unwrap();
+        let found = page.char_at_point((x, y)).unwrap();
+        let at = page.position_at_point((x, y)).unwrap();
         assert!(at >= found.start() && at <= found.end(), "{at:?} {found:?}");
     }
 }
@@ -523,7 +523,7 @@ fn a_reading_of_hidden_text_cannot_be_pointed_at() {
     let mut seen = 0;
     for g in glyphs(page).filter(|g| "海うみ".contains(g.source_char())) {
         let (x, y) = center(g);
-        assert_eq!(page.char_at_point(x, y), None, "{}", g.source_char());
+        assert_eq!(page.char_at_point((x, y)), None, "{}", g.source_char());
         seen += 1;
     }
     assert_eq!(seen, 3);

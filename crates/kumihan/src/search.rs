@@ -46,19 +46,103 @@
 
 pub(crate) mod words;
 
+use crate::control::{CancelToken, LayoutControl};
 use std::sync::Arc;
 
 use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 use crate::book::{Book, NonLinear};
+use crate::chapter_cache::Admit;
+use crate::error::{Error, Result};
 use crate::html;
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
-use crate::{Color, Highlight};
+
+/// What a search found.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct SearchResults {
+    /// The hits, in reading order.
+    pub hits: Vec<SearchHit>,
+    /// The chapters that could not be searched, in reading order. They give no
+    /// hits, so an empty [`hits`](Self::hits) does not mean the book has no
+    /// match unless this is empty too.
+    pub unread: Vec<UnreadChapter>,
+    /// The search stopped at [`SearchOptions::max_hits`], or at 10,000 hits,
+    /// the most that one search gives. There may or may not be more hits, and
+    /// `unread` covers only the chapters searched until then.
+    ///
+    /// To go on, search again with [`SearchOptions::after`] set to the range of
+    /// the last hit.
+    pub stopped: bool,
+}
+
+/// What a search that handed its hits to a function did.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct SearchSummary {
+    /// The number of hits handed over.
+    pub hits: usize,
+    /// The chapters that could not be searched, in reading order.
+    pub unread: Vec<UnreadChapter>,
+    /// The search stopped at [`SearchOptions::max_hits`], at 10,000 hits (the
+    /// most that one search hands over), or because the function returned
+    /// `false`. There may or may not be more hits, and `unread` covers only the
+    /// chapters searched until then.
+    ///
+    /// To go on, search again with [`SearchOptions::after`] set to the range of
+    /// the last hit.
+    pub stopped: bool,
+}
+
+/// A chapter that could not be read, so that what a function answers leaves it
+/// out.
+///
+/// Two are equal when they name the same chapter and their errors have the same
+/// [`Error::kind`]; the messages and the underlying errors are not compared.
+///
+/// With the `serde` feature the error is written as its `kind` and its
+/// `message`. Act on `kind`; `message` is for people to read, and its words
+/// change between versions.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct UnreadChapter {
+    /// The chapter's index in the reading order.
+    pub chapter_index: usize,
+    /// Why it was not read. [`Error::chapter_index`] gives the chapter too.
+    /// A message longer than 512 bytes is cut to fit and ends in `…`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(serialize_with = "crate::serde_shapes::error")
+    )]
+    pub error: Error,
+}
+
+impl UnreadChapter {
+    /// 章の番号を付け、長い文は切る。
+    pub(crate) fn new(chapter_index: usize, error: Error) -> Self {
+        Self {
+            chapter_index,
+            error: error
+                .in_chapter(chapter_index)
+                .shortened(MAX_UNREAD_MESSAGE_BYTES),
+        }
+    }
+}
+
+impl PartialEq for UnreadChapter {
+    fn eq(&self, other: &Self) -> bool {
+        self.chapter_index == other.chapter_index && self.error.kind() == other.error.kind()
+    }
+}
+
+impl Eq for UnreadChapter {}
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SearchHit {
     /// The characters of the hit, in the chapter's plain text.
     pub range: ChapterRange,
@@ -69,7 +153,7 @@ pub struct SearchHit {
     /// hit's range stays whole.
     ///
     /// For a result list this and [`snippet_match`](SearchHit::snippet_match)
-    /// are enough. [`assist::hit_context`](crate::assist::hit_context) reads
+    /// are enough. [`Book::hit_context`](crate::book::Book::hit_context) reads
     /// the book again, and gives as much context as you ask for, with its line
     /// ends.
     pub snippet: String,
@@ -94,6 +178,11 @@ pub struct SearchHit {
 /// Whether a layout shows a search hit; see [`SearchHit::visibility`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "kebab-case")
+)]
 pub enum HitVisibility {
     /// The styles were not looked at.
     #[default]
@@ -117,6 +206,11 @@ impl SearchHit {
 /// What to search for and how; see the fields. [`Default::default()`] is a case-sensitive plain-text search of the reading flow.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct SearchOptions {
     /// Default true (historical behaviour).
     pub case_sensitive: bool,
@@ -135,6 +229,21 @@ pub struct SearchOptions {
     pub chapter_start: usize,
     /// Chapter to stop before; `None` searches to the end.
     pub chapter_end: Option<usize>,
+    /// Give only the hits after this range, to go on from the last hit of an
+    /// earlier search with the same query and options.
+    ///
+    /// Hits are ordered by chapter, then by where they start, then by where
+    /// they end. Only those that come later in this order are given, so a hit
+    /// that overlaps the range but starts later is given too. The range need
+    /// not be that of a hit, and offsets past the end of the chapter leave
+    /// nothing of that chapter. Chapters before the chapter of the range are
+    /// not read, so they are not listed as unread again. With
+    /// [`chapter_start`](SearchOptions::chapter_start) both apply.
+    ///
+    /// Going on within a chapter searches the whole chapter again: with `h`
+    /// hits in one chapter and `m` hits a call, the chapter is searched about
+    /// `h / m` times.
+    pub after: Option<ChapterRange>,
     /// Hit cap for this call; 0 uses the built-in cap
     /// (10,000). Larger values are clamped to the built-in cap.
     pub max_hits: usize,
@@ -201,8 +310,8 @@ pub struct SearchOptions {
     /// Leave out the hits that would be [`HitVisibility::Hidden`]. Default
     /// false. They do not count towards [`SearchOptions::max_hits`]. Only the
     /// [`BookSession`](crate::BookSession) searches can do this; call those.
-    /// [`search_book`] and [`search_book_each`] give
-    /// [`SearchError::InvalidInput`] for it.
+    /// [`Book::search`] and [`Book::search_each`] give
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) for it.
     pub skip_hidden: bool,
 }
 
@@ -223,6 +332,7 @@ impl Default for SearchOptions {
             regex: false,
             chapter_start: 0,
             chapter_end: None,
+            after: None,
             max_hits: 0,
             non_linear: NonLinear::OutOfFlow,
             readings: false,
@@ -233,30 +343,6 @@ impl Default for SearchOptions {
         }
     }
 }
-
-/// Why a search could not be run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SearchError {
-    /// The regex did not compile (message from the regex crate).
-    InvalidRegex(String),
-    /// Query exceeds the length cap for its mode.
-    QueryTooLong,
-    /// An option that this function cannot follow (the message says which).
-    InvalidInput(String),
-}
-
-impl std::fmt::Display for SearchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SearchError::InvalidRegex(msg) => write!(f, "invalid regular expression: {msg}"),
-            SearchError::QueryTooLong => write!(f, "search query too long"),
-            SearchError::InvalidInput(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for SearchError {}
 
 /// Stands in for a compiled regular expression when the `regex` feature is off. It is
 /// never built (a regular-expression search is refused first), and it finds nothing.
@@ -286,6 +372,8 @@ impl NoRegex {
 }
 
 const MAX_SEARCH_HITS: usize = 10_000;
+/// 読めなかった章の知らせに残す文の上限。章の数だけ持つので切る。
+const MAX_UNREAD_MESSAGE_BYTES: usize = 512;
 const MAX_PLAIN_QUERY_CHARS: usize = 256;
 const MAX_REGEX_QUERY_CHARS: usize = 1024;
 
@@ -914,77 +1002,186 @@ fn is_covered(ranges: &[TextRange], start: usize, end: usize) -> bool {
     after > 0 && end <= ranges[after - 1].end().get()
 }
 
-/// All search hits as highlights in one colour, ready for
-/// [`Page::apply_highlights`](crate::Page::apply_highlights).
-pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
-    hits.iter()
-        .map(|hit| Highlight {
-            range: hit.range,
-            color,
-        })
-        .collect()
-}
-
-/// Search the book for `query` and collect the hits, in reading order. Use [`search_book_each`] to stream them.
-pub fn search_book(
-    book: &Book,
-    query: &str,
-    options: &SearchOptions,
-) -> Result<Vec<SearchHit>, SearchError> {
-    crate::book::guarded(
-        || Ok(Vec::new()),
-        || {
-            let mut hits = Vec::new();
-            search_book_each(book, query, options, &mut |hit| {
-                hits.push(hit);
-                true
-            })?;
-            Ok(hits)
-        },
-    )
-}
-
-/// Streaming search: each hit is handed to `on_hit` as soon as
-/// it is found, chapter by chapter, so hosts can show results
-/// incrementally or stop early. Return `false` from `on_hit`
-/// to stop; the number of hits delivered is returned. Combine
-/// with `chapter_start`/`chapter_end`/`max_hits` in
-/// [`SearchOptions`] to page through a large book.
-pub fn search_book_each(
-    book: &Book,
-    query: &str,
-    options: &SearchOptions,
-    on_hit: &mut dyn FnMut(SearchHit) -> bool,
-) -> Result<usize, SearchError> {
-    if options.skip_hidden {
-        return Err(SearchError::InvalidInput(
-            "skip_hidden needs the styles: search with BookSession::search".to_string(),
-        ));
+impl Book {
+    /// Search the book for `query` and collect the hits, in reading order. Use [`Book::search_each`] to stream them.
+    ///
+    /// A regular expression that does not compile is an
+    /// [`ErrorKind::InvalidRegex`](crate::ErrorKind::InvalidRegex); a query that is
+    /// too long, or an option this function cannot follow, is an
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    ///
+    /// A chapter that cannot be read gives no hits and is listed in
+    /// [`SearchResults::unread`]; the other chapters are searched. `Err` is for
+    /// what keeps the whole search from running.
+    pub fn search(&self, query: &str, options: &SearchOptions) -> Result<SearchResults> {
+        crate::book::guard(|| collect_hits(|on_hit| self.search_each(query, options, on_hit)))
     }
-    search_each_hidden(book, query, options, None, on_hit)
+
+    /// Streaming search: each hit is handed to `on_hit` as soon as
+    /// it is found, chapter by chapter, so hosts can show results
+    /// incrementally or stop early. Return `false` from `on_hit`
+    /// to stop. Combine with `chapter_start`/`chapter_end`/`after`/`max_hits` in
+    /// [`SearchOptions`] to page through a large book.
+    ///
+    /// A chapter that cannot be read is listed in [`SearchSummary::unread`] and the
+    /// other chapters are searched. A chapter may fail after some of its hits were
+    /// handed over: those hits are good, are counted in [`SearchSummary::hits`],
+    /// and the chapter is listed as unread all the same. A panic of `on_hit`
+    /// reaches the caller as it is.
+    pub fn search_each(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        on_hit: &mut dyn FnMut(SearchHit) -> bool,
+    ) -> Result<SearchSummary> {
+        if options.skip_hidden {
+            return Err(Error::invalid_input(
+                "skip_hidden needs the styles: search with BookSession::search",
+            ));
+        }
+        search_each_hidden(
+            self,
+            query,
+            options,
+            None,
+            on_hit,
+            &mut LayoutControl::new(),
+        )
+    }
+
+    /// [`Book::search`] that stops when `cancel` is cancelled. It looks at the
+    /// token before each chapter and after each hit, so the chapter being read
+    /// is finished first.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::search`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled); the hits found
+    /// before are not returned.
+    pub fn search_with(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        cancel: &CancelToken,
+    ) -> Result<SearchResults> {
+        crate::book::guard(|| {
+            collect_hits(|on_hit| self.search_each_with(query, options, on_hit, cancel))
+        })
+    }
+
+    /// [`Book::search_each`] that stops when `cancel` is cancelled, which
+    /// `on_hit` may do. It looks at the token before each chapter and after
+    /// each hit.
+    ///
+    /// Stopping by returning `false` from `on_hit` gives `Ok` with
+    /// [`SearchSummary::stopped`] set. Cancelling gives `Err`, also when
+    /// `on_hit` cancels and returns `false`; the hits already handed over stay
+    /// good.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Book::search_each`], and
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled).
+    pub fn search_each_with(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        on_hit: &mut dyn FnMut(SearchHit) -> bool,
+        cancel: &CancelToken,
+    ) -> Result<SearchSummary> {
+        if options.skip_hidden {
+            return Err(Error::invalid_input(
+                "skip_hidden needs the styles: search with BookSession::search",
+            ));
+        }
+        search_each_hidden(
+            self,
+            query,
+            options,
+            None,
+            on_hit,
+            &mut LayoutControl::from(cancel),
+        )
+    }
 }
 
-/// `search_book_each` と同じ。`hidden_of` があれば、当たりのある章の番号を渡し、返った範囲の字
+/// `each` が渡す当たりを集める。読めなかった章の当たりは、渡った分も除く。
+pub(crate) fn collect_hits(
+    each: impl FnOnce(&mut dyn FnMut(SearchHit) -> bool) -> Result<SearchSummary>,
+) -> Result<SearchResults> {
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let summary = each(&mut |hit| {
+        hits.push(hit);
+        true
+    })?;
+    // `unread` は章の番号の順。
+    hits.retain(|hit| {
+        summary
+            .unread
+            .binary_search_by_key(&hit.range.chapter_index(), |unread| unread.chapter_index)
+            .is_err()
+    });
+    Ok(SearchResults {
+        hits,
+        unread: summary.unread,
+        stopped: summary.stopped,
+    })
+}
+
+/// [`Book::search_each`] と同じ。`hidden_of` があれば、当たりのある章の番号を渡し、返った範囲の字
 /// だけの当たりを隠れたものとする（`skip_hidden` なら渡さない）。無ければ調べない。
 pub(crate) fn search_each_hidden(
     book: &Book,
     query: &str,
     options: &SearchOptions,
-    mut hidden_of: Option<&mut dyn FnMut(usize) -> Arc<Vec<TextRange>>>,
+    hidden_of: Option<&mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>>,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
-) -> Result<usize, SearchError> {
+    control: &mut LayoutControl<'_>,
+) -> Result<SearchSummary> {
+    // ライブラリの側の panic は `Err` にし、`on_hit` の panic はそのまま呼ぶ側へ返す。
+    let mut host_panic = None;
+    let token = control.token().cloned();
+    let result = crate::book::guard(|| {
+        control.check()?;
+        search_chapters(book, query, options, hidden_of, control, &mut |hit| {
+            let more = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_hit(hit)))
+                .unwrap_or_else(|payload| {
+                    host_panic = Some(payload);
+                    false
+                });
+            // `on_hit` が取り消したら、次の当たりを渡さない。
+            more && !token.as_ref().is_some_and(CancelToken::is_cancelled)
+        })
+    });
+    if let Some(payload) = host_panic {
+        std::panic::resume_unwind(payload);
+    }
+    control.check()?;
+    result
+}
+
+fn search_chapters(
+    book: &Book,
+    query: &str,
+    options: &SearchOptions,
+    mut hidden_of: Option<&mut dyn FnMut(usize) -> Result<Arc<Vec<TextRange>>>>,
+    control: &mut LayoutControl<'_>,
+    on_hit: &mut dyn FnMut(SearchHit) -> bool,
+) -> Result<SearchSummary> {
+    #[cfg(test)]
+    crate::book::fault::check("query");
     let query_chars = query.chars().count();
     if options.regex {
         if query_chars > MAX_REGEX_QUERY_CHARS {
-            return Err(SearchError::QueryTooLong);
+            return Err(Error::invalid_input("search query too long"));
         }
         if query.trim().is_empty() {
-            return Ok(0);
+            return Ok(SearchSummary::default());
         }
     } else if query_chars > MAX_PLAIN_QUERY_CHARS * 4 {
         // Raw cap before normalization; the normalized cap is
         // checked below. (Whitespace-heavy queries shrink.)
-        return Err(SearchError::QueryTooLong);
+        return Err(Error::invalid_input("search query too long"));
     }
 
     // The query is searched in its composed form, as the text is.
@@ -1002,7 +1199,7 @@ pub(crate) fn search_each_hidden(
                 .size_limit(1 << 20)
                 .dfa_size_limit(1 << 20)
                 .build()
-                .map_err(|e| SearchError::InvalidRegex(e.to_string()))?,
+                .map_err(Error::regex)?,
         )
     } else {
         None
@@ -1011,9 +1208,7 @@ pub(crate) fn search_each_hidden(
     // caller learns the feature is off instead of getting no hits.
     #[cfg(not(feature = "regex"))]
     if options.regex {
-        return Err(SearchError::InvalidRegex(
-            "regular expressions (feature `regex` is disabled)".to_string(),
-        ));
+        return Err(Error::regex_off());
     }
     #[cfg(not(feature = "regex"))]
     let compiled: Option<NoRegex> = None;
@@ -1028,10 +1223,10 @@ pub(crate) fn search_each_hidden(
         q
     };
     if plain_query.len() > MAX_PLAIN_QUERY_CHARS {
-        return Err(SearchError::QueryTooLong);
+        return Err(Error::invalid_input("search query too long"));
     }
     if !options.regex && plain_query.is_empty() {
-        return Ok(0);
+        return Ok(SearchSummary::default());
     }
 
     let cap = if options.max_hits == 0 {
@@ -1040,240 +1235,280 @@ pub(crate) fn search_each_hidden(
         options.max_hits.min(MAX_SEARCH_HITS)
     };
     let mut delivered = 0usize;
+    let mut unread = Vec::new();
+    let mut stopped = false;
     let chapter_end = options
         .chapter_end
         .unwrap_or(book.chapters.len())
         .min(book.chapters.len());
+    let first_chapter = options.after.map_or(options.chapter_start, |after| {
+        options.chapter_start.max(after.chapter_index())
+    });
+    // Auxiliary (linear="no") chapters are not part of the main text search
+    // unless the caller puts them in flow.
+    let searched = |ci: usize, linear: bool| {
+        ci >= first_chapter && ci < chapter_end && options.non_linear.includes_linear(linear)
+    };
+    let total = book
+        .chapters
+        .iter()
+        .enumerate()
+        .filter(|&(ci, chapter)| searched(ci, chapter.linear))
+        .count();
+    let mut done = 0;
     for (ci, chapter) in book.chapters.iter().enumerate() {
-        if ci < options.chapter_start || ci >= chapter_end {
+        control.check()?;
+        if !searched(ci, chapter.linear) {
             continue;
         }
-        // Auxiliary (linear="no") chapters are not part of the
-        // main text search unless the caller puts them in flow.
-        if !options.non_linear.includes(chapter) {
-            continue;
-        }
-        let (plain, readings) = if options.readings {
-            let (plain, blocks) = html::plain_text_and_blocks(&chapter.xhtml, &chapter.href);
-            (plain.chars().collect(), searchable_readings(&blocks))
-        } else {
-            let plain: Vec<char> = html::chapter_plain_text(chapter).chars().collect();
-            (plain, Vec::new())
-        };
-        // In regex mode, case folding is the regex engine's job;
-        // normalizing here too would break escapes/classes.
-        let text_options = SearchOptions {
-            case_sensitive: if options.regex {
-                true
-            } else {
-                options.case_sensitive
-            },
-            ..*options
-        };
-        let q = &plain_query;
-        // 隠れた字の範囲は、当たりのある章だけで求める。
-        let mut ranges = None;
-        let mut deliver = |start: usize, end: usize, in_reading: bool| {
-            let visibility = match hidden_of.as_mut() {
-                None => HitVisibility::NotChecked,
-                Some(hidden_of) => {
-                    let ranges: &Arc<Vec<TextRange>> = ranges.get_or_insert_with(|| hidden_of(ci));
-                    if is_covered(ranges, start, end) {
-                        HitVisibility::Hidden
-                    } else {
-                        HitVisibility::Visible
-                    }
-                }
+        let mut hidden_failed = None;
+        let more = crate::book::guard(|| {
+            let Some(handle) = book.chapter(ci) else {
+                return Ok(true);
             };
-            if visibility == HitVisibility::Hidden && options.skip_hidden {
-                return true;
-            }
-            delivered += 1;
-            let mut hit = make_hit(ci, &plain, start, end, in_reading);
-            hit.visibility = visibility;
-            on_hit(hit) && delivered < cap
-        };
+            // 読めなければ、ここで章の失敗にする。
+            let xhtml = handle.shared_xhtml()?;
+            let (plain, readings) = if options.readings {
+                let (plain, blocks) = html::plain_text_and_blocks(&xhtml, handle.href());
+                (
+                    plain.chars().collect::<Vec<char>>(),
+                    searchable_readings(&blocks),
+                )
+            } else {
+                // 本の全部の章をなめるので、空きがあるときだけ覚える。
+                let text = book.cached_text(ci, Admit::IfRoom)?.unwrap_or_default();
+                (text.chars().collect::<Vec<char>>(), Vec::new())
+            };
+            // In regex mode, case folding is the regex engine's job;
+            // normalizing here too would break escapes/classes.
+            let text_options = SearchOptions {
+                case_sensitive: if options.regex {
+                    true
+                } else {
+                    options.case_sensitive
+                },
+                ..*options
+            };
+            let q = &plain_query;
+            // 隠れた字の範囲は、当たりのある章だけで求める。
+            let mut ranges: Option<Arc<Vec<TextRange>>> = None;
+            // この章の中で、ここより後の当たりだけを渡す。当たりは始まり、終わりの順に来る。
+            let after = options
+                .after
+                .filter(|after| after.chapter_index() == ci)
+                .map(|after| (after.range().start().get(), after.range().end().get()));
+            let mut deliver = |start: usize, end: usize, in_reading: bool| {
+                if after.is_some_and(|after| (start, end) <= after) {
+                    return true;
+                }
+                let visibility = match hidden_of.as_mut() {
+                    None => HitVisibility::NotChecked,
+                    Some(hidden_of) => {
+                        if ranges.is_none() {
+                            match hidden_of(ci) {
+                                Ok(found) => ranges = Some(found),
+                                Err(error) => {
+                                    hidden_failed = Some(error);
+                                    return false;
+                                }
+                            }
+                        }
+                        if ranges
+                            .as_ref()
+                            .is_some_and(|ranges| is_covered(ranges, start, end))
+                        {
+                            HitVisibility::Hidden
+                        } else {
+                            HitVisibility::Visible
+                        }
+                    }
+                };
+                if visibility == HitVisibility::Hidden && options.skip_hidden {
+                    return true;
+                }
+                #[cfg(test)]
+                crate::book::fault::check("hit");
+                let mut hit = make_hit(ci, &plain, start, end, in_reading);
+                hit.visibility = visibility;
+                let more = on_hit(hit);
+                delivered += 1;
+                more && delivered < cap
+            };
 
-        // The buffers of the search of the text itself are freed before the
-        // text with readings is built.
-        let mut text_hits: Vec<(usize, usize)> = Vec::new();
-        {
-            // Whether composing may have anything to do is noted on the way.
-            let mut marks = false;
-            let input: Vec<(char, usize)> = plain
-                .iter()
-                .enumerate()
-                .map(|(i, &c)| {
-                    marks |= may_combine(c);
-                    (c, i)
-                })
-                .collect();
-            let composed_text = marks
-                .then(|| composed(&input, options.normalize_width))
-                .flatten();
+            // The buffers of the search of the text itself are freed before the
+            // text with readings is built.
+            let mut text_hits: Vec<(usize, usize)> = Vec::new();
+            {
+                // Whether composing may have anything to do is noted on the way.
+                let mut marks = false;
+                let input: Vec<(char, usize)> = plain
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| {
+                        marks |= may_combine(c);
+                        (c, i)
+                    })
+                    .collect();
+                let composed_text = marks
+                    .then(|| composed(&input, options.normalize_width))
+                    .flatten();
+                let (stream, absorbed) = match &composed_text {
+                    Some(composed) => (&composed.chars, &composed.absorbed[..]),
+                    None => (&input, &[][..]),
+                };
+                let (norm, map) = normalize_stream(stream, &text_options, true);
+                let in_text = |start: usize| norm[start..start + q.len()] == q[..];
+                let boundaries = options.whole_words.then(|| words::word_boundaries(&plain));
+                // Two matches within one letter give the same hit once.
+                let mut reached = 0;
+                let mut walks = Walks::default();
+                let mut text_range = |start: usize, end: usize| {
+                    if map[end - 1] < reached {
+                        return None;
+                    }
+                    let range = matched_range(
+                        &input,
+                        &map,
+                        absorbed,
+                        boundaries.as_deref(),
+                        options,
+                        (start, end),
+                        &mut walks,
+                    )
+                    .filter(|range| range.1 > reached)?;
+                    reached = range.1;
+                    Some(range)
+                };
+                if readings.is_empty() {
+                    let more = for_each_match(
+                        &norm,
+                        compiled.as_ref(),
+                        q.len(),
+                        in_text,
+                        &mut |start, end| match text_range(start, end) {
+                            Some((start, end)) => deliver(start, end, false),
+                            None => true,
+                        },
+                    );
+                    if !more {
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+                for_each_match(
+                    &norm,
+                    compiled.as_ref(),
+                    q.len(),
+                    in_text,
+                    &mut |start, end| {
+                        text_hits.extend(text_range(start, end));
+                        true
+                    },
+                );
+            }
+
+            let (input, spans) = with_readings(&plain, &readings);
+            let composed_text = composed(&input, options.normalize_width);
             let (stream, absorbed) = match &composed_text {
                 Some(composed) => (&composed.chars, &composed.absorbed[..]),
                 None => (&input, &[][..]),
             };
             let (norm, map) = normalize_stream(stream, &text_options, true);
-            let in_text = |start: usize| norm[start..start + q.len()] == q[..];
-            let boundaries = options.whole_words.then(|| words::word_boundaries(&plain));
-            // Two matches within one letter give the same hit once.
+            let boundaries = options.whole_words.then(|| {
+                let chars: Vec<char> = input.iter().map(|&(c, _)| c).collect();
+                words::word_boundaries(&chars)
+            });
+            let from_reading = |i: usize| spans[map[i]].from_reading;
+            let full: Vec<Option<char>> = q.iter().map(|&c| full_size_kana(c)).collect();
+            let in_reading = |start: usize| {
+                q.iter().enumerate().all(|(k, &wanted)| {
+                    let found = norm[start + k];
+                    found == wanted || (full[k] == Some(found) && from_reading(start + k))
+                })
+            };
+            let mut reading_hits: Vec<(usize, usize)> = Vec::new();
+            let mut last = None;
             let mut reached = 0;
             let mut walks = Walks::default();
-            let mut text_range = |start: usize, end: usize| {
-                if map[end - 1] < reached {
-                    return None;
-                }
-                let range = matched_range(
-                    &input,
-                    &map,
-                    absorbed,
-                    boundaries.as_deref(),
-                    options,
-                    (start, end),
-                    &mut walks,
-                )
-                .filter(|range| range.1 > reached)?;
-                reached = range.1;
-                Some(range)
-            };
-            if readings.is_empty() {
-                let more = for_each_match(
-                    &norm,
-                    compiled.as_ref(),
-                    q.len(),
-                    in_text,
-                    &mut |start, end| match text_range(start, end) {
-                        Some((start, end)) => deliver(start, end, false),
-                        None => true,
-                    },
-                );
-                if !more {
-                    return Ok(delivered);
-                }
-                continue;
-            }
             for_each_match(
                 &norm,
                 compiled.as_ref(),
                 q.len(),
-                in_text,
+                in_reading,
                 &mut |start, end| {
-                    text_hits.extend(text_range(start, end));
+                    // Matches that touch no reading are the text matches again.
+                    if !(start..end).any(from_reading) || map[end - 1] < reached {
+                        return true;
+                    }
+                    let matched = matched_range(
+                        &input,
+                        &map,
+                        absorbed,
+                        boundaries.as_deref(),
+                        options,
+                        (start, end),
+                        &mut walks,
+                    );
+                    if let Some((first, after)) = matched {
+                        reached = after;
+                        let range = (spans[first].start as usize, spans[after - 1].end as usize);
+                        // Two matches inside one reading cover the same base.
+                        if last != Some(range) && !same_spot(&text_hits, range) {
+                            reading_hits.push(range);
+                        }
+                        last = Some(range);
+                    }
                     true
                 },
             );
-        }
 
-        let (input, spans) = with_readings(&plain, &readings);
-        let composed_text = composed(&input, options.normalize_width);
-        let (stream, absorbed) = match &composed_text {
-            Some(composed) => (&composed.chars, &composed.absorbed[..]),
-            None => (&input, &[][..]),
-        };
-        let (norm, map) = normalize_stream(stream, &text_options, true);
-        let boundaries = options.whole_words.then(|| {
-            let chars: Vec<char> = input.iter().map(|&(c, _)| c).collect();
-            words::word_boundaries(&chars)
-        });
-        let from_reading = |i: usize| spans[map[i]].from_reading;
-        let full: Vec<Option<char>> = q.iter().map(|&c| full_size_kana(c)).collect();
-        let in_reading = |start: usize| {
-            q.iter().enumerate().all(|(k, &wanted)| {
-                let found = norm[start + k];
-                found == wanted || (full[k] == Some(found) && from_reading(start + k))
-            })
-        };
-        let mut reading_hits: Vec<(usize, usize)> = Vec::new();
-        let mut last = None;
-        let mut reached = 0;
-        let mut walks = Walks::default();
-        for_each_match(
-            &norm,
-            compiled.as_ref(),
-            q.len(),
-            in_reading,
-            &mut |start, end| {
-                // Matches that touch no reading are the text matches again.
-                if !(start..end).any(from_reading) || map[end - 1] < reached {
-                    return true;
-                }
-                let matched = matched_range(
-                    &input,
-                    &map,
-                    absorbed,
-                    boundaries.as_deref(),
-                    options,
-                    (start, end),
-                    &mut walks,
-                );
-                if let Some((first, after)) = matched {
-                    reached = after;
-                    let range = (spans[first].start as usize, spans[after - 1].end as usize);
-                    // Two matches inside one reading cover the same base.
-                    if last != Some(range) && !same_spot(&text_hits, range) {
-                        reading_hits.push(range);
+            let mut text_hits = text_hits.into_iter().peekable();
+            let mut reading_hits = reading_hits.into_iter().peekable();
+            loop {
+                let from_text = match (text_hits.peek(), reading_hits.peek()) {
+                    (Some(text), Some(reading)) => text.0 <= reading.0,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => break,
+                };
+                let next = if from_text {
+                    text_hits.next()
+                } else {
+                    reading_hits.next()
+                };
+                if let Some((start, end)) = next {
+                    if !deliver(start, end, !from_text) {
+                        return Ok(false);
                     }
-                    last = Some(range);
-                }
-                true
-            },
-        );
-
-        let mut text_hits = text_hits.into_iter().peekable();
-        let mut reading_hits = reading_hits.into_iter().peekable();
-        loop {
-            let from_text = match (text_hits.peek(), reading_hits.peek()) {
-                (Some(text), Some(reading)) => text.0 <= reading.0,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-            let next = if from_text {
-                text_hits.next()
-            } else {
-                reading_hits.next()
-            };
-            if let Some((start, end)) = next {
-                if !deliver(start, end, !from_text) {
-                    return Ok(delivered);
                 }
             }
+            Ok(true)
+        });
+        let more = match hidden_failed {
+            Some(error) => Err(error),
+            None => more,
+        };
+        match more {
+            Ok(true) => {}
+            Ok(false) => {
+                stopped = true;
+                break;
+            }
+            Err(error) => unread.push(UnreadChapter::new(ci, error)),
         }
+        done += 1;
+        control.report(done, total, ci);
     }
-    Ok(delivered)
+    Ok(SearchSummary {
+        hits: delivered,
+        unread,
+        stopped,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn search_highlights_cover_each_hit_in_one_colour() {
-        let hit = |chapter_index, offset, len| SearchHit {
-            range: ChapterRange::new(
-                chapter_index,
-                TextRange::new(CharOffset::new(offset), CharOffset::new(offset + len)),
-            ),
-            snippet: String::new(),
-            snippet_match: 0..0,
-            in_reading: false,
-            visibility: HitVisibility::NotChecked,
-        };
-        let color = Color::rgba(255, 255, 0, 128);
-        let highlights = search_highlights(&[hit(0, 3, 2), hit(2, 0, 4)], color);
-        assert_eq!(highlights.len(), 2);
-        assert_eq!(highlights[0].range.chapter_index(), 0);
-        assert_eq!(
-            highlights[0].range.range(),
-            TextRange::new(CharOffset::new(3), CharOffset::new(5))
-        );
-        assert_eq!(highlights[1].range.chapter_index(), 2);
-        assert_eq!(highlights[1].range.range().end(), CharOffset::new(4));
-        assert!(highlights.iter().all(|h| h.color == color));
-        assert!(search_highlights(&[], color).is_empty());
-    }
 
     fn book(body: &str) -> Book {
         Book::from_html(&format!("<html><body>{body}</body></html>"), "t").unwrap()
@@ -1288,7 +1523,7 @@ mod tests {
 
     /// Each hit as the text of its range and whether it came from a reading.
     fn found(book: &Book, query: &str, options: &SearchOptions) -> Vec<(String, bool)> {
-        let hits = search_book(book, query, options).unwrap();
+        let hits = book.search(query, options).unwrap().hits;
         hits.iter()
             .map(|hit| {
                 let plain = html::chapter_plain_text(&book.chapters[hit.position().chapter_index]);
@@ -1310,11 +1545,172 @@ mod tests {
         texts.iter().map(|t| (t.to_string(), false)).collect()
     }
 
+    /// (章, 始まり, 終わり, 読みの当たりか)。
+    type Place = (usize, usize, usize, bool);
+
+    fn place(hit: &SearchHit) -> Place {
+        let range = hit.range.range();
+        let (start, end) = (range.start().get(), range.end().get());
+        (hit.range.chapter_index(), start, end, hit.in_reading)
+    }
+
+    fn unsplit(book: &Book, query: &str, options: &SearchOptions) -> Vec<Place> {
+        let results = book.search(query, options).unwrap();
+        results.hits.iter().map(place).collect()
+    }
+
+    /// `max_hits` 件ずつ、前の最後の当たりの後から探し直して、全部を集める。
+    fn paged(book: &Book, query: &str, options: &SearchOptions, max_hits: usize) -> Vec<Place> {
+        let mut options = SearchOptions {
+            max_hits,
+            ..options.clone()
+        };
+        let mut found = Vec::new();
+        loop {
+            let results = book.search(query, &options).unwrap();
+            found.extend(results.hits.iter().map(place));
+            if !results.stopped {
+                return found;
+            }
+            options.after = Some(results.hits.last().unwrap().range);
+        }
+    }
+
+    /// 始まりが同じで終わりの違う当たりは、間で区切っても後の 1 つが抜けない。
+    #[test]
+    #[cfg(feature = "regex")]
+    fn two_hits_that_start_at_one_place_are_both_kept_when_the_search_goes_on() {
+        // 印から始まる当たりは、字の頭まで広がる。
+        let marks = book("<p>a\u{308}\u{308}x</p>");
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let both = vec![(0, 0, 3, false), (0, 0, 4, false)];
+        assert_eq!(unsplit(&marks, "\u{e4}|\u{308}x", &regex), both);
+        assert_eq!(paged(&marks, "\u{e4}|\u{308}x", &regex, 1), both);
+        // 読みの当たりは、親字 1 つの中と、2 つにまたがる所とで、同じ所から始まる。
+        let ruby = book("<p><ruby>鳥<rt>ああ</rt></ruby><ruby>花<rt>あ</rt></ruby></p>");
+        let both = vec![(0, 0, 1, true), (0, 0, 2, true)];
+        assert_eq!(unsplit(&ruby, "ああ", &readings_on()), both);
+        assert_eq!(paged(&ruby, "ああ", &readings_on(), 1), both);
+    }
+
+    /// 本文の当たりと読みの当たりが混じっても、1 件ずつ続けた物は一度に探した物と同じで、
+    /// 順は始まり、終わりの順。
+    #[test]
+    fn going_on_one_hit_at_a_time_gives_the_hits_of_one_search() {
+        let book = book(concat!(
+            "<p>ああ<ruby>鳥<rt>ああ</rt></ruby>あ<ruby>花<rt>あ</rt></ruby>ああ</p>",
+            "<p><ruby>朝<rt>あ</rt></ruby><ruby>日<rt>あ</rt></ruby>あ\u{3099}ああ",
+            "<ruby>ああ<rt>ああああ</rt></ruby>ｶﾞｶﾞ ga GA İİ</p>",
+        ));
+        let mut loose = readings_on();
+        loose.normalize_width = true;
+        loose.case_sensitive = false;
+        loose.fold_diacritics = true;
+        let mut queries = vec![("あ", readings_on()), ("ああ", readings_on())];
+        queries.extend([("ああ", loose.clone()), ("ガ", loose.clone()), ("i", loose)]);
+        #[cfg(feature = "regex")]
+        {
+            let mut regex = readings_on();
+            regex.regex = true;
+            queries.push(("あ+|.あ", regex));
+        }
+        for (query, options) in queries {
+            let all = unsplit(&book, query, &options);
+            let mut ordered = all.clone();
+            ordered.sort_by_key(|&(chapter, start, end, _)| (chapter, start, end));
+            ordered.dedup_by_key(|&mut (chapter, start, end, _)| (chapter, start, end));
+            assert_eq!(all, ordered, "{query}");
+            assert_eq!(paged(&book, query, &options, 1), all, "{query}");
+        }
+    }
+
+    /// 1 章の当たりが 1 回の上限を超えても、続けて全部を取れる。
+    #[test]
+    fn more_hits_of_one_chapter_than_one_search_gives_are_all_reached() {
+        const COUNT: usize = 12_000;
+        let every = |step: usize, start: usize, len: usize, reading: bool| -> Vec<Place> {
+            (0..COUNT)
+                .map(|i| (0, i * step + start, i * step + start + len, reading))
+                .collect()
+        };
+        let check = |body: String, query: &str, options: &SearchOptions, expected: Vec<Place>| {
+            let book = book(&format!("<p>{body}</p>"));
+            for max_hits in [0, 4999] {
+                assert_eq!(paged(&book, query, options, max_hits), expected, "{query}");
+            }
+        };
+        let plain = SearchOptions::default();
+        check("鳥。".repeat(COUNT), "鳥", &plain, every(2, 0, 1, false));
+        let words = SearchOptions {
+            whole_words: true,
+            ..SearchOptions::default()
+        };
+        check(
+            "cat cats ".repeat(COUNT),
+            "cat",
+            &words,
+            every(9, 0, 3, false),
+        );
+        #[cfg(feature = "regex")]
+        {
+            let regex = SearchOptions {
+                regex: true,
+                ..SearchOptions::default()
+            };
+            check("鳥。".repeat(COUNT), "鳥.", &regex, every(2, 0, 2, false));
+        }
+        // 読みの当たりと本文の当たりが交互に来る。
+        let body = "<ruby>鳥<rt>とり</rt></ruby>とり。".repeat(COUNT / 2);
+        let expected = (0..COUNT / 2)
+            .flat_map(|i| {
+                [
+                    (0, 4 * i, 4 * i + 1, true),
+                    (0, 4 * i + 1, 4 * i + 3, false),
+                ]
+            })
+            .collect();
+        check(body, "とり", &readings_on(), expected);
+    }
+
+    /// `after` は章の始まりの指定と合わせて効き、前の章は読まない。
+    #[test]
+    fn going_on_skips_the_earlier_chapters_and_the_ends_of_chapters() {
+        use crate::book::read_fault::{arm, Part};
+        let book = crate::BookBuilder::new()
+            .chapter_html("fault-after.xhtml", "<html><body><p>鳥</p></body></html>")
+            .chapter_html("b.xhtml", "<html><body><p>鳥と鳥</p></body></html>")
+            .chapter_html("c.xhtml", "<html><body><p>鳥</p></body></html>")
+            .build()
+            .unwrap();
+        let _armed = arm("fault-after.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+        let after = |chapter, start, end| SearchOptions {
+            after: Some(ChapterRange::new(
+                chapter,
+                TextRange::new(CharOffset::new(start), CharOffset::new(end)),
+            )),
+            ..SearchOptions::default()
+        };
+        let results = book.search("鳥", &after(1, 0, 1)).unwrap();
+        assert!(results.unread.is_empty());
+        let places: Vec<Place> = results.hits.iter().map(place).collect();
+        assert_eq!(places, [(1, 2, 3, false), (2, 0, 1, false)]);
+        assert_eq!(unsplit(&book, "鳥", &after(1, 99, 99)), [(2, 0, 1, false)]);
+        assert_eq!(unsplit(&book, "鳥", &after(9, 0, 0)), []);
+        let later = SearchOptions {
+            chapter_start: 2,
+            ..after(1, 0, 0)
+        };
+        assert_eq!(unsplit(&book, "鳥", &later), [(2, 0, 1, false)]);
+    }
+
     /// 抜き出しは 1 行で、当たった字の範囲を持つ。
     #[test]
     fn a_snippet_is_one_line_and_says_where_the_hit_is() {
         let book = Book::from_html("<p>朝の鳥。</p><p>夕の鳥。</p>", "c.xhtml").unwrap();
-        let hits = search_book(&book, "鳥", &SearchOptions::default()).unwrap();
+        let hits = book.search("鳥", &SearchOptions::default()).unwrap().hits;
         let marked: Vec<_> = hits
             .iter()
             .map(|hit| {
@@ -1334,7 +1730,10 @@ mod tests {
 
         // 100 字で切った当たりの範囲は、抜き出しの終わりまで。
         let long = Book::from_html(&format!("<p>前{}後</p>", "a".repeat(150)), "c.xhtml").unwrap();
-        let hits = search_book(&long, &"a".repeat(150), &SearchOptions::default()).unwrap();
+        let hits = long
+            .search(&"a".repeat(150), &SearchOptions::default())
+            .unwrap()
+            .hits;
         assert_eq!(hits[0].snippet_match, 3..hits[0].snippet.len());
         assert_eq!(hits[0].snippet.len(), 3 + 100);
     }
@@ -1349,7 +1748,7 @@ mod tests {
         assert_eq!(found(&book, "のかん", &on), by_reading(&["の漢字"]));
         assert_eq!(found(&book, "じは", &on), by_reading(&["漢字は"]));
         assert_eq!(found(&book, "漢字", &on), in_text(&["漢字"]));
-        let hit = &search_book(&book, "かんじ", &on).unwrap()[0];
+        let hit = &book.search("かんじ", &on).unwrap().hits[0];
         assert_eq!(hit.snippet, "この漢字は。");
     }
 
@@ -1457,12 +1856,13 @@ mod tests {
         };
         assert_eq!(found(&book, "うみ", &two), expected[..2]);
         let mut seen = 0;
-        let delivered = search_book_each(&book, "うみ", &readings_on(), &mut |_| {
-            seen += 1;
-            false
-        })
-        .unwrap();
-        assert_eq!((delivered, seen), (1, 1));
+        let delivered = book
+            .search_each("うみ", &readings_on(), &mut |_| {
+                seen += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!((delivered.hits, seen), (1, 1));
     }
 
     #[test]
@@ -1485,7 +1885,7 @@ mod tests {
         let base = "字".repeat(5_000);
         let body = format!("<ruby>{base}<rt>a</rt></ruby>aaaaaaaaaa").repeat(4);
         let book = book(&format!("<p>{body}</p>"));
-        let hits = search_book(&book, "aaaaaaaaaa", &readings_on()).unwrap();
+        let hits = book.search("aaaaaaaaaa", &readings_on()).unwrap().hits;
         assert!(hits
             .iter()
             .any(|hit| hit.in_reading && hit.range.len() > 5_000));
@@ -1501,9 +1901,11 @@ mod tests {
              <td>海</td></tr></table><p>\u{3000}</p><hr/><p>海<br/><ruby>空<rt>そら</rt></ruby>と海</p>",
         );
         for query in ["海", "の", "と海"] {
-            let without = search_book(&book, query, &SearchOptions::default()).unwrap();
-            let with: Vec<SearchHit> = search_book(&book, query, &readings_on())
+            let without = book.search(query, &SearchOptions::default()).unwrap().hits;
+            let with: Vec<SearchHit> = book
+                .search(query, &readings_on())
                 .unwrap()
+                .hits
                 .into_iter()
                 .filter(|hit| !hit.in_reading)
                 .collect();
@@ -1662,7 +2064,7 @@ mod tests {
                     ..Default::default()
                 };
                 STEPS.with(|steps| steps.set(0));
-                search_book(&book, query, &options).unwrap();
+                book.search(query, &options).unwrap();
                 let steps = STEPS.with(|steps| steps.get());
                 assert!(
                     steps <= 6 * chars,
@@ -1679,7 +2081,7 @@ mod tests {
             max_hits: 2,
             ..SearchOptions::default()
         };
-        assert_eq!(search_book(&text, "\u{e9}", &two).unwrap().len(), 2);
+        assert_eq!(text.search("\u{e9}", &two).unwrap().hits.len(), 2);
     }
 
     #[test]

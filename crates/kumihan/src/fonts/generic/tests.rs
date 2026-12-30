@@ -191,13 +191,14 @@ fn worker_threads_use_the_family_resolved_after_a_font_was_loaded() {
     book.chapters = (0..12)
         .map(|index| ChapterPart {
             href: format!("c{index}.xhtml"),
-            xhtml: format!("<html><body>{code}</body></html>"),
+            xhtml: format!("<html><body>{code}</body></html>").into(),
             linear: true,
             spine_index: index,
             idref: None,
             semantic_types: Vec::new(),
             continued: false,
             itemref_id: None,
+            marks: Default::default(),
         })
         .collect();
     let book = book.into_book();

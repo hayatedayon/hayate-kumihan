@@ -108,11 +108,8 @@ fn an_edge_a_ruby_a_break_or_space_all_keeps_the_punctuation_apart() {
         let full = step("<p>あ。あ「い</p>", '。', 'あ', mode);
         let half = step("<p>あ。「い</p>", '。', '「', mode);
         assert!(half < full * 0.75, "詰めた組が半分でない");
-        let edge = if mode == WritingMode::Horizontal {
-            ["margin-left", "padding-left", "border-left"]
-        } else {
-            ["margin-top", "padding-top", "border-top"]
-        };
+        // 本は横書きで、縦の組は設定で向きを上書きしたもの。左の辺は、回った先でも行の始まりの辺。
+        let edge = ["margin-left", "padding-left", "border-left"];
         let kept = [
             "<p>あ。<ruby>「<rt>か</rt></ruby>い</p>".to_string(),
             "<p><span style=\"text-spacing-trim:space-all\">あ。</span>「い</p>".to_string(),

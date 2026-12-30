@@ -36,61 +36,206 @@ impl PlainMask {
 
     /// `text`（印を作った文字列）の、字ごとの「本文の字か」。
     pub fn counted<'a>(&'a self, text: &'a str) -> impl Iterator<Item = bool> + 'a {
+        let preformatted = self.is_preformatted();
         let mut edges = self.flips().iter().copied().peekable();
         let mut flipped = false;
-        text.chars().zip(0u32..).map(move |(c, i)| {
-            while edges.next_if_eq(&i).is_some() {
-                flipped = !flipped;
-            }
-            !is_dropped_from_plain(c) ^ flipped
+        let mut chars = text.chars().zip(0u32..).peekable();
+        std::iter::from_fn(move || {
+            let (c, i) = chars.next()?;
+            Some(if preformatted {
+                // CR と LF の組は改行 1 字。
+                c != '\r' || chars.peek().is_none_or(|&(next, _)| next != '\n')
+            } else {
+                while edges.next_if_eq(&i).is_some() {
+                    flipped = !flipped;
+                }
+                !is_dropped_from_plain(c) ^ flipped
+            })
         })
     }
 
     /// 字の番号がそのまま本文の位置になる（すべての字が本文の字）か。
     pub fn is_default(&self, text: &str) -> bool {
-        self.flips().iter().all(|&i| i == u32::MAX) && !text.contains(is_dropped_from_plain)
+        match self.is_preformatted() {
+            true => !text.contains("\r\n"),
+            false => self.flips().is_empty() && !text.bytes().any(is_dropped_byte),
+        }
     }
 
     /// `text` の本文の字の数。
     pub fn count(&self, text: &str) -> usize {
-        self.counted(text).filter(|&counted| counted).count()
+        if self.is_default(text) {
+            return text.chars().count();
+        }
+        if self.is_preformatted() {
+            return text.chars().count() - text.matches("\r\n").count();
+        }
+        // [`PlainMask::counted`] と同じ判定。反復子を通すと、展開されるかどうかで手間が 2 倍変わる。
+        let mut edges = self.flips().iter().copied().peekable();
+        let mut flipped = false;
+        let mut count = 0;
+        for (c, i) in text.chars().zip(0u32..) {
+            while edges.next_if_eq(&i).is_some() {
+                flipped = !flipped;
+            }
+            count += usize::from(!is_dropped_from_plain(c) ^ flipped);
+        }
+        count
     }
 
-    /// `text` の本文の字を `out` に足す。空白 1 つになる改行とタブは、空白にする。
-    pub fn push_plain(&self, text: &str, out: &mut String) {
-        for (c, counted) in text.chars().zip(self.counted(text)) {
-            if counted {
-                out.push(if is_dropped_from_plain(c) { ' ' } else { c });
+    /// `text` の本文の字を `out` に足し、足した字数を返す。空白 1 つになる改行とタブは、空白に
+    /// する。`pre` の類の要素の中は、タブと改行を書いたとおりに残す（CR だけの改行は LF にする）。
+    pub fn push_plain(&self, text: &str, out: &mut String) -> usize {
+        if self.is_preformatted() && text.contains('\r') {
+            let lines = text.replace("\r\n", "\n").replace('\r', "\n");
+            out.push_str(&lines);
+            return lines.chars().count();
+        }
+        if self.is_preformatted() || self.is_default(text) {
+            out.push_str(text);
+            return text.chars().count();
+        }
+        // 境から境までをまとめて足す。境の番号は字の番号なので、ASCII だけならバイトの番号と同じ。
+        let ascii = text.is_ascii();
+        let mut rest = text;
+        let (mut start, mut count, mut flipped) = (0u32, 0usize, false);
+        let mut edges = self.flips().iter().copied();
+        loop {
+            let edge = edges.next();
+            let len = match edge {
+                Some(edge) => {
+                    let chars = (edge - start) as usize;
+                    start = edge;
+                    match ascii {
+                        true => chars,
+                        false => rest
+                            .char_indices()
+                            .nth(chars)
+                            .map_or(rest.len(), |(at, _)| at),
+                    }
+                }
+                None => rest.len(),
+            };
+            let (mut part, after) = rest.split_at(len);
+            rest = after;
+            // 改行・CR・タブは、境の外では落とし、中ではそれだけを空白にして残す。
+            while let Some(at) = part.bytes().position(is_dropped_byte) {
+                if flipped {
+                    out.push(' ');
+                    count += 1;
+                } else {
+                    out.push_str(&part[..at]);
+                    count += part[..at].chars().count();
+                }
+                part = &part[at + 1..];
+            }
+            if !flipped {
+                out.push_str(part);
+                count += match ascii {
+                    true => part.len(),
+                    false => part.chars().count(),
+                };
+            }
+            if edge.is_none() {
+                return count;
+            }
+            flipped = !flipped;
+        }
+    }
+
+    /// 字ごとの「本文の字か」から印を作る。`pre` の類の要素の外の字にだけ使う。
+    pub fn from_counted(text: &str, counted: impl IntoIterator<Item = bool>) -> PlainMask {
+        let mut flips = Vec::new();
+        let mut flipped = false;
+        for ((c, i), counted) in text.chars().zip(0u32..).zip(counted) {
+            if (!is_dropped_from_plain(c) ^ flipped) != counted {
+                flipped = !flipped;
+                flips.push(i);
             }
         }
+        PlainMask((!flips.is_empty()).then(|| Box::new(flips)))
     }
 
     /// `white-space: normal` の処理（組版と同じ [`process`]）で `text` に残る字を、本文の字にする印。
     /// 本文の印には字の並びは要らないので、[`Run`] は作らない。
+    #[cfg(test)]
     pub fn from_process(text: &str, carry: &mut Carry, ahead: Ahead) -> PlainMask {
-        let mut edges = Vec::new();
-        let mut flipped = false;
-        let mut chars = text.chars().zip(0usize..);
-        let mut mark = |to: usize, kept_at_end: bool| {
-            // `to` の手前までは落ちた字、`to` の字は `kept_at_end`。
-            for (c, i) in chars.by_ref() {
-                let kept = i == to && kept_at_end;
-                if (kept == is_dropped_from_plain(c)) != flipped {
-                    flipped = !flipped;
-                    edges.extend(u32::try_from(i).ok());
-                }
-                if i == to {
-                    break;
-                }
-            }
-        };
-        walk(text, Mode::Collapse, 0, carry, ahead, |_, raw, _| {
-            mark(raw, true)
-        });
-        mark(usize::MAX, false);
-        edges.shrink_to_fit();
-        PlainMask((!edges.is_empty()).then(|| Box::new(edges)))
+        Self::write_process(text, carry, ahead, true, None).0
     }
+
+    /// [`from_process`](PlainMask::from_process) の印を作りながら、同じ 1 回の走査で本文の字を
+    /// `out` に足し、足した字数も返す。印が要らない読みは `keep` を偽にして、印を作らない。
+    pub(crate) fn write_process(
+        text: &str,
+        carry: &mut Carry,
+        ahead: Ahead,
+        keep: bool,
+        out: Option<&mut String>,
+    ) -> (PlainMask, usize) {
+        let mut marks = Marks {
+            keep,
+            out,
+            edges: Vec::new(),
+            flipped: false,
+            count: 0,
+        };
+        walk(text, Mode::Collapse, 0, carry, ahead, &mut marks);
+        let count = marks.count;
+        let mut edges = marks.edges;
+        edges.shrink_to_fit();
+        (
+            PlainMask((!edges.is_empty()).then(|| Box::new(edges))),
+            count,
+        )
+    }
+}
+
+/// [`walk`] の結果から [`PlainMask`] の境を作り、本文の字を書き出す。残る字は [`Sink::text`] と
+/// [`Sink::space`] に渡る字で、改行やタブから残る 1 字も空白なので、ここで書ける。
+struct Marks<'a> {
+    keep: bool,
+    out: Option<&'a mut String>,
+    edges: Vec<u32>,
+    flipped: bool,
+    /// 本文の字の数。
+    count: usize,
+}
+
+impl Marks<'_> {
+    /// `raw` 字目から、残る（`kept`）かどうかと、改行・タブか（`dropped`）が同じ字が続く。
+    fn mark(&mut self, raw: usize, kept: bool, dropped: bool) {
+        if self.keep && (kept == dropped) != self.flipped {
+            self.flipped = !self.flipped;
+            self.edges.extend(u32::try_from(raw).ok());
+        }
+    }
+}
+
+impl Sink for Marks<'_> {
+    fn text(&mut self, _off: usize, raw: usize, text: &str, chars: usize) {
+        self.mark(raw, true, false);
+        self.count += chars;
+        if let Some(out) = self.out.as_deref_mut() {
+            out.push_str(text);
+        }
+    }
+
+    // `Collapse` の処理で残る空白は、元が改行やタブでも空白 1 つ。
+    fn space(&mut self, _off: usize, raw: usize, c: char, from: u8) {
+        self.mark(raw, true, is_dropped_byte(from));
+        self.count += 1;
+        if let Some(out) = self.out.as_deref_mut() {
+            out.push(c);
+        }
+    }
+
+    fn dropped(&mut self, raw: usize, from: u8) {
+        self.mark(raw, false, is_dropped_byte(from));
+    }
+}
+
+fn is_dropped_byte(byte: u8) -> bool {
+    matches!(byte, b'\n' | b'\r' | b'\t')
 }
 
 /// 呼び手が 1 度に組む、位置の続く文字列。
@@ -201,11 +346,49 @@ pub(crate) enum Mode {
     PreLine,
 }
 
-#[derive(Clone, Copy)]
-enum Unit {
-    Space { tab: bool },
-    Break { len: u8 },
-    Char(char),
+/// [`walk`] の行き先。処理の前の字は順に渡る。続けて取り除く半角の空白は、初めの 1 字だけを
+/// [`Sink::dropped`] へ渡す。
+trait Sink {
+    /// そのまま残る字の続き（字と字の間の半角の空白 1 つを含む）。`chars` は字数。
+    fn text(&mut self, off: usize, raw: usize, text: &str, chars: usize);
+    /// 残る空白か改行。`c` は処理の後の字、`from` は処理の前のバイト。
+    fn space(&mut self, off: usize, raw: usize, c: char, from: u8);
+    /// 取り除く空白か改行。
+    fn dropped(&mut self, raw: usize, from: u8);
+}
+
+/// [`Run`] を作る行き先。
+#[derive(Default)]
+struct Runs {
+    runs: Vec<Run>,
+    cur: Option<Open>,
+    /// 実際の字を続けて載せられる位置（現在の `cur` の次の字の位置）。
+    expected: usize,
+}
+
+impl Runs {
+    /// `off` の位置の字を載せる [`Run`]。位置が続かないときは、新しい [`Run`] を始める。
+    fn at(&mut self, off: usize, raw: usize) -> &mut Open {
+        if self.cur.is_some() && self.expected != off {
+            self.runs.extend(self.cur.take().map(|open| open.run));
+        }
+        self.cur.get_or_insert_with(|| Open::new(raw))
+    }
+}
+
+impl Sink for Runs {
+    fn text(&mut self, off: usize, raw: usize, text: &str, chars: usize) {
+        self.at(off, raw).push_str(text, chars, raw);
+        self.expected = off + chars;
+    }
+
+    fn space(&mut self, off: usize, raw: usize, c: char, _from: u8) {
+        self.at(off, raw)
+            .push_str(c.encode_utf8(&mut [0; 4]), 1, raw);
+        self.expected = off + 1;
+    }
+
+    fn dropped(&mut self, _raw: usize, _from: u8) {}
 }
 
 /// 続いた空白と改行を、CSS Text 3 の決まりで処理する。
@@ -218,147 +401,174 @@ pub(crate) fn process(
     carry: &mut Carry,
     ahead: impl Into<Ahead>,
 ) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
-    let mut cur: Option<Open> = None;
-    // 実際の字を続けて載せられる位置（現在の `cur` の次の字の位置）。
-    let mut expected = 0usize;
-    walk(text, mode, tab_width, carry, ahead.into(), |off, raw, c| {
-        push_real(&mut runs, &mut cur, &mut expected, (off, raw), c)
-    });
-    if let Some(open) = cur.take() {
-        runs.push(open.run);
-    }
-    runs
+    let mut sink = Runs::default();
+    walk(text, mode, tab_width, carry, ahead.into(), &mut sink);
+    sink.runs.extend(sink.cur.take().map(|open| open.run));
+    sink.runs
 }
 
-/// [`process`] の中身。残る字を順に `emit`（処理の後の位置、処理の前の番号、字）へ渡す。
+/// [`process`] の中身。そのまま残る字の続きはまとめて、ほかの空白と改行は 1 つずつ `sink` へ渡す。
 fn walk(
     text: &str,
     mode: Mode,
     tab_width: usize,
     carry: &mut Carry,
     ahead: Ahead,
-    mut emit: impl FnMut(usize, usize, char),
+    sink: &mut impl Sink,
 ) {
-    let next = ahead.next;
-    // 字の列は溜めず、空白と改行のまとまりの分だけを `group` に持つ。
-    let mut units = tokenize(text, mode).peekable();
-    let mut group: Vec<Unit> = Vec::new();
-    let width = |u: &Unit| -> usize {
-        match (u, mode) {
-            (Unit::Space { tab: true }, Mode::PreLine) => tab_width,
-            (Unit::Space { tab: true }, Mode::Collapse) => 0,
-            (Unit::Space { tab: false }, _) | (Unit::Char(_), _) => 1,
-            (Unit::Break { .. }, Mode::PreLine) => 1,
-            (Unit::Break { .. }, Mode::Collapse) => 0,
+    let bytes = text.as_bytes();
+    // `pre-line` では CR を字として残す。`normal` では CRLF も CR だけも 1 つの改行。
+    let collapse = mode == Mode::Collapse;
+    let is_white = |b: u8| matches!(b, b' ' | b'\t' | b'\n') || (b == b'\r' && collapse);
+    let width = |b: u8| -> usize {
+        match (b, mode) {
+            (b'\t', Mode::PreLine) => tab_width,
+            (b'\t', Mode::Collapse) => 0,
+            (b' ', _) => 1,
+            (_, Mode::PreLine) => 1,
+            (_, Mode::Collapse) => 0,
         }
     };
-
-    // 元の文字列で占める字数。CR と LF の組は、改行 1 つで 2 字。
-    let raw_width = |u: &Unit| -> usize {
-        match u {
-            Unit::Break { len } => usize::from(*len),
-            _ => 1,
-        }
+    // まとまりの中の、空白か改行の 1 つ分の（元のバイト、元の字数）。
+    let units = |group: std::ops::Range<usize>| {
+        let mut at = group.start;
+        std::iter::from_fn(move || {
+            let b = *bytes[..group.end].get(at)?;
+            let len = 1 + usize::from(b == b'\r' && bytes[..group.end].get(at + 1) == Some(&b'\n'));
+            at += len;
+            Some((b, len))
+        })
     };
 
     let mut off = 0usize;
     let mut raw = 0usize;
+    let mut at = 0usize;
     let mut at_space = carry.at_space;
     let mut prev = carry.prev;
     let mut broke = carry.broke;
 
-    // まだ何も読んでいない（行内の頭）。
-    let mut at_head = true;
-    while let Some(unit) = units.next() {
-        let head = std::mem::replace(&mut at_head, false);
-        match unit {
-            Unit::Char(c) => {
-                emit(off, raw, c);
-                off += 1;
-                raw += 1;
+    while at < bytes.len() {
+        if !is_white(bytes[at]) {
+            // 字と字の間の半角の空白 1 つは、どちらの扱いでもそのまま残るので、続きに含める。
+            let mut end = at + 1;
+            while let Some(&b) = bytes.get(end) {
+                if !is_white(b) {
+                    end += 1;
+                } else if b == b' ' && bytes.get(end + 1).is_some_and(|&next| !is_white(next)) {
+                    end += 2;
+                } else {
+                    break;
+                }
+            }
+            let run = &text[at..end];
+            let chars = run.chars().count();
+            // 字の後ろの続いた半角の空白は、次も字なら、1 つが必ず残る。空白ばかりの本文のために、
+            // 残る 1 つは字の続きと一緒に渡し、次の字まで進む。
+            let spaces = bytes[end..].iter().take_while(|&&b| b == b' ').count();
+            if spaces > 0 && bytes.get(end + spaces).is_some_and(|&next| !is_white(next)) {
+                sink.text(off, raw, &text[at..end + 1], chars + 1);
+                // ここに来るのは、続きに含めなかった 2 つ以上の空白だけ。
+                sink.dropped(raw + chars + 1, b' ');
+                off += chars + spaces;
+                raw += chars + spaces;
                 at_space = false;
                 broke = false;
-                prev = Some(c);
+                at = end + spaces;
+                prev = Some(' ');
+                continue;
             }
-            _ => {
-                // 空白と改行のまとまり。
-                group.clear();
-                group.push(unit);
-                while let Some(more) = units.next_if(|u| !matches!(u, Unit::Char(_))) {
-                    group.push(more);
-                }
-                let breaks_here = group.iter().any(|u| matches!(u, Unit::Break { .. }));
-                // 行内の境で切れたまとまりは、前後の行内の改行も合わせて見る。
-                let has_break =
-                    breaks_here || (head && carry.broke) || (units.peek().is_none() && ahead.broke);
+            sink.text(off, raw, run, chars);
+            off += chars;
+            raw += chars;
+            at_space = false;
+            broke = false;
+            prev = run.chars().next_back();
+            at = end;
+            continue;
+        }
+        // 半角の空白だけのまとまりは、改行の扱いを見ずに決まる。
+        let spaces = bytes[at..].iter().take_while(|&&b| b == b' ').count();
+        if spaces > 0 && bytes.get(at + spaces).is_none_or(|&b| !is_white(b)) {
+            let end = at + spaces;
+            let has_break = (at == 0 && carry.broke) || (end == bytes.len() && ahead.broke);
+            if !(has_break && collapse) {
                 broke = has_break;
-                let following = match units.peek() {
-                    Some(&Unit::Char(c)) => Next::Char(c),
-                    Some(_) => Next::Other,
-                    None => next,
-                };
-                // 空白 1 つにまとめるときに残す字。半角の空白があればその 1 字、無ければ初めの字。
-                let survivor = group
-                    .iter()
-                    .position(|u| matches!(u, Unit::Space { tab: false }))
-                    .unwrap_or(0);
-                if breaks_here && mode == Mode::PreLine {
-                    // 改行は残し、周りの空白は消す。
-                    for u in &group {
-                        if matches!(u, Unit::Break { .. }) {
-                            emit(off, raw, '\n');
-                        }
-                        off += width(u);
-                        raw += raw_width(u);
-                    }
+                let line_end = end == bytes.len() && matches!(ahead.next, Next::LineEnd);
+                let keep = !at_space && (mode == Mode::PreLine || !line_end);
+                if keep {
+                    sink.space(off, raw, ' ', b' ');
                     at_space = true;
-                    prev = Some('\n');
-                } else {
-                    let keep = !at_space
-                        && if has_break && mode == Mode::Collapse {
-                            // segment break の変換。前後の空白ごと、空白 1 つか何もなしにする。
-                            !matches!(following, Next::LineEnd)
-                                && !joins_without_space(prev, following)
-                        } else {
-                            // 行の末の空白は残さない。
-                            mode == Mode::PreLine || !matches!(following, Next::LineEnd)
-                        };
-                    for (k, u) in group.iter().enumerate() {
-                        if k == survivor && keep {
-                            emit(off, raw, ' ');
-                            at_space = true;
-                            prev = Some(' ');
-                        }
-                        off += width(u);
-                        raw += raw_width(u);
-                    }
+                    prev = Some(' ');
                 }
+                let kept = usize::from(keep);
+                if spaces > kept {
+                    sink.dropped(raw + kept, b' ');
+                }
+                off += spaces;
+                raw += spaces;
+                at = end;
+                continue;
             }
         }
+        // 空白と改行のまとまり。
+        let end = bytes[at..]
+            .iter()
+            .position(|&b| !is_white(b))
+            .map_or(bytes.len(), |n| at + n);
+        let breaks_here = bytes[at..end]
+            .iter()
+            .any(|&b| b == b'\n' || (b == b'\r' && collapse));
+        // 行内の境で切れたまとまりは、前後の行内の改行も合わせて見る。
+        let has_break =
+            breaks_here || (at == 0 && carry.broke) || (end == bytes.len() && ahead.broke);
+        broke = has_break;
+        let following = text[end..].chars().next().map_or(ahead.next, Next::Char);
+        if breaks_here && mode == Mode::PreLine {
+            // 改行は残し、周りの空白は消す。
+            for (b, len) in units(at..end) {
+                if b == b'\n' {
+                    sink.space(off, raw, '\n', b);
+                } else {
+                    sink.dropped(raw, b);
+                }
+                off += width(b);
+                raw += len;
+            }
+            at_space = true;
+            prev = Some('\n');
+        } else {
+            let keep = !at_space
+                && if has_break && collapse {
+                    // segment break の変換。前後の空白ごと、空白 1 つか何もなしにする。
+                    !matches!(following, Next::LineEnd) && !joins_without_space(prev, following)
+                } else {
+                    // 行の末の空白は残さない。
+                    mode == Mode::PreLine || !matches!(following, Next::LineEnd)
+                };
+            // 空白 1 つにまとめるときに残す字。半角の空白があればその 1 字、無ければ初めの字。
+            let survivor = units(at..end).position(|(b, _)| b == b' ').unwrap_or(0);
+            for (k, (b, len)) in units(at..end).enumerate() {
+                if k == survivor && keep {
+                    sink.space(off, raw, ' ', b);
+                    at_space = true;
+                    prev = Some(' ');
+                } else {
+                    sink.dropped(raw, b);
+                }
+                if len == 2 {
+                    sink.dropped(raw + 1, b'\n');
+                }
+                off += width(b);
+                raw += len;
+            }
+        }
+        at = end;
     }
     *carry = Carry {
         at_space,
         prev,
         broke,
     };
-}
-
-fn tokenize(text: &str, mode: Mode) -> impl Iterator<Item = Unit> + '_ {
-    let mut chars = text.chars().peekable();
-    std::iter::from_fn(move || {
-        Some(match chars.next()? {
-            ' ' => Unit::Space { tab: false },
-            '\t' => Unit::Space { tab: true },
-            '\n' => Unit::Break { len: 1u8 },
-            // HTML は CRLF も CR だけも 1 つの改行として読む。`pre-line` では以前のまま字として残す。
-            '\r' if mode == Mode::Collapse => {
-                let len = 1 + u8::from(chars.next_if_eq(&'\n').is_some());
-                Unit::Break { len }
-            }
-            c => Unit::Char(c),
-        })
-    })
 }
 
 /// 組み立てている途中の [`Run`] と、その `text` の字数（字を足すたびに数え直さないため）。
@@ -382,29 +592,15 @@ impl Open {
         }
     }
 
-    fn push(&mut self, c: char, raw: usize) {
+    /// 処理の前の番号が `raw` から続く `chars` 字の `text` を足す。
+    fn push_str(&mut self, text: &str, chars: usize, raw: usize) {
         if self.chars > 0 && raw != self.last + 1 {
             self.run.jumps.push(self.chars, raw);
         }
-        self.last = raw;
-        self.run.text.push(c);
-        self.chars += 1;
+        self.last = raw + chars - 1;
+        self.run.text.push_str(text);
+        self.chars += chars;
     }
-}
-
-/// 本文の字を `cur` の続きに足す。位置が続かないときは、新しい [`Run`] を始める。
-fn push_real(
-    runs: &mut Vec<Run>,
-    cur: &mut Option<Open>,
-    expected: &mut usize,
-    (off, raw): (usize, usize),
-    c: char,
-) {
-    if cur.is_some() && *expected != off {
-        runs.extend(cur.take().map(|open| open.run));
-    }
-    cur.get_or_insert_with(|| Open::new(raw)).push(c, raw);
-    *expected = off + 1;
 }
 
 /// CSS Text 3 の segment break の変換。前後がどちらも幅の広い字（ハングルを除く）か、
@@ -421,7 +617,7 @@ fn joins_without_space(before: Option<char>, after: Next) -> bool {
 
 /// East Asian Width が F・W・H で、ハングルでない字。
 /// 絵文字など、日本語の本文に混ざらない範囲は含めない（改行は空白になる）。
-fn is_wide_non_hangul(c: char) -> bool {
+pub(crate) fn is_wide_non_hangul(c: char) -> bool {
     let u = c as u32;
     let hangul = matches!(u,
         0x1100..=0x11FF | 0x3130..=0x318F | 0x3200..=0x321E | 0x3260..=0x327E
@@ -451,6 +647,24 @@ fn is_wide_non_hangul(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`PlainMask::count`] は、どの印でも [`PlainMask::counted`] の数と同じ。
+    #[test]
+    fn the_count_of_a_mask_is_the_number_of_counted_characters() {
+        let text = "ab \n\tc\r\nd\r漢 \n  e";
+        let mut masks = vec![PlainMask::default(), PlainMask::preformatted()];
+        let len = text.chars().count();
+        for step in 1..4 {
+            masks.push(PlainMask::from_counted(
+                text,
+                (0..len).map(|i| i % (step + 1) != 0),
+            ));
+        }
+        for mask in masks {
+            let expected = mask.counted(text).filter(|&counted| counted).count();
+            assert_eq!(mask.count(text), expected, "{mask:?}");
+        }
+    }
 
     fn run(text: &str, mode: Mode, next: Next) -> (Vec<(String, usize)>, Carry) {
         let mut carry = Carry::LINE_START;

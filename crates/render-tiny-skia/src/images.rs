@@ -1,5 +1,8 @@
 //! 画像の画素の覚え。組んだページは画像のファイルを持つだけなので、描くときに画素にする。
 
+use hayate_kumihan::CancelToken;
+
+use crate::stopped;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -40,11 +43,17 @@ struct Entry {
     image: ImageHandle,
     pixels: Arc<DecodedImage>,
     used_at: u64,
+    /// 覚えの量に数える分（[`cost`]）。
+    cost: u64,
     /// 次のページの分として先読みして、まだ描いていない。
     pending: bool,
 }
 
 pub(crate) struct ImageCache {
+    /// 描いている間の、止める印。
+    pub(crate) cancel: Option<CancelToken>,
+    /// グラデーションの矩形を塗るときに使い回す、列ごとの位置と色。
+    pub(crate) gradient_columns: (Vec<Option<f32>>, Vec<hayate_kumihan::Color>),
     /// 覚えておく画素の量の上限（バイト）。
     limit: u64,
     held: u64,
@@ -97,6 +106,8 @@ pub(crate) struct ImageCache {
 impl ImageCache {
     pub(crate) fn new(limit: u64, budget: u64) -> Self {
         Self {
+            cancel: None,
+            gradient_columns: Default::default(),
             limit,
             held: 0,
             entries: HashMap::new(),
@@ -200,7 +211,7 @@ impl ImageCache {
             return;
         };
         if let Some(at) = slots.iter().position(|entry| entry.used_at == used_at) {
-            self.held -= slots.remove(at).pixels.rgba().len() as u64;
+            self.held -= slots.remove(at).cost;
         }
         if slots.is_empty() {
             self.entries.remove(&key);
@@ -228,7 +239,7 @@ impl ImageCache {
             let bytes = self
                 .entry_at(used_at, key)
                 .filter(|entry| !entry.pending)
-                .map_or(0, |entry| entry.pixels.rgba().len() as u64);
+                .map_or(0, |entry| entry.cost);
             held = held.saturating_add(bytes);
             if held > self.limit / 2 {
                 return used_at;
@@ -253,7 +264,7 @@ impl ImageCache {
                 #[cfg(test)]
                 self.visited.set(self.visited.get() + 1);
             })
-            .map(|entry| entry.pixels.rgba().len() as u64)
+            .map(|entry| entry.cost)
             .sum();
         self.limit.saturating_sub(kept)
     }
@@ -349,6 +360,14 @@ impl ImageCache {
             return found.map_err(|(kind, _)| kind);
         }
         self.drawn(key);
+        // 大きい段か元の画素が残っていれば、ファイルを展開せずに作る。
+        if let Some(pixels) = self.halve_from_larger(image, size) {
+            self.keep(key, image, &pixels);
+            return Ok(pixels);
+        }
+        if stopped(self.cancel.as_ref()) {
+            return Err(ErrorKind::Cancelled);
+        }
         let bytes = decode_cost(image, size);
         let left = take(self.left, self.budget, bytes)?;
         // 失敗が分かるまでに展開の仕事を全部することがあるので、失敗の残りが足りなければ
@@ -358,12 +377,14 @@ impl ImageCache {
             // 2 枚の大きい画像を同時に持たないように、先に手放す。
             self.large = None;
         }
-        match decode(image, size) {
+        match decode(image, size, self.cancel.as_ref()) {
             Ok(pixels) => {
                 self.left = left;
                 self.keep(key, image, &pixels);
                 Ok(pixels)
             }
+            // 途中でやめたのは画像の失敗ではないので、覚えない。
+            Err(ErrorKind::Cancelled) => Err(ErrorKind::Cancelled),
             // 展開できなかった画像は、成功の残りでなく失敗の残りから引く。
             Err(kind) => {
                 self.failed_left = failed_left;
@@ -371,6 +392,42 @@ impl ImageCache {
                 Err(kind)
             }
         }
+    }
+
+    /// 覚えにある、`size` の段より大きい画素。ラスター画像の段を作る元になる。
+    pub(crate) fn larger(
+        &self,
+        image: &ImageHandle,
+        size: Option<(u32, u32)>,
+    ) -> Option<Arc<DecodedImage>> {
+        let (width, _) = size.filter(|_| !image.is_scalable())?;
+        let found = |size: (u32, u32)| {
+            let key = (self.id_of(image), size.0, size.1);
+            let slots = self.entries.get(&key);
+            let entry = slots.and_then(|slots| slots.iter().find(|e| e.image.same_image(image)));
+            let large = self.large.as_ref().filter(|(large_key, large, _)| {
+                (large_key.1, large_key.2) == size && large.same_image(image)
+            });
+            entry
+                .map(|entry| Arc::clone(&entry.pixels))
+                .or_else(|| large.map(|(.., pixels)| Arc::clone(pixels)))
+        };
+        // 近い段から。
+        (1..=SMALLEST_STEP)
+            .rev()
+            .map(|step| step_size(image, step))
+            .filter(|step| step.0 > width)
+            .find_map(found)
+            .or_else(|| found((0, 0)))
+    }
+
+    fn halve_from_larger(
+        &self,
+        image: &ImageHandle,
+        size: Option<(u32, u32)>,
+    ) -> Option<Arc<DecodedImage>> {
+        let from = self.larger(image, size)?;
+        halved_to(&from, size?, self.cancel.as_ref()).ok()
     }
 
     /// 覚えにある画素か失敗。画素は使ったことにする。失敗には、覚えたときの画像の番号を付ける。
@@ -487,7 +544,7 @@ impl ImageCache {
     }
 
     fn keep(&mut self, key: Key, image: &ImageHandle, pixels: &Arc<DecodedImage>) {
-        let bytes = pixels.rgba().len() as u64;
+        let bytes = cost(image, pixels.pixels().len() as u64);
         if bytes > self.limit {
             // 見積もりより大きく出来た画素で、見せているページの大きい画像を手放さない。
             if self.keep_after.is_some() {
@@ -538,9 +595,49 @@ impl ImageCache {
             image: image.clone(),
             pixels: Arc::clone(pixels),
             used_at: self.clock,
+            cost: bytes,
             pending: false,
         });
     }
+}
+
+/// 段にした画素の、いちばん小さい段。元の大きさの 1/8。
+pub(crate) const SMALLEST_STEP: u32 = 3;
+
+/// `step` 回半分にした大きさ。
+pub(crate) fn step_size(image: &ImageHandle, step: u32) -> (u32, u32) {
+    (
+        image.width().div_ceil(1 << step),
+        image.height().div_ceil(1 << step),
+    )
+}
+
+/// `pixels` がラスター画像の段の画素なら、元の 1 画素がその何画素にあたるか。
+pub(crate) fn step_of(image: &ImageHandle, pixels: &DecodedImage) -> Option<f32> {
+    if image.is_scalable() {
+        return None;
+    }
+    let made = (pixels.width(), pixels.height());
+    (0..=SMALLEST_STEP)
+        .find(|&step| step_size(image, step) == made)
+        .map(|step| 1.0 / (1 << step) as f32)
+}
+
+/// `from`（元の画素か段の画素）を `size` の段まで半分にする。半分を重ねるので、どの段から
+/// 作っても同じ画素になる。
+pub(crate) fn halved_to(
+    from: &Arc<DecodedImage>,
+    size: (u32, u32),
+    cancel: Option<&CancelToken>,
+) -> Result<Arc<DecodedImage>, ErrorKind> {
+    let mut pixels = Arc::clone(from);
+    while pixels.width() > size.0 || pixels.height() > size.1 {
+        if stopped(cancel) {
+            return Err(ErrorKind::Cancelled);
+        }
+        pixels = Arc::new(pixels.halved().map_err(|error| error.kind())?);
+    }
+    Ok(pixels)
 }
 
 /// 失敗を覚える見出し。ラスター画像の展開の失敗は、どの段でも同じ。
@@ -587,8 +684,8 @@ fn fingerprint(image: &ImageHandle) -> u64 {
 /// 展開に引く量。SVG は出来上がりの画素でなく、描く仕事の見積もりを引く。
 pub(crate) fn decode_cost(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
     match size {
-        Some((width, height)) => image.decode_cost(width, height),
-        None => image.decode_cost(image.width(), image.height()),
+        Some((width, height)) => image.decode_cost((width, height)),
+        None => image.decode_cost((image.width(), image.height())),
     }
 }
 
@@ -603,25 +700,49 @@ pub(crate) fn take(left: u64, budget: u64, bytes: u64) -> Result<u64, ErrorKind>
 pub(crate) fn decode(
     image: &ImageHandle,
     size: Option<(u32, u32)>,
+    cancel: Option<&CancelToken>,
 ) -> Result<Arc<DecodedImage>, ErrorKind> {
     match size {
-        Some((width, height)) if image.is_scalable() => image.decode_at(width, height),
-        Some((width, height)) => image.decode_scaled(width, height),
+        Some((width, height)) if image.is_scalable() => image.decode_at((width, height)),
+        // 最初の半分だけは、ファイルから読む所で作る（全部の大きさの RGBA を作らない）。残りの
+        // 段は、取り消しを見ながら描画器で作る。復号は途中で止まらないので、前後で見る。
+        Some(size) => {
+            if stopped(cancel) {
+                return Err(ErrorKind::Cancelled);
+            }
+            let first = (
+                image.width().div_ceil(2).max(size.0),
+                image.height().div_ceil(2).max(size.1),
+            );
+            let pixels = image
+                .decode_halved((first.0, first.1))
+                .map_err(|error| error.kind())?;
+            if stopped(cancel) {
+                return Err(ErrorKind::Cancelled);
+            }
+            return halved_to(&pixels, size, cancel);
+        }
         None => image.decode(),
     }
     .map_err(|error| error.kind())
 }
 
-/// 出来上がりの画素のバイト数。
-pub(crate) fn bytes_of_size(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
-    size.map_or_else(
-        || bytes_of(image),
-        |(width, height)| u64::from(width) * u64::from(height) * 4,
-    )
+/// 覚えの 1 件として数える量の下限。画素が小さくても、管理の分と画像の分は持つ。
+pub(crate) const ENTRY_FLOOR: u64 = 256;
+
+/// 覚えと先読みの部屋で数える量。画素の量と、画像が持つファイルの量の、大きいほう。
+/// 少なくとも [`ENTRY_FLOOR`]。
+pub(crate) fn cost(image: &ImageHandle, pixel_bytes: u64) -> u64 {
+    let file = image.encoded().ok().flatten();
+    let file = file.map_or(0, |file| file.bytes.len() as u64);
+    pixel_bytes.max(file).max(ENTRY_FLOOR)
 }
 
-fn bytes_of(image: &ImageHandle) -> u64 {
-    u64::from(image.width()) * u64::from(image.height()) * 4
+/// `size` の画素を作って覚えるときに数える量（[`cost`]）。灰の画素は 1 画素 1 バイト。
+pub(crate) fn bytes_of_size(image: &ImageHandle, size: Option<(u32, u32)>) -> u64 {
+    let (width, height) = size.unwrap_or((image.width(), image.height()));
+    let pixel = image.pixel_format().bytes_per_pixel() as u64;
+    cost(image, u64::from(width) * u64::from(height) * pixel)
 }
 
 impl std::fmt::Debug for ImageCache {
@@ -654,7 +775,7 @@ mod tests {
             cache.begin();
             for (image, shade) in [(&dark, 10), (&light, 200), (&dark, 10)] {
                 assert_eq!(
-                    cache.get(image, None).unwrap().rgba()[0],
+                    cache.get(image, None).unwrap().pixels()[0],
                     shade,
                     "limit {limit}"
                 );
@@ -733,5 +854,117 @@ mod tests {
         draw(&mut cache, None);
         let third = draw(&mut cache, Some(&large)).unwrap();
         assert!(!Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn a_step_made_from_larger_pixels_is_the_same_as_from_the_file() {
+        let mut pixmap = tiny_skia::Pixmap::new(37, 23).unwrap();
+        for (i, byte) in pixmap.data_mut().iter_mut().enumerate() {
+            *byte = if i % 4 == 3 {
+                255
+            } else {
+                (i * 31 % 251) as u8
+            };
+        }
+        let image = ImageHandle::from_encoded(pixmap.encode_png().unwrap()).unwrap();
+        let size = |step| (step > 0).then(|| step_size(&image, step));
+        for step in 1..=SMALLEST_STEP {
+            let from_file = decode(&image, size(step), None).unwrap();
+            // 元の画素と、途中の段の、どれを覚えていても。
+            for larger in 0..step {
+                let mut cache = ImageCache::new(1 << 20, 1 << 20);
+                cache.begin();
+                cache.get(&image, size(larger)).unwrap();
+                // 展開の量を使い切っていても作れる。
+                cache.left = 0;
+                cache.failed_left = 0;
+                let made = cache.get(&image, size(step)).unwrap();
+                cache.end();
+                assert_eq!(made.pixels(), from_file.pixels(), "{step} from {larger}");
+                assert_eq!(
+                    (made.width(), made.height()),
+                    step_size(&image, step),
+                    "{step} from {larger}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_gray_image_takes_one_byte_a_pixel_of_the_cache() {
+        let file = |shade| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::GrayImage::from_pixel(32, 32, image::Luma([shade]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            ImageHandle::from_encoded(bytes.into_inner()).unwrap()
+        };
+        let gray = file(90);
+        // 1024 バイトの覚えに、32 × 32 の灰はちょうど入る。
+        let mut cache = ImageCache::new(1024, 1 << 20);
+        assert!(!cache.too_large_to_keep(&gray, None));
+        assert!(!cache.too_large_to_keep(&gray, Some((32, 32))));
+        cache.begin();
+        cache.get(&gray, None).unwrap();
+        cache.end();
+        assert_eq!(cache.held, 1024);
+        assert_eq!(bytes_of_size(&gray, Some((24, 24))), 576);
+        // 復号の予算（仕事の量）は、形に関わらず画素の数の 4 倍。
+        assert_eq!(gray.decode_cost((32, 32)), 4096);
+        // 2 枚で 8192。8191 では 2 枚目を復号しない。
+        let mut cache = ImageCache::new(1024, 8191);
+        cache.begin();
+        cache.get(&gray, None).unwrap();
+        assert!(matches!(
+            cache.get(&file(91), None),
+            Err(ErrorKind::LimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn the_room_counted_before_decoding_is_that_of_the_pixels_made() {
+        let file = |picture: image::DynamicImage| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            picture
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            ImageHandle::from_encoded(bytes.into_inner()).unwrap()
+        };
+        let gray = file(image::GrayImage::new(33, 17).into());
+        let color = file(image::RgbImage::new(33, 17).into());
+        for image in [gray, color] {
+            // 元の大きさと、半分と 1/4 の段。
+            for size in [None, Some((17, 9)), Some((9, 5))] {
+                let made = decode(&image, size, None).unwrap();
+                let made = cost(&image, made.pixels().len() as u64);
+                assert_eq!(bytes_of_size(&image, size), made);
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_image_counts_more_than_its_pixels() {
+        let dot = |shade| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::GrayImage::from_pixel(1, 1, image::Luma([shade]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            ImageHandle::from_encoded(bytes.into_inner()).unwrap()
+        };
+        let mut cache = ImageCache::new(1 << 20, 1 << 20);
+        cache.begin();
+        cache.get(&dot(1), None).unwrap();
+        cache.get(&dot(2), None).unwrap();
+        cache.end();
+        // 画素は 1 バイトずつ。覚えの 1 件ごとの管理の分も数える。
+        assert!(cache.held >= 2 * 256, "{}", cache.held);
+        // 覚えに入る件数は、量の上限で決まる。
+        let mut cache = ImageCache::new(1024, 1 << 20);
+        cache.begin();
+        for shade in 0..16 {
+            cache.get(&dot(shade), None).unwrap();
+        }
+        cache.end();
+        assert!(cache.order.len() <= 4, "{}", cache.order.len());
     }
 }

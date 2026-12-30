@@ -11,7 +11,7 @@ fn glyphs_in(html_tag: &str, css: &str, body: &str) -> Vec<GlyphPlacement> {
         vertical: false,
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html{html_tag}><body>{body}</body></html>"),
+            xhtml: format!("<html{html_tag}><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -123,7 +123,7 @@ fn a_fragment_without_html_or_body_still_has_a_root() {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: "<p>ab</p>".to_string(),
+            xhtml: "<p>ab</p>".to_string().into(),
             linear: true,
             ..Default::default()
         }],
@@ -173,9 +173,11 @@ fn percent_on_html_and_rem_in_a_book_compose() {
 #[test]
 fn text_directly_in_body_takes_the_rules_for_body() {
     let book = crate::book::BookParts {
-        chapters: vec![crate::book::Chapter {
+        chapters: vec![crate::book::ChapterPart {
             href: "c.xhtml".to_string(),
-            xhtml: "<html><head></head><body class=\"red\">ab<p>cd</p></body></html>".to_string(),
+            xhtml: "<html><head></head><body class=\"red\">ab<p>cd</p></body></html>"
+                .to_string()
+                .into(),
             linear: true,
             ..Default::default()
         }],

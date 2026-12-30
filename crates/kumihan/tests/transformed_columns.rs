@@ -1,11 +1,13 @@
 //! 段組の箱でも `transform` が描かれること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::Transform, formats::Format, DisplayItem, Engine, LayoutSettings, OpenOptions, Page,
+    display::Transform, formats::Format, Engine, LayoutSettings, OpenOptions, Page,
 };
 
 const FONT: &str = concat!(
@@ -48,7 +50,7 @@ fn lay(body: &str, vertical: bool) -> Vec<Page> {
 }
 
 /// 項目の左上が描かれる所。
-fn drawn_at(item: &DisplayItem) -> (f32, f32) {
+fn drawn_at(item: Flat<'_>) -> (f32, f32) {
     let r = item.bounds();
     let m = item.effects().transform.unwrap_or(Transform::identity());
     let p = m.apply((0.0, 0.0));
@@ -89,8 +91,8 @@ fn a_column_box_is_drawn_with_its_transform() {
             );
             let label = format!("{body} vertical={vertical}");
             assert_eq!(base.len(), moved.len(), "{label}");
-            assert_eq!(base[0].items().len(), moved[0].items().len(), "{label}");
-            for (a, b) in base[0].items().iter().zip(moved[0].items()) {
+            assert_eq!(flat(&base[0]).len(), flat(&moved[0]).len(), "{label}");
+            for (a, b) in flat(&base[0]).into_iter().zip(flat(&moved[0])) {
                 let (a_at, b_at) = (drawn_at(a), drawn_at(b));
                 assert!(
                     (a_at.0 + 20.0 - b_at.0).abs() < 0.05 && (a_at.1 + 10.0 - b_at.1).abs() < 0.05,
@@ -109,8 +111,8 @@ fn a_transformed_paragraph_in_columns_keeps_to_itself() {
         "あ".repeat(10)
     );
     let pages = lay(&body, false);
-    for item in pages[0].items() {
-        let DisplayItem::Glyph(g) = item else {
+    for item in flat(&pages[0]) {
+        let Flat::Glyph(g) = item else {
             continue;
         };
         let moved = drawn_at(item).1 - g.cell().y;

@@ -48,48 +48,115 @@ pub(crate) fn take_read() -> usize {
     READ.with(|r| r.replace(0))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Child {
-    Element(usize),
-    Chunk(usize),
+/// 親の無い要素、閉じタグの無い要素の目印。
+const NONE: u32 = u32::MAX;
+
+/// 章の中の位置と番号を `u32` にする。章の大きさは、呼ぶ側が [`MAX_COUNT_BYTES`] までにする。
+fn narrow(n: usize) -> u32 {
+    n as u32
 }
 
-#[derive(Debug, Default)]
+/// 木と対応を作る章の大きさの上限（バイト）。位置と番号を `u32` で持てる大きさ。
+pub(crate) const MAX_COUNT_BYTES: usize = (u32::MAX / 8) as usize;
+
+#[derive(Debug, Clone, Copy)]
+enum Child {
+    Element(u32),
+    Chunk(u32),
+}
+
+#[derive(Debug)]
 pub(crate) struct CountElement {
-    pub(crate) name: String,
-    pub(crate) id: Option<String>,
-    /// 親の要素。根と文書は持たない。
-    pub(crate) parent: Option<usize>,
+    /// 同じ名前は 1 つの確保を指す。
+    pub(crate) name: Tag,
+    id: Option<Box<str>>,
+    /// 親の要素。根と文書は [`NONE`]。
+    parent: u32,
     /// 親の中の段の値。
-    pub(crate) step: usize,
+    step: u32,
     /// 開きタグの `<` の位置。
-    pub(crate) open: usize,
-    /// 閉じタグの `<` の位置。閉じタグが無ければ `None`。
-    pub(crate) close: Option<usize>,
+    open: u32,
+    /// 閉じタグの `<` の位置。閉じタグが無ければ [`NONE`]。
+    close: u32,
     /// 文書の順の番号と、この要素の中の物の次の番号。
-    order: usize,
-    end_order: usize,
-    depth: usize,
+    order: u32,
+    end_order: u32,
+    depth: u32,
     children: Vec<Child>,
+}
+
+impl Default for CountElement {
+    fn default() -> Self {
+        Self {
+            name: Tag::default(),
+            id: None,
+            parent: NONE,
+            step: 0,
+            open: 0,
+            close: NONE,
+            order: 0,
+            end_order: 0,
+            depth: 0,
+            children: Vec::new(),
+        }
+    }
+}
+
+impl CountElement {
+    pub(crate) fn parent(&self) -> Option<usize> {
+        (self.parent != NONE).then_some(self.parent as usize)
+    }
+
+    /// 親の中の段の値。
+    pub(crate) fn step(&self) -> usize {
+        self.step as usize
+    }
+
+    /// 開きタグの `<` の位置。
+    #[cfg(test)]
+    pub(crate) fn open(&self) -> usize {
+        self.open as usize
+    }
+
+    /// 閉じタグの `<` の位置。
+    pub(crate) fn close(&self) -> Option<usize> {
+        (self.close != NONE).then_some(self.close as usize)
+    }
 }
 
 /// 要素の間の字の区画。
 #[derive(Debug)]
 pub(crate) struct Chunk {
-    pub(crate) parent: usize,
-    pub(crate) step: usize,
+    parent: u32,
+    step: u32,
     /// 章の文字列の中の、区画の字がある範囲。
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    /// 実体参照を戻した字。
-    pub(crate) text: String,
-    /// 区画に足した塊ごとの (始まる位置, それより前の本文で数える字の数, CDATA の中身か)。
-    marks: Vec<(usize, usize, bool)>,
-    /// `text` の本文で数える字の数。
-    pub(crate) count: usize,
+    start: u32,
+    end: u32,
+    /// [`CountTree`] の `decoded` のうち、実体参照を戻したこの区画の字の範囲。章の `start..end` が
+    /// そのまま字なら持たない（`text_from` が [`NONE`]）。
+    text_from: u32,
+    text_to: u32,
+    /// [`CountTree`] の `marks` のうち、この区画の分の範囲。塊が 1 つで CDATA でなければ空。
+    marks_from: u32,
+    marks_to: u32,
+    /// 区画の字のうち、本文で数える字の数。
+    count: u32,
     /// 文書の順の番号。
-    order: usize,
+    order: u32,
 }
+
+impl Chunk {
+    pub(crate) fn parent(&self) -> usize {
+        self.parent as usize
+    }
+
+    pub(crate) fn step(&self) -> usize {
+        self.step as usize
+    }
+}
+
+/// 区画に足した塊 1 つの (始まる位置, それより前の本文で数える字の数, CDATA の中身か)。
+type Mark = (u32, u32, bool);
 
 /// 段の列が指す物。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,17 +184,17 @@ pub(crate) struct Walked {
 }
 
 /// 文書の順の位置。番号と、同じ番号の中の順。
-pub(crate) type CountOrder = (usize, usize);
+pub(crate) type CountOrder = (u32, u32);
 
 /// 番号 `rank` の物そのものの位置。
-fn at_node(rank: usize) -> CountOrder {
-    (rank, usize::MAX)
+fn at_node(rank: u32) -> CountOrder {
+    (rank, u32::MAX)
 }
 
 /// 番号 `rank` の物のすぐ手前の、深さ `depth` の要素の中の字の無い所の位置。深い要素の末尾は、
 /// 浅い要素の末尾より前にある。
-fn before_node(rank: usize, depth: usize) -> CountOrder {
-    (rank, usize::MAX - 1 - depth)
+fn before_node(rank: u32, depth: u32) -> CountOrder {
+    (rank, u32::MAX - 1 - depth)
 }
 
 /// 根の子の段を、文書の順に並べる値。根より前の物は大きい段を持つ。
@@ -139,17 +206,64 @@ fn step_key(step: usize) -> (u8, usize) {
     }
 }
 
+/// `vec` が持っているヒープ（バイト）。中身がさらに持つ分は含まない。
+pub(crate) fn heap_of<T>(vec: &Vec<T>) -> usize {
+    vec.capacity() * size_of::<T>()
+}
+
+impl CountTree {
+    /// 持っているヒープの見積もり（バイト）。要素の名前は数十種類を共有するので数えない。`id` の表は
+    /// 後から作られることがあるので、`id` のある要素は、表の 1 項目と字の写しも数える。
+    ///
+    /// 欄を全部並べて取り出し、欄を足したらここがコンパイルで落ちるようにする。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let Self {
+            elements,
+            chunks,
+            marks,
+            decoded,
+            root: _,
+            flattened: _,
+            ids: _,
+        } = self;
+        let in_elements: usize = elements
+            .iter()
+            .map(|element| {
+                let CountElement {
+                    name: _,
+                    id,
+                    parent: _,
+                    step: _,
+                    open: _,
+                    close: _,
+                    order: _,
+                    end_order: _,
+                    depth: _,
+                    children,
+                } = element;
+                let in_table = size_of::<(Box<str>, Option<u32>)>();
+                id.as_ref().map_or(0, |id| 2 * id.len() + in_table) + heap_of(children)
+            })
+            .sum();
+        heap_of(elements) + heap_of(chunks) + heap_of(marks) + decoded.capacity() + in_elements
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CountTree {
     /// 0 番目は文書。
     pub(crate) elements: Vec<CountElement>,
     /// 始まる位置の順に並ぶ。
     pub(crate) chunks: Vec<Chunk>,
+    /// 全部の区画の塊。区画ごとに続けて並ぶ。
+    marks: Vec<Mark>,
+    /// そのままでは字にならない区画の、字。区画ごとに続けて並ぶ。
+    decoded: String,
     pub(crate) root: usize,
     /// 深さの上限を超えて、平らに並べた要素がある。
     pub(crate) flattened: bool,
     /// `id` ごとの要素。2 つ以上ある `id` は `None`。食い違う段をたどるときに 1 度だけ作る。
-    ids: OnceLock<HashMap<String, Option<usize>>>,
+    ids: OnceLock<HashMap<Box<str>, Option<u32>>>,
 }
 
 /// XML の読み手と同じく、書かれた `\r\n` と単独の `\r` を `\n` 1 つにする（XML 1.0 の 2.11）。
@@ -162,49 +276,104 @@ fn line_ends(written: &str) -> Cow<'_, str> {
     }
 }
 
-struct Builder {
+struct Builder<'a> {
+    xhtml: &'a str,
+    names: Interner,
     elements: Vec<CountElement>,
     chunks: Vec<Chunk>,
+    marks: Vec<Mark>,
+    decoded: String,
 }
 
-impl Builder {
-    fn add_text(&mut self, parent: usize, start: usize, end: usize, text: &str, literal: bool) {
+impl Builder<'_> {
+    /// 章の `start..end` に書かれた塊 `written` を、実体参照と行末を戻して足す。`literal` は CDATA の
+    /// 中身で、実体参照は戻さない。
+    fn add_text(&mut self, parent: usize, start: usize, end: usize, written: &str, literal: bool) {
+        // 章の範囲がそのまま字になる塊は、字を作らない。
+        let verbatim = !literal && !written.contains(['&', '\r']);
+        let decoded;
+        let text: &str = if verbatim {
+            written
+        } else if literal {
+            decoded = line_ends(written).into_owned();
+            &decoded
+        } else {
+            decoded = decode_entities(&line_ends(written));
+            &decoded
+        };
         if text.is_empty() {
             return;
         }
-        if let Some(Child::Chunk(last)) = self.elements[parent].children.last() {
-            let chunk = &mut self.chunks[*last];
-            chunk.end = end;
-            let before = chunk.count + text.chars().count();
-            chunk.marks.push((start, chunk.count, literal));
-            chunk.count = before;
-            chunk.text.push_str(text);
+        let count = narrow(text.chars().count());
+        let mark = narrow(self.marks.len());
+        if let Some(&Child::Chunk(last)) = self.elements[parent].children.last() {
+            let chunk = &mut self.chunks[last as usize];
+            // 親の最後の子が区画なら、その区画はいちばん後に足した物で、字と塊は末尾にある。
+            if chunk.marks_from == chunk.marks_to {
+                chunk.marks_from = mark;
+                chunk.marks_to = mark + 1;
+                self.marks.push((chunk.start, 0, false));
+            }
+            debug_assert_eq!(chunk.marks_to as usize, self.marks.len());
+            if chunk.text_from == NONE {
+                chunk.text_from = narrow(self.decoded.len());
+                self.decoded
+                    .push_str(&self.xhtml[chunk.start as usize..chunk.end as usize]);
+            } else {
+                debug_assert_eq!(chunk.text_to as usize, self.decoded.len());
+            }
+            self.decoded.push_str(text);
+            chunk.text_to = narrow(self.decoded.len());
+            chunk.end = narrow(end);
+            self.marks.push((narrow(start), chunk.count, literal));
+            chunk.marks_to += 1;
+            chunk.count += count;
             return;
         }
-        let chunk = self.chunks.len();
+        let chunk = narrow(self.chunks.len());
+        let marks_to = if literal {
+            self.marks.push((narrow(start), 0, true));
+            mark + 1
+        } else {
+            mark
+        };
+        let (mut text_from, mut text_to) = (NONE, NONE);
+        if !verbatim {
+            text_from = narrow(self.decoded.len());
+            self.decoded.push_str(text);
+            text_to = narrow(self.decoded.len());
+        }
         self.chunks.push(Chunk {
-            parent,
+            parent: narrow(parent),
             step: 0,
-            start,
-            end,
-            text: text.to_string(),
-            marks: vec![(start, 0, literal)],
-            count: text.chars().count(),
+            start: narrow(start),
+            end: narrow(end),
+            text_from,
+            text_to,
+            marks_from: mark,
+            marks_to,
+            count,
             order: 0,
         });
         self.elements[parent].children.push(Child::Chunk(chunk));
     }
 
     fn attach(&mut self, parent: usize, element: usize) {
-        self.elements[parent].children.push(Child::Element(element));
+        self.elements[parent]
+            .children
+            .push(Child::Element(narrow(element)));
     }
 }
 
 impl CountTree {
     pub(crate) fn build(xhtml: &str) -> Self {
         let mut tree = Builder {
+            xhtml,
+            names: Interner::default(),
             elements: vec![CountElement::default()],
             chunks: Vec::new(),
+            marks: Vec::new(),
+            decoded: String::new(),
         };
         let mut stack: Vec<usize> = vec![0];
         let mut lexer = Lexer::new(xhtml);
@@ -223,11 +392,11 @@ impl CountTree {
                 top,
                 lexeme.start - lexeme.text.len(),
                 lexeme.start,
-                &decode_entities(&line_ends(lexeme.text)),
+                lexeme.text,
                 false,
             );
             if let Some(literal) = lexer.literal(&lexeme) {
-                tree.add_text(top, lexeme.start, lexeme.end, &line_ends(literal), true);
+                tree.add_text(top, lexeme.start, lexeme.end, literal, true);
                 continue;
             }
             let Some(tag) = lexer.body(&lexeme) else {
@@ -251,7 +420,7 @@ impl CountTree {
                 continue;
             }
             if closing {
-                let found = stack.iter().rposition(|&e| tree.elements[e].name == name);
+                let found = stack.iter().rposition(|&e| *tree.elements[e].name == *name);
                 if let Some(pos) = found.filter(|&pos| pos > 0) {
                     // 閉じない要素は、閉じタグの来た要素の子にする。
                     let matched = stack[pos];
@@ -259,7 +428,7 @@ impl CountTree {
                         tree.attach(matched, element);
                     }
                     stack.truncate(pos);
-                    tree.elements[matched].close = Some(lexeme.start);
+                    tree.elements[matched].close = narrow(lexeme.start);
                     tree.attach(stack[pos - 1], matched);
                 }
                 continue;
@@ -271,7 +440,7 @@ impl CountTree {
             let id = id_attribute.map(|a| {
                 let mut id = attr_value(a.value).into_owned();
                 crate::book::truncate_to_char_boundary(&mut id, MAX_ID_BYTES);
-                id
+                id.into_boxed_str()
             });
             let element = tree.elements.len();
             // 名前だけで空要素とみなすのは HTML の要素だけ。接頭辞つきの名前と、`svg`・`math` の中の
@@ -281,11 +450,12 @@ impl CountTree {
                     && written == name
                     && !stack
                         .iter()
-                        .any(|&e| matches!(tree.elements[e].name.as_str(), "svg" | "math")));
+                        .any(|&e| matches!(&*tree.elements[e].name, "svg" | "math")));
+            let name = tree.names.tag(&name);
             tree.elements.push(CountElement {
                 name,
                 id,
-                open: lexeme.start,
+                open: narrow(lexeme.start),
                 ..CountElement::default()
             });
             let top = stack[stack.len() - 1];
@@ -300,8 +470,7 @@ impl CountTree {
         }
         let rest_from = unread.unwrap_or(xhtml.len() - lexer.rest().len());
         if let Some(&top) = stack.last() {
-            let rest = line_ends(&xhtml[rest_from..]);
-            tree.add_text(top, rest_from, xhtml.len(), &decode_entities(&rest), false);
+            tree.add_text(top, rest_from, xhtml.len(), &xhtml[rest_from..], false);
         }
         while stack.len() > 1 {
             if let Some(element) = stack.pop() {
@@ -309,15 +478,29 @@ impl CountTree {
             }
         }
         let Builder {
+            xhtml: _,
+            names: _,
             mut elements,
             mut chunks,
+            mut marks,
+            mut decoded,
         } = tree;
         let root = choose_root(&elements);
         number(&mut elements, &mut chunks, root);
         order(&mut elements, &mut chunks, root);
+        // 覚えに持つことがあるので、伸ばしながら作った余りを返す。
+        for element in &mut elements {
+            element.children.shrink_to_fit();
+        }
+        marks.shrink_to_fit();
+        decoded.shrink_to_fit();
+        elements.shrink_to_fit();
+        chunks.shrink_to_fit();
         CountTree {
             elements,
             chunks,
+            marks,
+            decoded,
             root,
             flattened,
             ids: OnceLock::new(),
@@ -326,9 +509,19 @@ impl CountTree {
 
     /// `src` の位置の字を持つ区画。
     pub(crate) fn chunk_at(&self, src: usize) -> Option<usize> {
-        let after = self.chunks.partition_point(|c| c.start <= src);
+        let after = self.chunks.partition_point(|c| c.start as usize <= src);
         let index = after.checked_sub(1)?;
-        (src < self.chunks[index].end).then_some(index)
+        (src < self.chunks[index].end as usize).then_some(index)
+    }
+
+    /// 区画 `chunk` の、実体参照を戻した字。`xhtml` は木を作った章。
+    pub(crate) fn chunk_text<'a>(&'a self, chunk: usize, xhtml: &'a str) -> &'a str {
+        let chunk = &self.chunks[chunk];
+        if chunk.text_from == NONE {
+            &xhtml[chunk.start as usize..chunk.end as usize]
+        } else {
+            &self.decoded[chunk.text_from as usize..chunk.text_to as usize]
+        }
     }
 
     /// 区画 `chunk` の字のうち、章の位置 `src` より前にある、本文で数える字の数。`xhtml` は木を作った章。
@@ -341,12 +534,16 @@ impl CountTree {
         xhtml: &str,
         cursor: &mut CharCursor,
     ) -> usize {
-        let marks = &self.chunks[chunk].marks;
-        let after = marks.partition_point(|m| m.0 <= src);
+        let chunk = &self.chunks[chunk];
+        let marks = &self.marks[chunk.marks_from as usize..chunk.marks_to as usize];
+        let only = [(chunk.start, 0, false)];
+        let marks = if marks.is_empty() { &only } else { marks };
+        let after = marks.partition_point(|m| m.0 as usize <= src);
         let Some(&(start, before, literal)) = after.checked_sub(1).and_then(|i| marks.get(i))
         else {
             return 0;
         };
+        let (start, before) = (start as usize, before as usize);
         // CDATA の区画の中身は、区画の頭の印の後ろから数える。
         let from = match literal {
             true => start + super::lex::CDATA_OPEN.len(),
@@ -381,6 +578,7 @@ impl CountTree {
 
     /// 開きタグが `src` から始まる要素。要素の番号は、開きタグの順。
     pub(crate) fn opened_at(&self, src: usize) -> Option<usize> {
+        let src = u32::try_from(src).ok()?;
         let index = self.elements[1..]
             .binary_search_by_key(&src, |e| e.open)
             .ok()?;
@@ -400,7 +598,9 @@ impl CountTree {
             let children = &self.elements[at].children;
             let element = |wanted: usize| {
                 children.iter().find_map(|child| match *child {
-                    Child::Element(e) if self.elements[e].step == wanted => Some(e),
+                    Child::Element(e) if self.elements[e as usize].step() == wanted => {
+                        Some(e as usize)
+                    }
                     _ => None,
                 })
             };
@@ -410,7 +610,7 @@ impl CountTree {
                 if let Some(id) = id {
                     if next.is_none_or(|e| self.elements[e].id.as_deref() != Some(id)) {
                         if let Some(&Some(found)) = self.ids().get(id) {
-                            next = Some(found);
+                            next = Some(found as usize);
                             moved_by_id = true;
                         } else {
                             id_failed = true;
@@ -426,7 +626,7 @@ impl CountTree {
                 }
             } else if last {
                 let chunk = children.iter().find_map(|child| match *child {
-                    Child::Chunk(c) if self.chunks[c].step == step => Some(c),
+                    Child::Chunk(c) if self.chunks[c as usize].step() == step => Some(c as usize),
                     _ => None,
                 });
                 if let Some(chunk) = chunk {
@@ -465,14 +665,14 @@ impl CountTree {
         }
     }
 
-    fn ids(&self) -> &HashMap<String, Option<usize>> {
+    fn ids(&self) -> &HashMap<Box<str>, Option<u32>> {
         self.ids.get_or_init(|| {
             let mut ids = HashMap::new();
             for (element, e) in self.elements.iter().enumerate() {
                 if let Some(id) = &e.id {
                     ids.entry(id.clone())
                         .and_modify(|found| *found = None)
-                        .or_insert(Some(element));
+                        .or_insert(Some(narrow(element)));
                 }
             }
             ids
@@ -486,7 +686,7 @@ impl CountTree {
             .iter()
             .rev()
             .find_map(|child| match *child {
-                Child::Element(e) => Some(self.elements[e].step),
+                Child::Element(e) => Some(self.elements[e as usize].step()),
                 Child::Chunk(_) => None,
             })
             .unwrap_or(0)
@@ -516,8 +716,14 @@ impl CountTree {
             .children
             .iter()
             .map(|child| match *child {
-                Child::Element(e) => (step_key(self.elements[e].step), self.elements[e].order),
-                Child::Chunk(c) => (step_key(self.chunks[c].step), self.chunks[c].order),
+                Child::Element(e) => {
+                    let element = &self.elements[e as usize];
+                    (step_key(element.step()), element.order)
+                }
+                Child::Chunk(c) => {
+                    let chunk = &self.chunks[c as usize];
+                    (step_key(chunk.step()), chunk.order)
+                }
             })
             .filter(|&(key, _)| key >= wanted)
             .min();
@@ -533,10 +739,10 @@ impl CountTree {
         let mut path = Vec::new();
         let mut at = element;
         while at != self.root {
-            let Some(parent) = self.elements[at].parent else {
+            let Some(parent) = self.elements[at].parent() else {
                 break;
             };
-            path.push((self.elements[at].step, self.elements[at].id.as_deref()));
+            path.push((self.elements[at].step(), self.elements[at].id.as_deref()));
             at = parent;
         }
         path.reverse();
@@ -548,13 +754,13 @@ impl CountTree {
 fn choose_root(elements: &[CountElement]) -> usize {
     let top = || {
         elements[0].children.iter().filter_map(|c| match c {
-            Child::Element(e) => Some(*e),
+            Child::Element(e) => Some(*e as usize),
             Child::Chunk(_) => None,
         })
     };
     top()
-        .find(|&e| elements[e].name == "html")
-        .or_else(|| top().find(|&e| !NOT_ROOT.contains(&elements[e].name.as_str())))
+        .find(|&e| &*elements[e].name == "html")
+        .or_else(|| top().find(|&e| !NOT_ROOT.contains(&&*elements[e].name)))
         .or_else(|| top().next())
         .unwrap_or(0)
 }
@@ -564,25 +770,26 @@ fn order(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
     let sorted = |elements: &[CountElement], chunks: &[Chunk], parent: usize| {
         let mut children = elements[parent].children.clone();
         children.sort_by_key(|child| match *child {
-            Child::Element(e) => step_key(elements[e].step),
-            Child::Chunk(c) => step_key(chunks[c].step),
+            Child::Element(e) => step_key(elements[e as usize].step()),
+            Child::Chunk(c) => step_key(chunks[c as usize].step()),
         });
         children
     };
-    let mut rank = 1;
+    let mut rank = 1u32;
     let mut open = vec![(root, sorted(elements, chunks, root).into_iter())];
     elements[root].order = 0;
     while let Some((parent, children)) = open.last_mut() {
         let parent = *parent;
         match children.next() {
             Some(Child::Element(e)) => {
+                let e = e as usize;
                 elements[e].order = rank;
                 elements[e].depth = elements[parent].depth + 1;
                 rank += 1;
                 open.push((e, sorted(elements, chunks, e).into_iter()));
             }
             Some(Child::Chunk(c)) => {
-                chunks[c].order = rank;
+                chunks[c as usize].order = rank;
                 rank += 1;
             }
             None => {
@@ -603,10 +810,10 @@ fn number(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
             match child {
                 Child::Element(e) => {
                     seen += 1;
-                    elements[e].parent = Some(parent);
-                    elements[e].step = seen * 2;
+                    elements[e as usize].parent = narrow(parent);
+                    elements[e as usize].step = seen * 2;
                 }
-                Child::Chunk(c) => chunks[c].step = seen * 2 + 1,
+                Child::Chunk(c) => chunks[c as usize].step = seen * 2 + 1,
             }
         }
         elements[parent].children = children;
@@ -617,25 +824,26 @@ fn number(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
     let outer = std::mem::take(&mut elements[0].children);
     let Some(at) = outer
         .iter()
-        .position(|c| matches!(c, Child::Element(e) if *e == root))
+        .position(|c| matches!(c, Child::Element(e) if *e as usize == root))
     else {
         return;
     };
     let is_element = |c: &&Child| matches!(c, Child::Element(_));
     // 根より後ろの要素の段は、根の中の要素の数の次から数える。
-    let inner = elements[root].children.iter().filter(is_element).count();
+    let inner = narrow(elements[root].children.iter().filter(is_element).count());
+    let before_root = narrow(BEFORE_ROOT_ELEMENT);
     // 根より前の物。根に近いほど大きい段にする。
     let mut back = 0;
     for &child in outer[..at].iter().rev() {
         match child {
             Child::Element(e) => {
                 back += 1;
-                elements[e].parent = Some(root);
-                elements[e].step = BEFORE_ROOT_ELEMENT.saturating_sub(back * 2);
+                elements[e as usize].parent = narrow(root);
+                elements[e as usize].step = before_root.saturating_sub(back * 2);
             }
             Child::Chunk(c) => {
-                chunks[c].parent = root;
-                chunks[c].step = BEFORE_ROOT_ELEMENT.saturating_sub(back * 2 + 1);
+                chunks[c as usize].parent = narrow(root);
+                chunks[c as usize].step = before_root.saturating_sub(back * 2 + 1);
             }
         }
         // 道の有無は根の子から調べるので、根の外の物も子に入れる。
@@ -647,12 +855,12 @@ fn number(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
         match child {
             Child::Element(e) => {
                 seen += 1;
-                elements[e].parent = Some(root);
-                elements[e].step = seen * 2;
+                elements[e as usize].parent = narrow(root);
+                elements[e as usize].step = seen * 2;
             }
             Child::Chunk(c) => {
-                chunks[c].parent = root;
-                chunks[c].step = seen * 2 + 1;
+                chunks[c as usize].parent = narrow(root);
+                chunks[c as usize].step = seen * 2 + 1;
             }
         }
         elements[root].children.push(child);
@@ -668,7 +876,7 @@ mod tests {
         let element = tree
             .elements
             .iter()
-            .position(|e| e.name == name)
+            .position(|e| &*e.name == name)
             .expect(name);
         tree.path(element)
             .into_iter()

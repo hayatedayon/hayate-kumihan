@@ -5,6 +5,7 @@
 //! SVG の中の文字の字体も、この関数が写したものを共有する。
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use fontdb::{Database, Source, ID};
@@ -34,6 +35,13 @@ pub(crate) struct Font {
     index: u32,
     /// 可変の字体の `wght` 軸の範囲（軸が無ければ `None`）。
     weight_axis: Option<(f32, f32)>,
+    /// 初めて読むときにほどく本の面の、字体が持つ太さと傾き（[`FontSystem::traits`]）。
+    traits: Option<(u16, bool)>,
+}
+
+/// 太さと、傾いた面か。
+fn traits_of(info: &fontdb::FaceInfo) -> (u16, bool) {
+    (info.weight.0, info.style != fontdb::Style::Normal)
 }
 
 impl Font {
@@ -64,6 +72,8 @@ pub(crate) struct Face {
     pub(crate) font: harfrust::Font,
     pub(crate) units_per_em: f32,
     pub(crate) italic_or_oblique: bool,
+    /// 本の字体の面。
+    pub(crate) book: bool,
     /// 作った整形計画（文字種・向き・言語・機能ごと）。覚える数に上限がある（`PLAN_LIMIT`）。
     plans: std::sync::Mutex<Vec<Arc<harfrust::ShapePlan>>>,
 }
@@ -106,6 +116,37 @@ impl Face {
     }
 }
 
+/// 面の番号と太さだけを鍵にする表。鍵は字体の一覧が振る番号で、本や利用者の値は入らないので、
+/// 衝突させにくい重いハッシュは要らない。語ごとに引く。
+type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
 /// 整形に使う面を覚える数の上限。超えたら覚えを捨てて、また作る。
 const FACE_LIMIT: usize = 512;
 
@@ -117,11 +158,20 @@ pub(crate) struct FontSystem {
     /// 代わりの字体の表を引く OS。動いている OS（`Os::HOST`）で、試験だけが替える。
     os: crate::font_order::Os,
     db: Database,
-    fonts: HashMap<ID, Option<Arc<Font>>>,
-    faces: HashMap<(ID, u16), Option<Arc<Face>>>,
+    fonts: IdMap<ID, Option<Arc<Font>>>,
+    faces: IdMap<(ID, u16), Option<Arc<Face>>>,
+    /// OS の数学用の字体の引きの答え（`layout/shaper.rs`）。字体を足し引きしたら捨てる。
+    pub(crate) math_system: Option<Option<(Arc<str>, crate::layout::MathMetrics)>>,
     /// 代わりの字体の探し方で、指定ごとに覚える面の並べ方。
     pub(crate) matches: crate::font_order::MatchCache,
+    /// 面が決まった字を持つか（`svg` の字の家族を引く問い）。字は数十通りなので、面の数の数十倍まで。
+    probes: std::collections::HashMap<(ID, char), bool>,
+    /// 本の字体の面が持つ太さと、可変の字体の `wght` 軸の範囲。
+    book_weights: IdMap<ID, Option<BookWeight>>,
 }
+
+/// 字体が持つ太さと、可変の字体の `wght` 軸の範囲。
+type BookWeight = (u16, Option<(u16, u16)>);
 
 impl FontSystem {
     pub(crate) fn new_with_locale_and_db(locale: String, db: Database) -> Self {
@@ -136,9 +186,12 @@ impl FontSystem {
             han,
             os: crate::font_order::Os::HOST,
             db,
-            fonts: HashMap::new(),
-            faces: HashMap::new(),
+            fonts: IdMap::default(),
+            faces: IdMap::default(),
+            math_system: None,
             matches: crate::font_order::MatchCache::default(),
+            probes: std::collections::HashMap::new(),
+            book_weights: IdMap::default(),
         }
     }
 
@@ -157,6 +210,18 @@ impl FontSystem {
         self
     }
 
+    /// 読み込んだ面と、代わりの字体の並べ方を手放す。どちらも、次に使うときに作り直す。
+    /// 返り値は、手放した物を落とす所を呼び出し側が選ぶためのもの。
+    pub(crate) fn release(&mut self) -> impl Sized {
+        (
+            std::mem::take(&mut self.fonts),
+            std::mem::take(&mut self.faces),
+            std::mem::take(&mut self.matches),
+            std::mem::take(&mut self.probes),
+            std::mem::take(&mut self.book_weights),
+        )
+    }
+
     pub(crate) fn db(&self) -> &Database {
         &self.db
     }
@@ -164,6 +229,9 @@ impl FontSystem {
     pub(crate) fn db_mut(&mut self) -> &mut Database {
         // 面が増えたり減ったりすると、覚えた並べ方は古くなる。
         self.matches.clear();
+        self.math_system = None;
+        self.probes.clear();
+        self.book_weights.clear();
         &mut self.db
     }
 
@@ -186,6 +254,20 @@ impl FontSystem {
             scripts,
             word,
         )
+    }
+
+    /// 面が決まった字 `c` を持つか。同じ問いは、字体の一覧が変わるまで 1 度だけ読む。
+    pub(crate) fn probe_has(&mut self, id: ID, c: char) -> bool {
+        let db = &self.db;
+        *self
+            .probes
+            .entry((id, c))
+            .or_insert_with(|| crate::fonts::face_has_char(db, id, c))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_count(&self) -> usize {
+        self.probes.len()
     }
 
     /// 代わりの字体と明朝の表を引く OS。
@@ -211,6 +293,7 @@ impl FontSystem {
             return found.clone();
         }
         let index = info.index;
+        let read_late = crate::fonts::is_read_late(info);
         let data: Option<FontBytes> = match &info.source {
             Source::Binary(data) => Some(Arc::clone(data)),
             Source::SharedFile(_, data) => Some(Arc::clone(data)),
@@ -225,10 +308,19 @@ impl FontSystem {
                 .iter()
                 .find(|axis| axis.tag() == skrifa::raw::types::Tag::new(b"wght"))
                 .map(|axis| (axis.min_value(), axis.max_value()));
+            // すぐほどく面と同じ読み方で、太さと傾きを読む。
+            let traits = read_late
+                .then(|| {
+                    let mut scratch = Database::new();
+                    let ids = scratch.load_font_source(Source::Binary(Arc::clone(&data)));
+                    scratch.face(*ids.first()?).map(traits_of)
+                })
+                .flatten();
             Some(Arc::new(Font {
                 data,
                 index,
                 weight_axis,
+                traits,
             }))
         });
         self.fonts.insert(id, font.clone());
@@ -237,6 +329,35 @@ impl FontSystem {
 }
 
 impl FontSystem {
+    /// 面の太さと、傾いた面か。字体の中身が持つ値で、宣言の値ではない。初めて読むときにほどく面は、
+    /// ここでほどく。読めない面は `None`。
+    /// 本の字体の面 `id` を引く太さ。可変の字体は要求を軸の範囲に収め、ほかは面が持つ太さ。
+    pub(crate) fn book_weight(&mut self, id: ID, requested: u16) -> u16 {
+        let found = match self.book_weights.get(&id) {
+            Some(found) => *found,
+            None => {
+                let axis = crate::fonts::weight_axis_of(self, id);
+                let range = axis.map(|(lo, hi)| (lo.ceil() as u16, hi.floor() as u16));
+                let found = self.traits(id).map(|traits| (traits.0, range));
+                self.book_weights.insert(id, found);
+                found
+            }
+        };
+        match found {
+            Some((_, Some((lo, hi)))) if lo <= hi => requested.clamp(lo, hi),
+            Some((face_weight, _)) => face_weight,
+            None => requested,
+        }
+    }
+
+    pub(crate) fn traits(&mut self, id: ID) -> Option<(u16, bool)> {
+        let info = self.db.face(id)?;
+        if !crate::fonts::is_read_late(info) {
+            return Some(traits_of(info));
+        }
+        self.get_font(id)?.traits
+    }
+
     /// 整形に使う面。読み込めない面は `None`（候補から飛ばす）。読み込んだ面は覚える。
     pub(crate) fn face(&mut self, id: ID, weight: u16) -> Option<Arc<Face>> {
         let font = self.get_font(id)?;
@@ -260,10 +381,8 @@ impl FontSystem {
             // 持ち出された面（`Arc`）はそのまま使える。数が増え続けないように、覚えを捨てる。
             self.faces.clear();
         }
-        let italic_or_oblique = {
-            let info = self.db.face(id)?;
-            info.style == fontdb::Style::Italic || info.style == fontdb::Style::Oblique
-        };
+        let italic_or_oblique = self.traits(id)?.1;
+        let book = self.db.face(id).is_some_and(crate::fonts::is_book_face);
         let face = harfrust::Font::new(font.shared(), font.index()).map(|font| {
             let font = font
                 .instance_builder()
@@ -275,6 +394,7 @@ impl FontSystem {
                 font,
                 units_per_em,
                 italic_or_oblique,
+                book,
                 plans: std::sync::Mutex::new(Vec::new()),
             })
         });
@@ -323,6 +443,24 @@ fn choose_locale(locales: &[String]) -> String {
         .or_else(|| locales.first())
         .cloned()
         .unwrap_or_else(|| "en-US".to_string())
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_answer_is_not_kept_after_the_font_list_changes() {
+        let mut system =
+            FontSystem::new_with_han_and_db(crate::font_order::HanForm::Ja, Database::new());
+        system
+            .db_mut()
+            .load_font_data(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        let id = system.db().faces().next().unwrap().id;
+        assert!(system.probe_has(id, 'f'));
+        system.db_mut().remove_face(id);
+        assert!(!system.probe_has(id, 'f'));
+    }
 }
 
 #[cfg(test)]

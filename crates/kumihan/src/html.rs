@@ -1,5 +1,6 @@
 //! Chapter markup: XHTML into blocks and inlines.
 
+mod base;
 mod count_tree;
 mod elem;
 mod inert;
@@ -12,15 +13,18 @@ mod origins;
 mod origins_tests;
 mod parse;
 mod read;
+mod ruby_pairs;
 mod scan;
 mod spans;
 mod styles;
 mod table;
+mod table_grid;
 mod tag;
 #[cfg(test)]
 mod time_tests;
 mod tree;
 
+pub(crate) use base::*;
 pub(crate) use count_tree::*;
 pub(crate) use elem::*;
 pub(crate) use inert::*;
@@ -33,6 +37,7 @@ pub(crate) use nodes::*;
 pub(crate) use origins::*;
 pub(crate) use parse::*;
 pub use read::*;
+pub(crate) use ruby_pairs::*;
 pub(crate) use scan::*;
 #[cfg(test)]
 pub(crate) use spans::take_ruby_scans;
@@ -40,6 +45,7 @@ pub(crate) use spans::RubyEnds;
 use spans::{foreign_close_tags, CloseTags, NextTags};
 pub(crate) use styles::*;
 pub use table::*;
+pub(crate) use table_grid::*;
 pub use tag::*;
 pub(crate) use tree::*;
 
@@ -108,15 +114,21 @@ pub(crate) const BLOCK_TAGS: &[&str] = &[
 ];
 pub(crate) const SKIP_TAGS: &[&str] = &["head", "style", "script", "title"];
 
-/// Attribute values longer than this are truncated (a crafted
-/// 30 MiB `style`/`class` attribute must not become one huge string
-/// in the element table or be re-parsed per element).
-pub(crate) const MAX_ATTR_VALUE_BYTES: usize = 8192;
+/// 属性の値は、この長さで切る。要素の木と表に入り、セレクタの照合と読み上げが読む値の長さ。
+pub(crate) const MAX_ATTR_VALUE_BYTES: usize = 8 * 1024;
+/// 行き先として引く値（`src`・`href` など）と `style` の上限。
+pub(crate) const MAX_DESTINATION_VALUE_BYTES: usize = 64 * 1024;
+/// 行き先のうち `data:` の URL で始まるものと `srcset` の上限。復号して 64 MiB までの絵が、base64 で収まる。
+pub(crate) const MAX_DATA_URL_VALUE_BYTES: usize = 96 * 1024 * 1024;
 /// Element nesting deeper than this is flattened: every block and inline
 /// walks its chain of ancestors (once per block for the style lookup and the
 /// selector matching), and the open-element stack grows with the depth, so
 /// unbounded depth is a CPU amplifier proportional to depth × blocks.
 pub(crate) const MAX_ELEMENT_DEPTH: usize = 256;
+/// 1 つのタグから読む属性の数の上限。
+pub(crate) const MAX_ATTRIBUTES: usize = 32;
+/// 属性と兄弟の関係を持つ要素の数の上限。
+pub(crate) const MAX_META_NODES: usize = 200_000;
 
 /// 中身を持たない要素。要素のスタックに積まない。
 pub(crate) const VOID_ELEMENTS: &[&str] = &[
@@ -146,16 +158,25 @@ pub(crate) fn warn_pictures_not_in_book(book: &mut crate::book::BookParts) {
             continue;
         }
         let cleaned = prepare(&chapter.xhtml);
+        // `href` を持つ最初の `<base>` は画像より後ろにも書けるので、本文の読みと同じ決まりで先に選ぶ。
+        let base = Base::of_cleaned(&chapter.href, &cleaned);
+        let mut sources = Vec::new();
         let mut lexer = Lexer::new(&cleaned);
         while let Some(lexeme) = lexer.next_lexeme() {
             let Some(tag) = lexer.body(&lexeme) else {
                 continue;
             };
-            if tag.starts_with('/') || tag_local_name(tag) != "img" {
+            if tag.starts_with('/') {
                 continue;
             }
-            let Some(src) = tag_attr(tag, "src") else {
-                continue;
+            if tag_local_name(tag) == "img" {
+                sources.extend(tag_attr(tag, "src"));
+            }
+        }
+        for src in sources {
+            let src = match &base {
+                Some(base) => base.attribute("src", &src, false).into_owned(),
+                None => src.into_owned(),
             };
             if src.starts_with("//") || crate::book::url_scheme(&src).is_some() {
                 continue;

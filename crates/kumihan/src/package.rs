@@ -2,25 +2,27 @@
 //! document, the manifest, the spine, the CSS that sets the writing
 //! direction and the table of contents (nav or NCX).
 //!
-//! [`crate::epub`] (the full opening) and [`crate::lazy`] (the opening that
-//! reads no chapter body) both read the package through the functions here,
-//! so the two always take the same rendition, the same metadata, the same
-//! reading order and the same table of contents from the same archive.
-//! What stays in `epub` is what only the full opening reads: the guide, the
-//! media overlays, fonts and images, and the chapter text itself.
+//! [`crate::epub`] (the full opening) and [`crate::open_info`] (which reads no
+//! chapter body) both read the package through the functions here, so the two
+//! always take the same rendition, the same metadata, the same reading order
+//! and the same table of contents from the same archive. What only the full
+//! opening reads stays in `epub`: the media overlays, fonts and images, and
+//! the chapter text itself.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
+use crate::book::RenditionSpread;
 use crate::book::*;
 use crate::display::Size;
 use crate::epub::parse_clock_ms;
+use crate::formats::is_picture_media;
 use crate::html::*;
-
-pub(crate) const MAX_RENDITIONS: usize = 64;
+use crate::xml_text::XmlText;
 
 pub(crate) fn push_capped(list: &mut Vec<String>, value: String) {
-    if list.len() < MAX_METADATA_VALUES && !list.contains(&value) {
+    // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+    if list.len() <= MAX_METADATA_VALUES && !list.contains(&value) {
         list.push(value);
     }
 }
@@ -41,7 +43,8 @@ pub(crate) fn parse_container(container: &str) -> Vec<PublicationRendition> {
             Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e))
                 if e.name().as_ref() == "rootfile" =>
             {
-                if renditions.len() >= MAX_RENDITIONS {
+                // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+                if renditions.len() > MAX_RENDITIONS {
                     break;
                 }
                 let Some(package_href) = cap(attr(&e, "full-path")) else {
@@ -55,8 +58,9 @@ pub(crate) fn parse_container(container: &str) -> Vec<PublicationRendition> {
                     language: cap(attr(&e, "rendition:language")),
                     access_modes: cap(attr(&e, "rendition:accessMode"))
                         .map(|v| {
+                            // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
                             v.split_whitespace()
-                                .take(32)
+                                .take(MAX_METADATA_VALUES + 1)
                                 .map(|s| s.to_string())
                                 .collect()
                         })
@@ -83,7 +87,7 @@ pub(crate) fn enrich_renditions<R: Read + Seek>(
     renditions: &mut [PublicationRendition],
 ) {
     for rendition in renditions.iter_mut() {
-        let Ok(opf) = read_entry(zip, &rendition.package_href) else {
+        let Ok(opf) = read_xml_entry(zip, &rendition.package_href) else {
             continue;
         };
         enrich_rendition(rendition, &opf);
@@ -94,6 +98,8 @@ pub(crate) fn enrich_renditions<R: Read + Seek>(
 fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
     let mut reader = quick_xml::Reader::from_str(opf);
     let mut capture: Option<String> = None;
+    let mut xml = XmlText::capped(MAX_METADATA_VALUE_BYTES);
+    let mut text = String::new();
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => {
@@ -101,11 +107,13 @@ fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
                 match name.as_ref() {
                     "dc:title" | "dc:language" => {
                         capture = Some(name.as_ref().to_string());
+                        text.clear();
                     }
                     "meta" => {
                         if let Some(prop) = attr(&e, "property") {
                             if matches!(prop.as_str(), "rendition:layout" | "schema:accessMode") {
                                 capture = Some(prop);
+                                text.clear();
                             }
                         }
                     }
@@ -114,9 +122,13 @@ fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
                     _ => {}
                 }
             }
-            Ok(quick_xml::events::Event::Text(t)) => {
-                if let Some(name) = &capture {
-                    let value = decode_entities(&t).trim().to_string();
+            Ok(quick_xml::events::Event::End(e)) => {
+                // `property` の値を読んでいる要素の名前は `meta`。
+                let closes = capture
+                    .as_deref()
+                    .is_some_and(|name| name == e.name().as_ref() || e.name().as_ref() == "meta");
+                if let Some(name) = capture.take_if(|_| closes) {
+                    let value = text.trim().to_string();
                     if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
                         match name.as_str() {
                             "dc:title" => {
@@ -129,7 +141,7 @@ fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
                                 rendition.layout.get_or_insert(value);
                             }
                             "schema:accessMode"
-                                if rendition.access_modes.len() < 32
+                                if rendition.access_modes.len() <= MAX_METADATA_VALUES
                                     && !rendition.access_modes.contains(&value) =>
                             {
                                 rendition.access_modes.push(value);
@@ -139,9 +151,13 @@ fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
                     }
                 }
             }
-            Ok(quick_xml::events::Event::End(_)) => capture = None,
             Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
+            // 値を読んでいない間の字は写さない。文書型宣言の実体は、いつでも覚える。
+            Ok(event) => {
+                if capture.is_some() || matches!(event, quick_xml::events::Event::DocType(_)) {
+                    xml.push(&mut text, &event);
+                }
+            }
         }
     }
 }
@@ -250,7 +266,7 @@ impl Manifest {
 
     /// 表紙の項目。`cover-image` を持つ項目のうち書かれた順の最初のもの。
     /// 無ければ、`<meta name="cover" content="id">` が指す項目。
-    /// `epub::open` と `lazy::epub_info` が同じ規則で選ぶための入口。
+    /// `epub::open` と `open_info` が同じ規則で選ぶための入口。
     pub(crate) fn cover_item(&self, cover_meta_id: Option<&str>) -> Option<&ManifestItem> {
         self.values()
             .find(|item| {
@@ -293,6 +309,10 @@ pub(crate) struct SpineChapterEntry {
     /// Position in the spine without the `itemref`s that name no manifest
     /// item (see [`Chapter::spine_index`]).
     pub(crate) spine_index: usize,
+    /// 絵を直に置いた項目。章の文書は無いので、作る。
+    pub(crate) picture: bool,
+    /// SVG の文書。
+    pub(crate) svg: bool,
 }
 
 /// Whether a spine item of this media type is a chapter.
@@ -310,8 +330,8 @@ pub(crate) fn is_chapter_media(media: &str) -> bool {
     )
 }
 
-/// The chapters of a spine, with the rules both [`open`] and the lazy
-/// opening share: an `itemref` that names no manifest item is not part of
+/// The chapters of a spine, with the rules both the full opening
+/// and `open_info` share: an `itemref` that names no manifest item is not part of
 /// the reading order and is not counted in `spine_index`; the item's
 /// fallback chain picks the document actually read; XHTML, DTBook, legacy
 /// HTML and SVG documents are chapters, other items (raster images, ...)
@@ -322,11 +342,16 @@ pub(crate) fn spine_chapter_entries<'a>(
     spine: impl Iterator<Item = (&'a str, bool, Option<&'a str>)>,
 ) -> Vec<SpineChapterEntry> {
     let mut out = Vec::new();
+    // 章はたいてい spine の項目と同じ数なので、伸ばし直さないように先に取る。
+    out.reserve_exact(spine.size_hint().1.unwrap_or(0));
     let known = spine.filter(|(idref, _, _)| manifest.contains_key(idref));
     for (spine_index, (idref, linear, itemref_id)) in known.enumerate() {
         let item = effective_item(manifest, &manifest[idref]);
-        if is_chapter_media(&item.media) {
+        let picture = is_picture_media(&item.media);
+        if picture || is_chapter_media(&item.media) {
             out.push(SpineChapterEntry {
+                picture,
+                svg: item.media == "image/svg+xml",
                 href: resolve(opf_path, &item.href),
                 idref: idref.to_string(),
                 itemref_id: itemref_id.map(str::to_string),
@@ -449,21 +474,35 @@ pub(crate) fn parse_viewport(value: &str) -> Option<(u32, u32)> {
 
 type TocEntries = Vec<(String, String, usize, Option<String>)>;
 
-/// Parse an EPUB 3 nav document: the `epub:type="toc"` nav (or the
-/// first nav, or the whole document), nested `ol`/`li`/`a`.
-/// Returns (label, href, level, epub:type).
-pub(crate) fn parse_nav(xhtml: &str) -> TocEntries {
-    // 本文と同じ下ごしらえと区切り方で読む。
-    let cleaned = prepare(xhtml);
-    nav_entries_of(&cleaned, |tag| has_epub_type(tag, "toc"))
-        .or_else(|| nav_entries_of(&cleaned, |_| true))
-        .unwrap_or_else(|| list_entries(&mut Nodes::new(&cleaned), false))
+/// The lists of an EPUB 3 nav document. Entries are (label, href, level, epub:type).
+pub(crate) struct NavDocument {
+    /// The `epub:type="toc"` nav (or the first nav, or the whole document),
+    /// nested `ol`/`li`/`a`.
+    pub(crate) toc: TocEntries,
+    /// The `landmarks` nav; empty when there is none.
+    pub(crate) landmarks: TocEntries,
+    /// The `page-list` nav; empty when there is none.
+    pub(crate) page_list: TocEntries,
 }
 
-/// Parse a typed nav (`landmarks` / `page-list`); empty when the
-/// nav document has no such section.
-pub(crate) fn parse_nav_typed(xhtml: &str, kind: &str) -> TocEntries {
-    nav_entries_of(&prepare(xhtml), |tag| has_epub_type(tag, kind)).unwrap_or_default()
+/// 目次の文書の節。題の字の HTML の名前（`&hellip;` など）も解く。
+fn toc_nodes(source: &str) -> Nodes<'_> {
+    Nodes::new(source).with_names(quick_xml::escape::resolve_html5_entity)
+}
+
+/// Parse an EPUB 3 nav document.
+pub(crate) fn parse_nav_document(xhtml: &str) -> NavDocument {
+    // 本文と同じ下ごしらえと区切り方で読む。下ごしらえは 3 つの読みで 1 回。
+    let cleaned = prepare(xhtml);
+    let typed =
+        |kind: &str| nav_entries_of(&cleaned, |tag| has_epub_type(tag, kind)).unwrap_or_default();
+    NavDocument {
+        toc: nav_entries_of(&cleaned, |tag| has_epub_type(tag, "toc"))
+            .or_else(|| nav_entries_of(&cleaned, |_| true))
+            .unwrap_or_else(|| list_entries(&mut toc_nodes(&cleaned), false)),
+        landmarks: typed("landmarks"),
+        page_list: typed("page-list"),
+    }
 }
 
 fn has_epub_type(tag: &str, kind: &str) -> bool {
@@ -472,7 +511,7 @@ fn has_epub_type(tag: &str, kind: &str) -> bool {
 
 /// `wanted` に合う最初の `nav` の中の項目。合う `nav` が無ければ `None`。
 fn nav_entries_of(xhtml: &str, wanted: impl Fn(&str) -> bool) -> Option<TocEntries> {
-    let mut nodes = Nodes::new(xhtml);
+    let mut nodes = toc_nodes(xhtml);
     loop {
         if let Node::Open(open) = nodes.next()? {
             if open.local() == "nav" && !open.self_closing && wanted(open.tag) {
@@ -546,11 +585,14 @@ pub(crate) fn parse_ncx(ncx: &str) -> TocEntries {
     // Entries close child-first, so sort by open sequence at the end
     // to restore document order.
     let mut stack: Vec<(usize, String, Option<String>, usize)> = Vec::new();
+    // 開いている `navPoint` の数。積むのは段の上限の分までで、それより深い所は、
+    // 上の項目を先に載せて入れ替える（題と行き先は、子より前に書かれる）。
+    let mut open_points = 0usize;
     let mut done: Vec<(usize, String, String, usize)> = Vec::new();
     let mut seq = 0usize;
     let mut in_text = false;
     // XML としての誤りがあっても読めるように、本文と同じ字句解析で区切る。
-    for node in Nodes::new(ncx) {
+    for node in toc_nodes(ncx) {
         match node {
             Node::Text(text) => {
                 if let Some((_, label, _, _)) = stack.last_mut().filter(|_| in_text) {
@@ -558,8 +600,15 @@ pub(crate) fn parse_ncx(ncx: &str) -> TocEntries {
                 }
             }
             Node::Open(open) => match open.local() {
-                "navpoint" if !open.self_closing && stack.len() < MAX_ELEMENT_DEPTH => {
-                    let level = stack.len();
+                "navpoint" if !open.self_closing => {
+                    // 上限より 1 段深い所まで持つ。浅くしたことは、本を作る所が知らせる。
+                    if stack.len() > MAX_TOC_LEVEL + 1 {
+                        if let Some(point) = stack.pop() {
+                            finish_point(point, &mut done);
+                        }
+                    }
+                    let level = open_points.min(MAX_TOC_LEVEL + 1);
+                    open_points += 1;
                     stack.push((seq, String::new(), None, level));
                     seq += 1;
                 }
@@ -575,8 +624,13 @@ pub(crate) fn parse_ncx(ncx: &str) -> TocEntries {
             },
             Node::Close(name) => match local_of(&name) {
                 "navpoint" => {
-                    if let Some(point) = stack.pop() {
-                        finish_point(point, &mut done);
+                    // 入れ替えで先に載せた項目の閉じは、積んだ物を閉じない。
+                    let level = open_points.saturating_sub(1).min(MAX_TOC_LEVEL + 1);
+                    open_points = open_points.saturating_sub(1);
+                    if stack.last().is_some_and(|point| point.3 == level) {
+                        if let Some(point) = stack.pop() {
+                            finish_point(point, &mut done);
+                        }
                     }
                 }
                 "text" => in_text = false,
@@ -638,8 +692,8 @@ pub(crate) struct Package {
     /// to right when none does.
     pub(crate) progression_declared: bool,
     pub(crate) rendition: Rendition,
-    /// EPUB 2 `<reference>` elements: (type, title, href). Only the full
-    /// opening reads the guide.
+    /// EPUB 2 `<reference>` elements: (type, title, href). `open_info`
+    /// resolves them only with the navigation.
     pub(crate) guide_raw: Vec<(String, String, String)>,
     /// The identifier the package names as its unique one.
     pub(crate) unique_id: Option<String>,
@@ -685,6 +739,11 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
     )> = None;
     // Refining role/file-as metas, applied after the parse.
     let mut refinements: Vec<(String, String, String)> = Vec::new();
+    let mut xml = XmlText::capped(MAX_METADATA_VALUE_BYTES);
+    let mut text = String::new();
+    // calibre の `<meta name="calibre:series">` と、その番号。
+    let mut calibre_series: Option<String> = None;
+    let mut calibre_index: Option<String> = None;
     loop {
         let event = reader.read_event().map_err(Error::xml)?;
         let is_empty = matches!(event, quick_xml::events::Event::Empty(_));
@@ -710,7 +769,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         unique_identifier_id = attr(&e, "unique-identifier");
                     }
                     "reference" => {
-                        if guide_raw.len() < MAX_TOC_ENTRIES {
+                        if guide_raw.len() <= MAX_TOC_ENTRIES {
                             if let Some(href) = attr(&e, "href") {
                                 guide_raw.push((
                                     attr(&e, "type").unwrap_or_default(),
@@ -724,21 +783,34 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         if manifest.len() >= MAX_MANIFEST_ITEMS {
                             return Err(Error::limit_exceeded("manifest item count"));
                         }
-                        if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
+                        let [id, href, media, properties, fallback, media_overlay] = attrs(
+                            &e,
+                            [
+                                "id",
+                                "href",
+                                "media-type",
+                                "properties",
+                                "fallback",
+                                "media-overlay",
+                            ],
+                        );
+                        if let (Some(id), Some(href)) = (id, href) {
                             manifest.insert(
-                                id,
+                                xml.decoded_whole(id),
                                 ManifestItem {
                                     href: decode_entities(&href),
-                                    media: attr(&e, "media-type").unwrap_or_default(),
-                                    properties: attr(&e, "properties").unwrap_or_default(),
-                                    fallback: attr(&e, "fallback"),
-                                    media_overlay: attr(&e, "media-overlay"),
+                                    media: media.unwrap_or_default(),
+                                    properties: properties.unwrap_or_default(),
+                                    fallback: fallback.map(|id| xml.decoded_whole(id)),
+                                    media_overlay: media_overlay.map(|id| xml.decoded_whole(id)),
                                 },
                             );
                         }
                     }
                     "itemref" => {
-                        let itemref_properties = attr(&e, "properties").unwrap_or_default();
+                        let [properties, idref, linear, id] =
+                            attrs(&e, ["properties", "idref", "linear", "id"]);
+                        let itemref_properties = properties.unwrap_or_default();
                         {
                             for prop in itemref_properties.split_whitespace() {
                                 match prop {
@@ -757,7 +829,9 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                         } else if let Some(v) =
                                             prop.strip_prefix("rendition:spread-")
                                         {
-                                            rendition.spread.get_or_insert_with(|| v.to_string());
+                                            rendition
+                                                .spread
+                                                .get_or_insert_with(|| RenditionSpread::from(v));
                                         } else if let Some(v) = prop.strip_prefix("rendition:flow-")
                                         {
                                             rendition.flow.get_or_insert_with(|| v.to_string());
@@ -769,9 +843,9 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         if spine.len() >= MAX_SPINE_ITEMS {
                             return Err(Error::limit_exceeded("spine item count"));
                         }
-                        if let Some(idref) = attr(&e, "idref") {
-                            let linear = attr(&e, "linear").as_deref() != Some("no");
-                            spine.push((idref, linear, itemref_properties, attr(&e, "id")));
+                        if let Some(idref) = idref.map(|idref| xml.decoded_whole(idref)) {
+                            let linear = linear.as_deref() != Some("no");
+                            spine.push((idref, linear, itemref_properties, id));
                         }
                     }
                     "spine" => {
@@ -787,38 +861,69 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             }
                             _ => {}
                         }
-                        spine_toc = attr(&e, "toc");
+                        spine_toc = attr(&e, "toc").map(|id| xml.decoded_whole(id));
                     }
                     "meta" => {
-                        if attr(&e, "name").as_deref() == Some("cover") {
-                            cover_id = attr(&e, "content");
+                        let [name, content, property, refines] =
+                            attrs(&e, ["name", "content", "property", "refines"]);
+                        match name.as_deref() {
+                            Some("cover") => cover_id = content.map(|id| xml.decoded_whole(id)),
+                            Some(name @ ("calibre:series" | "calibre:series_index")) => {
+                                let slot = if name == "calibre:series" {
+                                    &mut calibre_series
+                                } else {
+                                    &mut calibre_index
+                                };
+                                let mut value = content
+                                    .map(|value| xml.decoded(value).trim().to_string())
+                                    .filter(|value| !value.is_empty());
+                                if let Some(value) = &mut value {
+                                    truncate_to_char_boundary(value, MAX_METADATA_VALUE_BYTES);
+                                }
+                                *slot = slot.take().or(value);
+                            }
+                            _ => {}
                         }
-                        if let Some(prop) = attr(&e, "property") {
-                            let refines =
-                                attr(&e, "refines").map(|r| r.trim_start_matches('#').to_string());
+                        if let Some(prop) = property.filter(|_| !is_empty) {
+                            let refines = refines.map(|r| r.trim_start_matches('#').to_string());
                             capture = Some(("meta".to_string(), Some(prop), refines, None, None));
+                            text.clear();
                         }
                     }
-                    name if name.starts_with("dc:") => {
-                        capture = Some((
-                            name.to_string(),
-                            None,
-                            attr(&e, "id"),
-                            attr(&e, "opf:role"),
-                            attr(&e, "opf:file-as"),
-                        ));
+                    name if name.starts_with("dc:") && !is_empty => {
+                        let [id, role, file_as] = attrs(&e, ["id", "opf:role", "opf:file-as"]);
+                        let file_as = file_as.map(|value| {
+                            let mut value = xml.decoded(value);
+                            truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
+                            value
+                        });
+                        capture = Some((name.to_string(), None, id, role, file_as));
+                        text.clear();
                     }
                     _ => {}
                 }
             }
-            quick_xml::events::Event::Text(t) => {
-                if let Some((name, prop, elem_id, elem_role, elem_file_as)) = &capture {
-                    let mut value = decode_entities(&t).trim().to_string();
+            event @ (quick_xml::events::Event::End(_) | quick_xml::events::Event::Eof) => {
+                let (at_end_of_file, closes) = match &event {
+                    quick_xml::events::Event::End(e) => {
+                        package_depth = package_depth.saturating_sub(1);
+                        let closes = capture
+                            .as_ref()
+                            .is_some_and(|(name, ..)| name == e.name().as_ref());
+                        (false, closes)
+                    }
+                    // 閉じないまま終わる文書でも、読めた値は残す。
+                    _ => (true, true),
+                };
+                if let Some((name, prop, elem_id, elem_role, elem_file_as)) =
+                    &capture.take_if(|_| closes)
+                {
+                    let mut value = text.trim().to_string();
                     truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
                     if !value.is_empty() {
                         match (name.as_str(), prop.as_deref()) {
                             ("dc:title", _) => {
-                                if metadata.titles.len() < MAX_METADATA_VALUES {
+                                if metadata.titles.len() <= MAX_METADATA_VALUES {
                                     metadata.titles.push(value.clone());
                                 }
                                 if title.is_empty() {
@@ -827,7 +932,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             }
                             ("dc:creator", _) => {
                                 let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                if metadata.creators.len() < MAX_METADATA_VALUES {
+                                if metadata.creators.len() <= MAX_METADATA_VALUES {
                                     metadata.creators.push(value.clone());
                                     metadata.creator_details.push(Creator {
                                         name: value,
@@ -838,7 +943,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                 }
                             }
                             ("dc:language", _) => {
-                                if metadata.languages.len() < MAX_METADATA_VALUES {
+                                if metadata.languages.len() <= MAX_METADATA_VALUES {
                                     metadata.languages.push(value.clone());
                                 }
                                 metadata.language.get_or_insert(value);
@@ -847,19 +952,19 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                 if identifiers.len() < MAX_METADATA_VALUES {
                                     identifiers.push((elem_id.clone(), value.clone()));
                                 }
-                                if metadata.identifiers.len() < MAX_METADATA_VALUES {
+                                if metadata.identifiers.len() <= MAX_METADATA_VALUES {
                                     metadata.identifiers.push(value.clone());
                                 }
                                 metadata.identifier.get_or_insert(value);
                             }
                             ("dc:subject", _) => {
-                                if metadata.subjects.len() < MAX_METADATA_VALUES {
+                                if metadata.subjects.len() <= MAX_METADATA_VALUES {
                                     metadata.subjects.push(value)
                                 }
                             }
                             ("dc:contributor", _) => {
                                 let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                if metadata.contributors.len() < MAX_METADATA_VALUES {
+                                if metadata.contributors.len() <= MAX_METADATA_VALUES {
                                     metadata.contributors.push(value.clone());
                                     metadata.contributor_details.push(Creator {
                                         name: value,
@@ -906,7 +1011,9 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                 rendition.orientation.get_or_insert(value);
                             }
                             ("meta", Some("rendition:spread")) => {
-                                rendition.spread.get_or_insert(value);
+                                rendition
+                                    .spread
+                                    .get_or_insert_with(|| RenditionSpread::from(value.as_str()));
                             }
                             ("meta", Some("rendition:flow")) => {
                                 rendition.flow.get_or_insert(value);
@@ -923,13 +1030,14 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             }
                             ("meta", Some("schema:accessModeSufficient")) => {
                                 if metadata.accessibility.access_mode_sufficient.len()
-                                    < MAX_METADATA_VALUES
+                                    <= MAX_METADATA_VALUES
                                 {
                                     metadata.accessibility.access_mode_sufficient.push(
                                         value
                                             .split(',')
                                             .map(|v| v.trim().to_string())
                                             .filter(|v| !v.is_empty())
+                                            .take(MAX_METADATA_VALUES + 1)
                                             .collect(),
                                     );
                                 }
@@ -982,7 +1090,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                                     metadata.series_index.get_or_insert(value);
                                 }
                                 _ => {
-                                    if metadata.meta_properties.len() < MAX_METADATA_VALUES {
+                                    if metadata.meta_properties.len() <= MAX_METADATA_VALUES {
                                         metadata.meta_properties.push((prop.to_string(), value));
                                     }
                                 }
@@ -991,20 +1099,22 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         }
                     }
                 }
-            }
-            quick_xml::events::Event::End(e) => {
-                package_depth = package_depth.saturating_sub(1);
-                if capture
-                    .as_ref()
-                    .map(|(name, _, _, _, _)| name.as_str() == e.name().as_ref())
-                    .unwrap_or(false)
-                {
-                    capture = None;
+                if at_end_of_file {
+                    break;
                 }
             }
-            quick_xml::events::Event::Eof => break,
-            _ => {}
+            event => {
+                if capture.is_some() || matches!(event, quick_xml::events::Event::DocType(_)) {
+                    xml.push(&mut text, &event);
+                }
+            }
         }
+    }
+
+    // `belongs-to-collection` があればそちらを使う。番号は、名前を取った側の物だけ。
+    if metadata.series.is_none() && calibre_series.is_some() {
+        metadata.series = calibre_series;
+        metadata.series_index = calibre_index;
     }
 
     // An itemref whose idref names no manifest item is not part of the
@@ -1085,29 +1195,31 @@ pub(crate) fn locate_package<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     options: &OpenOptions,
 ) -> Result<LocatedPackage> {
-    let container = read_entry(zip, "META-INF/container.xml")?;
+    let container = read_xml_entry(zip, "META-INF/container.xml")?;
     let mut renditions = parse_container(&container);
     if renditions.is_empty() {
         return Err(Error::missing("rootfile"));
     }
+    // The rendition past the limit only says that the list was cut: it is neither read nor chosen.
+    let listed = renditions.len().min(MAX_RENDITIONS);
     // A book with one rendition, the usual one, has its package read once.
-    let only = match renditions.as_mut_slice() {
+    let only = match &mut renditions[..listed] {
         [rendition] => {
-            let opf = read_entry(zip, &rendition.package_href)?;
+            let opf = read_xml_entry(zip, &rendition.package_href)?;
             enrich_rendition(rendition, &opf);
             Some(opf)
         }
-        _ => {
-            enrich_renditions(zip, &mut renditions);
+        several => {
+            enrich_renditions(zip, several);
             None
         }
     };
-    let selected = select_rendition(&renditions, options)?;
+    let selected = select_rendition(&renditions[..listed], options)?;
     renditions[selected].selected = true;
     let opf_path = renditions[selected].package_href.clone();
     let opf = match only {
         Some(opf) => opf,
-        None => read_entry(zip, &opf_path)?,
+        None => read_xml_entry(zip, &opf_path)?,
     };
     Ok(LocatedPackage {
         renditions,
@@ -1184,6 +1296,8 @@ pub(crate) struct TocSource {
     /// The path of a declared nav or NCX that could not be read, when nothing
     /// gave a table of contents.
     pub(crate) unreadable: Option<String>,
+    /// The `<base>` of the nav was past a limit, and some entries do not use it.
+    pub(crate) base_left_out: bool,
 }
 
 /// Read the table of contents: the EPUB 3 nav first, the NCX when the nav
@@ -1202,16 +1316,35 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
         toc_base: String::new(),
         nav_base: String::new(),
         unreadable: None,
+        base_left_out: false,
     };
     let mut failed: Option<String> = None;
     if let Some(item) = manifest.nav_item() {
         let item = effective_item(manifest, item);
         source.toc_base = resolve(opf_path, &item.href);
         source.nav_base = source.toc_base.clone();
-        if let Ok(nav) = read_entry(zip, &source.toc_base) {
-            source.toc = parse_nav(&nav);
-            source.landmarks = parse_nav_typed(&nav, "landmarks");
-            source.page_list = parse_nav_typed(&nav, "page-list");
+        if let Ok(nav) = read_xml_entry(zip, &source.toc_base) {
+            let lists = parse_nav_document(&nav);
+            source.toc = lists.toc;
+            source.landmarks = lists.landmarks;
+            source.page_list = lists.page_list;
+            // 目次の文書の `<base>` は、その文書のリンクに効く（NCX には無い）。
+            if let Some(base) = crate::html::Base::of_document(&source.toc_base, &nav) {
+                let mut left = crate::html::Allowance::new(nav.len());
+                for list in [
+                    &mut source.toc,
+                    &mut source.landmarks,
+                    &mut source.page_list,
+                ] {
+                    for (_, href, ..) in list {
+                        if let std::borrow::Cow::Owned(changed) = base.link_within(href, &mut left)
+                        {
+                            *href = changed;
+                        }
+                    }
+                }
+                source.base_left_out = left.used_up || base == crate::html::Base::LeftOut;
+            }
         } else {
             failed = Some(source.toc_base.clone());
         }
@@ -1225,7 +1358,7 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
         if let Some(item) = ncx_item {
             let item = effective_item(manifest, item);
             source.toc_base = resolve(opf_path, &item.href);
-            if let Ok(ncx) = read_entry(zip, &source.toc_base) {
+            if let Ok(ncx) = read_xml_entry(zip, &source.toc_base) {
                 source.toc = parse_ncx(&ncx);
             } else {
                 failed.get_or_insert_with(|| source.toc_base.clone());

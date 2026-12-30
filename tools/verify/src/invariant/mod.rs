@@ -293,6 +293,8 @@ fn random_html_sources(count: u64, seed: u64) -> Vec<Source> {
 fn sources() -> Vec<Source> {
     let mut out: Vec<Source> = cases()
         .into_iter()
+        // 書き換えは EPUB の中身に掛けるので、ほかの形式の本は入れない。
+        .filter(|c| c.format == hayate_kumihan::Format::Epub)
         .map(|c| Source {
             name: c.name,
             files: unzip(&c.epub),

@@ -1,11 +1,13 @@
 //! 重なる箱の描く順。位置指定のある箱は、位置指定の無い本文より後に描く。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, BookPosition, ChapterRange, CharOffset, Color, DisplayItem, Engine, Highlight,
+    formats::Format, BookPosition, ChapterRange, CharOffset, Color, Engine, Highlight,
     LayoutSettings, OpenOptions, Page, TextRange,
 };
 
@@ -53,11 +55,11 @@ fn lay(body: &str, vertical: bool) -> Page {
 
 /// 項目を描く順に 1 字ずつ書く。字はその字、画像は `#`、矩形は `.`。
 fn order(page: &Page) -> String {
-    page.items()
-        .iter()
+    flat(page)
+        .into_iter()
         .map(|item| match item {
-            DisplayItem::Glyph(g) => g.source_char(),
-            DisplayItem::Image(_) => '#',
+            Flat::Glyph(g) => g.source_char(),
+            Flat::Image(_) => '#',
             _ => '.',
         })
         .collect()
@@ -132,10 +134,10 @@ fn a_point_where_boxes_overlap_answers_with_what_is_on_top() {
             );
             let page = lay(&body, vertical);
             let cell = |c: char| {
-                page.items()
-                    .iter()
+                flat(&page)
+                    .into_iter()
                     .find_map(|item| match item {
-                        DisplayItem::Glyph(g) if g.source_char() == c => Some(g.cell()),
+                        Flat::Glyph(g) if g.source_char() == c => Some(g.cell()),
                         _ => None,
                     })
                     .unwrap()
@@ -144,10 +146,10 @@ fn a_point_where_boxes_overlap_answers_with_what_is_on_top() {
             assert_eq!(top, under, "the two glyphs overlap, vertical={vertical}");
             let (x, y) = (top.x + top.width * 0.25, top.y + top.height * 0.25);
             assert_eq!(
-                page.position_at_point(x, y),
+                page.position_at_point((x, y)),
                 Some(BookPosition::new(0, CharOffset::new(0)))
             );
-            let link = page.link_at_point(x, y).unwrap();
+            let link = page.link_at_point((x, y)).unwrap();
             assert!(format!("{:?}", link.target()).contains("http://b/"));
         }
     }
@@ -207,10 +209,10 @@ fn a_link_in_a_stacked_box_of_the_flow_is_on_top() {
         );
         let page = lay(&body, false);
         let cell = |c: char| {
-            page.items()
-                .iter()
+            flat(&page)
+                .into_iter()
                 .find_map(|item| match item {
-                    DisplayItem::Glyph(g) if g.source_char() == c => Some(g.cell()),
+                    Flat::Glyph(g) if g.source_char() == c => Some(g.cell()),
                     _ => None,
                 })
                 .unwrap()
@@ -218,7 +220,7 @@ fn a_link_in_a_stacked_box_of_the_flow_is_on_top() {
         let (top, under) = (cell('か'), cell('う'));
         assert_eq!(top, under, "the two glyphs overlap: {body}");
         let (x, y) = (top.x + top.width * 0.5, top.y + top.height * 0.5);
-        let link = page.link_at_point(x, y).unwrap();
+        let link = page.link_at_point((x, y)).unwrap();
         assert!(
             format!("{:?}", link.target()).contains("http://a/"),
             "{body}"

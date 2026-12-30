@@ -150,6 +150,8 @@ pub(crate) fn classify_zip<R: Read + std::io::Seek>(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ArchiveKind {
     Epub,
+    /// 決まった名前の項目を持つ、ZIP の形式 (DOCX・XPS・ODT・Web Publication・FBZ・KFX)
+    Packaged(Format),
     Zip(ZipKind),
 }
 
@@ -159,7 +161,173 @@ pub(crate) fn classify_archive<R: Read + std::io::Seek>(
     if zip.by_name("META-INF/container.xml").is_ok() {
         return Ok(ArchiveKind::Epub);
     }
+    if let Some(format) = packaged_format(zip)? {
+        return Ok(ArchiveKind::Packaged(format));
+    }
     classify_zip(zip).map(ArchiveKind::Zip)
+}
+
+/// 見分けた形式が、このビルドで読めないときのエラー。形式の名前と、要る feature の名前を入れる
+pub(crate) fn not_built(format: Format) -> Option<Error> {
+    if crate::info::is_built(format) {
+        return None;
+    }
+    Some(Error::unsupported(match format {
+        Format::Docx => "docx (feature `documents` is disabled)",
+        Format::Odt => "odt (feature `documents` is disabled)",
+        Format::Xps => "xps (feature `documents` is disabled)",
+        Format::Webpub => "webpub (feature `web` is disabled)",
+        Format::Fbz => "fbz (feature `fb2` is disabled)",
+        Format::Kfx => "kfx (feature `kfx` is disabled)",
+        _ => return None,
+    }))
+}
+
+/// 見分けのために読む `manifest.json` の大きさの上限。これより大きい物は Web Publication と見ない
+const MAX_SNIFFED_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+/// EPUB でない ZIP が、決まった名前の項目を持つ形式なら、その形式。
+///
+/// 上から順に見て、最初に当てはまる形式にする。2 つに当てはまる zip は、先の形式になる。
+///
+/// 1. DOCX: `word/document.xml` がある
+/// 2. XPS: `.fdseq` の項目があるか、`[Content_Types].xml` と `.fpage` の項目がある
+/// 3. ODT: `content.xml` があり、`mimetype` が OpenDocument の文書を示す
+/// 4. Web Publication: 直下の `manifest.json` の `readingOrder` に HTML の章がある
+/// 5. KFX: 拡張子が `kfx`・`azw`・`azw8`・`res`・`md` の項目が `CONT` の入れ物の頭で始まる
+///    ([`Format::sniff`] と同じ読み方) か、DRM の voucher と `kfx`・`azw`・`azw8`・`res` の項目がある
+/// 6. FBZ: `.fb2` があり、`.txt` も画像も無い
+///
+/// 6 の条件と 4 の章の条件で、コミックや青空文庫として開く zip は、そのままになる。
+/// どれも当てはまらなければ `None` ([`classify_zip`] が見分ける)。
+fn packaged_format<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<Option<Format>> {
+    if zip.len() > MAX_ZIP_KIND_ENTRIES {
+        return Err(Error::limit_exceeded("zip entry count"));
+    }
+    let (mut docx, mut fixed_sequence, mut fixed_page, mut types) = (false, false, false, false);
+    let (mut content, mut mimetype, mut manifest) = (false, false, false);
+    let (mut fb2, mut text_or_picture, mut voucher) = (false, false, false);
+    // Markdown でない KFX の拡張子の項目がある
+    let mut kfx_named = false;
+    let mut fragments: Vec<usize> = Vec::new();
+    for index in 0..zip.len() {
+        crate::cancel::check()?;
+        let Some(Ok(name)) = zip.name_for_index(index) else {
+            continue;
+        };
+        if name.ends_with('/')
+            || name
+                .split(['/', '\\'])
+                .any(|part| part.starts_with('.') || part == "__MACOSX")
+        {
+            continue;
+        }
+        match &*name {
+            "word/document.xml" => docx = true,
+            "[Content_Types].xml" => types = true,
+            "content.xml" => content = true,
+            "mimetype" => mimetype = true,
+            "manifest.json" => manifest = true,
+            _ => {}
+        }
+        text_or_picture |= is_zip_text_entry(&name) || is_zip_page_entry(&name);
+        let lower = name.to_ascii_lowercase();
+        voucher |= lower.ends_with(".voucher") || lower.contains("drm-voucher");
+        match lower.rsplit_once('.').map(|(_, extension)| extension) {
+            Some("fdseq") => fixed_sequence = true,
+            Some("fpage") => fixed_page = true,
+            Some("fb2") => fb2 = true,
+            Some("kfx" | "azw" | "azw8" | "res") => {
+                kfx_named = true;
+                fragments.push(index);
+            }
+            Some("md") => fragments.push(index),
+            _ => {}
+        }
+    }
+    if docx {
+        return Ok(Some(Format::Docx));
+    }
+    if fixed_sequence || (types && fixed_page) {
+        return Ok(Some(Format::Xps));
+    }
+    if content
+        && mimetype
+        && read_start(zip, "mimetype", 128).starts_with(b"application/vnd.oasis.opendocument.text")
+    {
+        return Ok(Some(Format::Odt));
+    }
+    if manifest && has_html_reading_order(zip) {
+        return Ok(Some(Format::Webpub));
+    }
+    for index in fragments {
+        crate::cancel::check()?;
+        // 読めない項目は、KFX の印にしない
+        let Ok(entry) = zip.by_index(index) else {
+            continue;
+        };
+        let size = entry.size();
+        let mut start = Vec::with_capacity(KFX_HEADER_BYTES);
+        if entry
+            .take(KFX_HEADER_BYTES as u64)
+            .read_to_end(&mut start)
+            .is_ok()
+            && is_kfx_header(&start, size)
+        {
+            return Ok(Some(Format::Kfx));
+        }
+    }
+    if voucher && kfx_named {
+        return Ok(Some(Format::Kfx));
+    }
+    Ok((fb2 && !text_or_picture).then_some(Format::Fbz))
+}
+
+/// 項目 `name` の先頭の `limit` バイトまで。読めなければ空
+fn read_start<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Vec<u8> {
+    let mut start = Vec::new();
+    if let Ok(entry) = zip.by_name(name) {
+        if crate::cancel::Stoppable(entry)
+            .take(limit)
+            .read_to_end(&mut start)
+            .is_err()
+        {
+            start.clear();
+        }
+    }
+    start
+}
+
+/// 直下の `manifest.json` が、zip の中の HTML の章を読む順に挙げているか
+fn has_html_reading_order<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> bool {
+    let manifest = read_start(zip, "manifest.json", MAX_SNIFFED_MANIFEST_BYTES + 1);
+    if manifest.len() as u64 > MAX_SNIFFED_MANIFEST_BYTES {
+        return false;
+    }
+    let Ok(manifest) = parse_json(&manifest) else {
+        return false;
+    };
+    let reading_order = manifest.get("readingOrder").map_or(&[][..], Json::as_arr);
+    reading_order.iter().any(|link| {
+        let kind = link.get("type").and_then(Json::as_str);
+        if let Some(kind) = kind {
+            return matches!(kind, "text/html" | "application/xhtml+xml");
+        }
+        link.get("href").and_then(Json::as_str).is_some_and(|href| {
+            let href = href.split(['#', '?']).next().unwrap_or("");
+            Path::new(href).extension().is_some_and(|extension| {
+                ["html", "htm", "xhtml"]
+                    .iter()
+                    .any(|known| extension.eq_ignore_ascii_case(known))
+            })
+        })
+    })
 }
 
 /// Open a plain `.zip` with the same discrimination as Hayate
@@ -195,6 +363,15 @@ pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Resu
         ArchiveKind::Epub => crate::epub::open_epub_bytes(bytes, options),
         #[cfg(not(feature = "epub"))]
         ArchiveKind::Epub => Err(super::stub::disabled!("epub")),
+        ArchiveKind::Packaged(format) => {
+            if let Some(error) = not_built(format) {
+                return Err(error);
+            }
+            if bytes.len() as u64 > crate::info::reader_cap(format) {
+                return Err(Error::limit_exceeded("file size"));
+            }
+            open_bytes_as(bytes, format, options).map(|book| with_format(book, format))
+        }
         ArchiveKind::Zip(ZipKind::Aozora(name, text) | ZipKind::Text(name, text)) => {
             Ok(crate::aozora::open_zip_text(no_title, &text, &name, zip))
         }

@@ -17,7 +17,7 @@ page vertical=false f42c6297fcb31c8a
 ј‗‗‗‗кжз чґүљ ґнсґі њњпґпи
 ґњ‗‗‗‗кхљи.
 == rtl-arabic 180
-page vertical=false 7e3118303c3d0ebc
+page vertical=false bf8bfdd297b978b3
 њснзж
 зжљщжљњ
 џрџ мњљи
@@ -78,7 +78,7 @@ page vertical=false 2897ad21683275ac
 њснзж ϛνζξ њснзж ϛνζξ њснзж ϛνζξ
 ϛνζξ њснзж ϛνζξ њснзж
 == rtl-mixed 180
-page vertical=false b3073395e8dbb1e2
+page vertical=false af71196e1ef8404d
 жљщћґжћ: σφϙ
 θδϛ іү
 жљњјкзи‚ ґіү
@@ -105,7 +105,7 @@ and њснзж means hello (2024).
 -5% +7 $10.50 100,000 A1B2
 abc.def
 == rtl-numbers-latin 180
-page vertical=false d0e48ea2244ad19c
+page vertical=false fc162a2fc91c8694
 βϛρϝ 4202
 εοθκϙ εκε
 41.3 ϛωνκξ,
@@ -260,7 +260,7 @@ page vertical=false e7eaa59a9669417d
 ϛεϛζϙε ϝϝφψν νμοε ϛζϙζϝ βτοζδ
 ψϙ, ζβμν ϛζϙε κϛ μοε οκνκξ.
 == rtl-wrap 180
-page vertical=false 1f825883dbeb7b18
+page vertical=false 5712035bae7b6334
 ηεζ οϛφι
 αϙζλ βτβϙκϝ
 ϛρμϝβ μδκ
@@ -370,7 +370,7 @@ page vertical=false 1f825883dbeb7b18
 мњљи чґүљи
 зжљщсзүи јкзк
 љјү үћѕуњ
-page vertical=false 4edf096eb1c627ca
+page vertical=false f5a9abcd690d63cc
 жључс дљұ щпи
 вучс іү хіни
 цүѕи‚ ґіү јљ
@@ -463,16 +463,16 @@ page vertical=false f87fea5c44caf7ae
 page vertical=false ebf1fd385378c907
 β-4202 ε-SPG ζγξ ν-LMTH ζ‐D3
 == rtl-hyphenated 180
-page vertical=false 4ca29b5bf984dc90
+page vertical=false 72d1a03813051918
 β-4202
 ε-SPG ζγξ
 ν-LMTH ζ‐D3
 == rtl-ruby 360
-page vertical=false bd4cf906382a7059
+page vertical=false 9fbf8b522c740932
 ϛνζξ ζτζνξ σζυ
   ruby peaceτζνξ
 == rtl-ruby 180
-page vertical=false 75512312b678d503
+page vertical=false 99b9aa3fbb4de7ea
 ϛνζξ ζτζνξ
   ruby peaceτζνξ
 σζυ
@@ -498,27 +498,27 @@ page vertical=false a0e5123e26c7ea6f
 ϛνζξ, τζνξ
 (cba) 321.
 == rtl-list 360
-page vertical=false 795628ae3ec9510d
+page vertical=false 19bac1535c572841
 ・αθδ
 ・ϛϝκκξ
-1.ϛνζϛ
-2.αϙβτ
+1. ϛνζϛ
+2. αϙβτ
 == rtl-list 180
-page vertical=false 00871f76a538f6f1
+page vertical=false 1652388218c97065
 ・αθδ
 ・ϛϝκκξ
-1.ϛνζϛ
-2.αϙβτ
+1. ϛνζϛ
+2. αϙβτ
 == rtl-table 360
-page vertical=false aa7a563d4c704a99
-αθδ|ϛϝκκξ
-123|abc
+page vertical=false 7d0d50ee0313c1b4
+ϛϝκκξ|αθδ
+abc|123
 == rtl-table 180
-page vertical=false aa7a563d4c704a99
-αθδ|ϛϝκκξ
-123|abc
+page vertical=false df087036537d062c
+ϛϝκκξ|αθδ
+abc|123
 == rtl-breaks 360
-page vertical=false 676ac18d816d288a
+page vertical=false dbce8453beb4006a
 ϛνζξ cba
 , def
 αβγ 321
@@ -532,7 +532,7 @@ def ξνζτ
 abc ξζνϛ.
 ϛνζξ cba.
 == rtl-breaks 180
-page vertical=false 59d36f61649d67a6
+page vertical=false b77806e0a439eab0
 ϛνζξ cba
 , def
 αβγ 321
@@ -557,7 +557,7 @@ for several more words here σζυ
 αβγ αβγδε ζηθικ μνορσ τφψωϙ
 ϛϝαβγ δεζηθ ικμνο ρστφψ σζυ
 == rtl-nested-wrap 180
-page vertical=false 3f193d9397e5b70c
+page vertical=false 962d9c3a4df4c0bb
 φϝκθε a
 long English
 phrase with
@@ -590,7 +590,7 @@ page vertical=false 24623966b5150014
 ϛζϙζϝ βτοζδ ψϙ.
 ϛνζξ
 == rtl-align 180
-page vertical=false 3ef5d8245a0e6f1a
+page vertical=false fceb20f3c291f32b
 ηεζ οϛφι
 αϙζλ βτβϙκϝ
 ϛρμϝβ μδκ

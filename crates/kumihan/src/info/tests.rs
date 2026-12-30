@@ -23,6 +23,10 @@ pub(crate) fn assert_same_facts(fast: &BookInfo, opened: &BookInfo, what: &str) 
     if fast.warnings.is_empty() {
         fast.warnings = opened.warnings.clone();
     }
+    // Whether something was looked for is the fast reading's own to say; what
+    // it gives is compared above and below.
+    fast.cover_read = opened.cover_read;
+    fast.all_warnings = opened.all_warnings;
     assert_eq!(&fast, opened, "{what}");
 }
 
@@ -33,6 +37,27 @@ pub(crate) fn assert_info_matches(path: &Path, format: Format, bytes: &[u8]) {
     let book = open_bytes(bytes, format).unwrap();
     let info = open_info_reader(Cursor::new(bytes), format).unwrap();
     assert_same_facts(&info, &book.info(), &name);
+
+    // 目次を頼むと、開いた本の目次が返る。
+    let asked = OpenOptions::default().with_navigation(true);
+    let info = asked.open_info_reader(Cursor::new(bytes), format).unwrap();
+    let navigation = info.navigation().expect(&name);
+    assert_eq!(navigation.toc().len(), book.toc().len(), "{name}");
+    for (read, opened) in navigation.toc().iter().zip(book.toc()) {
+        assert_eq!(
+            (&read.label, &read.href, &read.fragment, read.chapter_index),
+            (
+                &opened.label,
+                &opened.href,
+                &opened.fragment,
+                opened.chapter_index
+            ),
+            "{name}"
+        );
+    }
+    if let Some(count) = info.chapter_count() {
+        assert_eq!(navigation.chapters().len(), count, "{name}");
+    }
 }
 
 #[test]
@@ -266,6 +291,8 @@ mod zips {
             ("OEBPS/c1.xhtml", page),
             ("OEBPS/c2.xhtml", page),
         ];
+        // `extra` の同じ名前の項目は、元の中身の代わりになる。
+        entries.retain(|(name, _)| extra.iter().all(|(other, _)| other != name));
         entries.extend_from_slice(extra);
         zip_bytes(&entries)
     }
@@ -321,7 +348,7 @@ mod zips {
         );
         for (what, options) in limited(u64::MAX) {
             let book = options.open_bytes(&bytes, Format::Epub).expect(what);
-            assert_eq!(book.chapters.len(), 2, "{what}");
+            assert_eq!(book.chapters.len(), 3, "{what}");
         }
     }
 
@@ -371,7 +398,7 @@ mod zips {
         let info = info_of(&bytes, Format::Epub);
         assert_eq!(info.title(), "棚の本");
         assert_eq!(info.metadata().creators, ["著者"]);
-        assert_eq!(info.chapter_count(), Some(2));
+        assert_eq!(info.chapter_count(), Some(3));
         assert_eq!(info.writing_mode(), None);
         // The spine gives no direction.
         assert_eq!(info.page_progression(), None);
@@ -510,7 +537,13 @@ mod zips {
             ),
         ] {
             let xml = encryption(uri, algorithm);
-            let bytes = epub("", &[("META-INF/encryption.xml", xml.as_bytes())]);
+            let bytes = epub(
+                "",
+                &[
+                    ("META-INF/encryption.xml", xml.as_bytes()),
+                    (uri, b"\x13\x37sealed"),
+                ],
+            );
             let info = info_of(&bytes, Format::Epub);
             assert_eq!(info.protection(), expected, "{uri}");
             let opened = open_bytes(&bytes, Format::Epub).unwrap().info();
@@ -547,6 +580,8 @@ mod zips {
         assert_eq!(info.protection(), Protection::PasswordRequired);
         assert_eq!(info.chapter_count(), None);
         assert_eq!(info.cover(), None);
+        // 鍵の掛かった表紙は、読んでいない。
+        assert!(!info.is_cover_known() && !info.has_all_warnings());
         assert!(open_bytes(&locked, Format::Cbz).is_err());
         // One encrypted page is enough for opening to fail.
         let partly = lock(comic, &["p1.png"]);
@@ -561,7 +596,13 @@ mod zips {
             "OEBPS/cover.png",
             "http://www.w3.org/2001/04/xmlenc#aes128-cbc",
         );
-        let bytes = epub("", &[("META-INF/encryption.xml", xml.as_bytes())]);
+        let bytes = epub(
+            "",
+            &[
+                ("META-INF/encryption.xml", xml.as_bytes()),
+                ("OEBPS/cover.png", b"\x13\x37sealed"),
+            ],
+        );
         let book = open_bytes(&bytes, Format::Epub).unwrap();
         for info in [info_of(&bytes, Format::Epub), book.info()] {
             let cover = info.cover().unwrap();
@@ -608,7 +649,12 @@ mod zips {
         assert_eq!(info.writing_mode(), Some(WritingMode::Horizontal));
         assert_eq!(info.cover().unwrap().href(), "p2.png");
         assert_eq!(info.cover().unwrap().width(), Some(5));
-        assert_eq!(info, open_bytes(&bytes, Format::Cbz).unwrap().info());
+        let opened = open_bytes(&bytes, Format::Cbz).unwrap().info();
+        assert!(opened.is_cover_known() && opened.has_all_warnings());
+        assert!(info.is_cover_known() && !info.has_all_warnings());
+        let mut opened = opened;
+        opened.all_warnings = false;
+        assert_eq!(info, opened);
         assert_eq!(info, info_of(&bytes, Format::Zip));
     }
 
@@ -692,5 +738,33 @@ fn the_reader_limit_is_not_below_the_format_limit() {
         let bytes = vec![0; reader_cap(format) as usize + 1];
         let error = open_bytes(&bytes, format).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{format:?}");
+    }
+}
+
+#[cfg(any(feature = "epub", feature = "comic"))]
+#[test]
+fn cover_bytes_are_those_read_even_when_the_stated_size_is_wrong() {
+    let data: &[u8] = b"cover";
+    for stated in [0, 2, 5, 9] {
+        let read = crate::book::read_sized(data, stated, 5);
+        assert_eq!(read.as_deref(), Some(data), "stated size {stated}");
+    }
+    assert!(crate::book::read_sized(data, 2, 4).is_none());
+}
+
+#[cfg(any(feature = "epub", feature = "comic"))]
+#[test]
+fn a_resource_is_the_same_whether_its_size_is_reserved_at_once_or_not() {
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("a", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&data).unwrap();
+    let mut zip = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+    // 書庫の長さ 0 と言えば、書かれた大きさは先に取らない。
+    for holds in [0, data.len() as u64] {
+        let mut reserve = u64::MAX;
+        let read = crate::book::read_resource_shared(&mut zip, "a", holds, &mut reserve);
+        assert_eq!(read.as_deref(), Some(&data[..]), "{holds}");
     }
 }

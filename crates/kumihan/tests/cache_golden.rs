@@ -5,13 +5,12 @@ mod common;
 
 use common::png_gray1;
 use hayate_kumihan::cache::PaginationCache;
-use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings, WritingMode};
+use hayate_kumihan::{Book, BookBuilder, Engine, LayoutSettings, LayoutWarningKind, WritingMode};
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 
 /// 画像だけのページ、字の無いページ、`pre`、ルビ、表を持つ本。
 fn book() -> Book {
-    let mut book = Book::default();
     let bodies = [
         "<p>これは章の本文の段落で、ページを何枚か使う長さにします。</p>".repeat(30),
         "<p><img src=\"p.png\" style=\"width:100%;height:100%\"/></p>".to_string(),
@@ -26,15 +25,12 @@ fn book() -> Book {
             "<tr><td>左の欄</td><td>右の欄の文章</td></tr>".repeat(40),
         ),
     ];
+    let mut book = BookBuilder::new().image("p.png", png_gray1(300, 400));
     for (i, body) in bodies.iter().enumerate() {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = true;
-        book.chapters.push(chapter);
+        let xhtml = format!("<html><body>{body}</body></html>");
+        book = book.chapter_html(format!("c{i}.xhtml"), xhtml);
     }
-    book.insert_image("p.png", png_gray1(300, 400));
-    book
+    book.build().unwrap()
 }
 
 /// 2 冊分（横組みと縦組み）の、鍵の 3 行を除いた保存の形。
@@ -53,7 +49,11 @@ fn saved_forms() -> String {
         let book = book();
         let mut session = engine.session(book.clone()).unwrap();
         let layout = session.layout(&settings).unwrap();
-        assert_eq!(layout.warnings, []);
+        // テスト用の字体に無い漢字があるので、その知らせだけは出る。
+        assert!(layout
+            .warnings
+            .iter()
+            .all(|w| w.kind == LayoutWarningKind::GlyphsMissing));
         let text = PaginationCache::from_pagination(&layout.pagination())
             .unwrap()
             .to_text();

@@ -1,25 +1,33 @@
 //! `PaginationCache` の検査: 組んだ境から作る、章ごとに足して作る、引く、保存して読み戻す、
 //! 使えるかを調べる。
 use hayate_kumihan::cache::{CacheError, PaginationCache, StaleReason};
-use hayate_kumihan::reading::page_labels;
 use hayate_kumihan::{
-    Book, BookPosition, Chapter, CharOffset, Color, Engine, Error, ErrorKind, LayoutControl,
-    LayoutSettings, NonLinear, TocEntry,
+    Book, BookBuilder, BookPosition, ChapterSpec, CharOffset, Color, Engine, Error, ErrorKind,
+    LayoutSettings, NonLinear, TocItem,
 };
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 
 /// 4 章の本。2 番目は字が無く、3 番目は本の流れの外にある。
 fn book() -> Book {
-    let mut book = Book::default();
-    for i in 0..4 {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
-        let body = "<p>これは章の本文の段落で、ページを何枚か使う長さにします。</p>"
-            .repeat(if i == 1 { 0 } else { 20 + i * 7 });
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = i != 2;
-        book.chapters.push(chapter);
+    builder(4).build().unwrap()
+}
+
+/// [`book`] の初めの `chapters` 章を持つ本の作り手。
+fn builder(chapters: usize) -> BookBuilder {
+    let mut book = BookBuilder::new();
+    for i in 0..chapters {
+        let mut body: String = (0..if i == 1 { 0 } else { 20 + i * 7 })
+            .map(|p| {
+                format!(
+                    "<p id=\"p{p}\">これは章の本文の段落で、ページを何枚か使う長さにします。</p>"
+                )
+            })
+            .collect();
+        body.insert_str(0, "<div id=\"top\"></div>");
+        let xhtml = format!("<html><body>{body}</body></html>");
+        let chapter = ChapterSpec::new(format!("c{i}.xhtml"), xhtml).with_linear(i != 2);
+        book = book.chapter(chapter);
     }
     book
 }
@@ -47,7 +55,7 @@ fn a_cache_has_the_pages_of_the_layout_it_was_made_from() {
     let book = book();
     let mut session = engine.session(book.clone()).unwrap();
     let layout = session.layout(&settings).unwrap();
-    let paginated = session.paginate(&settings, LayoutControl::new()).unwrap();
+    let paginated = session.paginate(&settings).unwrap();
     let cache = PaginationCache::from_pagination(&layout.pagination()).unwrap();
     assert_eq!(
         cache,
@@ -93,21 +101,26 @@ fn a_cache_finds_the_page_and_the_progress_that_the_pages_give() {
 #[test]
 fn a_cache_gives_the_page_labels_of_the_pages() {
     let (engine, settings) = engine();
-    let mut book = book();
-    for (chapter, offset, label) in [(0, 40, "iv"), (3, 0, "12"), (3, 200, "20")] {
-        let mut entry = TocEntry::default();
-        entry.label = label.to_string();
-        entry.chapter_index = Some(chapter);
-        entry.char_offset = Some(CharOffset::new(offset));
-        book.page_list.push(entry);
+    let mut book = builder(4);
+    for (target, label) in [
+        ("c0.xhtml#p1", "iv"),
+        ("c3.xhtml#top", "12"),
+        ("c3.xhtml#p6", "20"),
+    ] {
+        book = book.page_list_entry(TocItem::new(label, target));
     }
+    let book = book.build().unwrap();
+    assert!(book.warnings().is_empty());
     let layout = engine
         .session(book.clone())
         .unwrap()
         .layout(&settings)
         .unwrap();
     let cache = PaginationCache::from_pagination(&layout.pagination()).unwrap();
-    assert_eq!(cache.page_labels(&book), page_labels(&book, &layout.pages));
+    assert_eq!(
+        cache.page_labels(&book).unwrap(),
+        book.page_labels(&layout.pages).unwrap()
+    );
 }
 
 #[test]
@@ -117,7 +130,7 @@ fn chapters_pushed_in_any_order_make_the_cache_of_the_whole_book() {
     let mut session = engine.session(book.clone()).unwrap();
     let whole = session.layout(&settings).unwrap();
     let env = whole.layout_environment_key();
-    let mut builder = PaginationCache::builder(&book, &settings, env);
+    let mut builder = PaginationCache::builder(&book, &settings, env).unwrap();
     for chapter in [3, 0, 1, 0] {
         let layout = session.layout_chapter(chapter, &settings).unwrap();
         builder.push(&layout.pagination()).unwrap();
@@ -138,7 +151,8 @@ fn a_cache_is_not_made_from_part_of_a_book() {
         PaginationCache::from_pagination(&first.pagination()),
         Err(CacheError::Incomplete)
     );
-    let mut builder = PaginationCache::builder(&book, &settings, first.layout_environment_key());
+    let mut builder =
+        PaginationCache::builder(&book, &settings, first.layout_environment_key()).unwrap();
     builder.push(&first.pagination()).unwrap();
     assert_eq!(builder.finish(), Err(CacheError::Incomplete));
 }
@@ -146,8 +160,7 @@ fn a_cache_is_not_made_from_part_of_a_book() {
 #[test]
 fn a_layout_of_one_chapter_goes_to_a_builder_even_when_it_is_the_only_chapter() {
     let (engine, settings) = engine();
-    let mut book = book();
-    book.chapters.truncate(1);
+    let book = builder(1).build().unwrap();
     let layout = engine
         .session(book.clone())
         .unwrap()
@@ -157,7 +170,8 @@ fn a_layout_of_one_chapter_goes_to_a_builder_even_when_it_is_the_only_chapter() 
         PaginationCache::from_pagination(&layout.pagination()),
         Err(CacheError::Incomplete)
     );
-    let mut builder = PaginationCache::builder(&book, &settings, layout.layout_environment_key());
+    let mut builder =
+        PaginationCache::builder(&book, &settings, layout.layout_environment_key()).unwrap();
     builder.push(&layout.pagination()).unwrap();
     assert_eq!(builder.finish().unwrap().page_count(), layout.pages.len());
 }
@@ -170,15 +184,14 @@ fn the_builder_refuses_pages_of_another_book_other_settings_or_other_fonts() {
     let layout = session.layout_chapter(0, &settings).unwrap();
     let env = layout.layout_environment_key();
 
-    let mut other_book = book.clone();
-    other_book.chapters.pop();
+    let other_book = builder(3).build().unwrap();
     let mut larger = settings.clone();
     larger.font_size += 1.0;
     for (book, settings, reason) in [
         (&other_book, &settings, StaleReason::Book),
         (&book, &larger, StaleReason::Settings),
     ] {
-        let mut builder = PaginationCache::builder(book, settings, env);
+        let mut builder = PaginationCache::builder(book, settings, env).unwrap();
         assert_eq!(
             builder.push(&layout.pagination()),
             Err(CacheError::Stale(reason))
@@ -188,7 +201,8 @@ fn the_builder_refuses_pages_of_another_book_other_settings_or_other_fonts() {
     engine
         .load_user_font_bytes(include_bytes!("fonts/HayateTestDash.ttf"))
         .unwrap();
-    let mut builder = PaginationCache::builder(&book, &settings, engine.layout_environment_key());
+    let mut builder =
+        PaginationCache::builder(&book, &settings, engine.layout_environment_key()).unwrap();
     assert_eq!(
         builder.push(&layout.pagination()),
         Err(CacheError::Stale(StaleReason::Environment))
@@ -196,7 +210,8 @@ fn the_builder_refuses_pages_of_another_book_other_settings_or_other_fonts() {
 
     // 本の流れの外の章は足せない。
     let outside = session.layout_chapter(2, &settings).unwrap();
-    let mut builder = PaginationCache::builder(&book, &settings, outside.layout_environment_key());
+    let mut builder =
+        PaginationCache::builder(&book, &settings, outside.layout_environment_key()).unwrap();
     assert_eq!(
         builder.push(&outside.pagination()),
         Err(CacheError::ChapterOutOfRange(2))
@@ -215,8 +230,7 @@ fn check_says_why_a_cache_cannot_be_used() {
     let env = layout.layout_environment_key();
     let cache = PaginationCache::from_pagination(&layout.pagination()).unwrap();
 
-    let mut other_book = book.clone();
-    other_book.chapters.pop();
+    let other_book = builder(3).build().unwrap();
     assert_eq!(
         cache.check(&other_book, &settings, env),
         Err(CacheError::Stale(StaleReason::Book))
@@ -248,16 +262,8 @@ fn colours_do_not_change_the_pages_or_the_key_of_the_settings() {
     assert_eq!(settings.pagination_key(), coloured.pagination_key());
     let mut session = engine.session(book()).unwrap();
     assert_eq!(
-        session
-            .paginate(&settings, LayoutControl::new())
-            .unwrap()
-            .pagination
-            .page_count(),
-        session
-            .paginate(&coloured, LayoutControl::new())
-            .unwrap()
-            .pagination
-            .page_count()
+        session.paginate(&settings).unwrap().pagination.page_count(),
+        session.paginate(&coloured).unwrap().pagination.page_count()
     );
     let plain = session.layout(&settings).unwrap();
     let painted = session.layout(&coloured).unwrap();
@@ -277,7 +283,7 @@ fn a_cache_error_is_an_error_of_the_library() {
         std::error::Error::source(&stale).and_then(|e| e.downcast_ref::<CacheError>()),
         Some(&CacheError::Stale(StaleReason::Book))
     );
-    let text = "hayate-pagination-cache 12\nbook 0\nsettings 0\nfonts 0\npages 200001\n";
+    let text = "hayate-pagination-cache 13\nbook 0\nsettings 0\nfonts 0\npages 200001\n";
     assert_eq!(
         PaginationCache::from_text(text),
         Err(CacheError::TooManyPages)

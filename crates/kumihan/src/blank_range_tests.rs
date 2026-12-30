@@ -12,7 +12,7 @@ fn book(body: &str, vertical: bool, css: &str) -> Book {
     BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -38,7 +38,7 @@ fn base_glyphs(pages: &[Page]) -> Vec<GlyphPlacement> {
         .iter()
         .flat_map(|p| &p.items)
         .filter_map(|i| match i {
-            DisplayItem::Glyph(g) if !g.annotation => Some(g.clone()),
+            DisplayItem::Glyph(g) if !g.annotation() => Some(g.clone()),
             _ => None,
         })
         .collect()
@@ -127,15 +127,19 @@ fn a_page_ending_in_a_blank_paragraph_does_not_reach_into_the_next_page() {
 fn assert_nodes_do_not_overlap(body: &str) {
     let book = book(body, false, "");
     let len = chapter_plain_text(&book.chapters[0]).chars().count();
-    let nodes = accessibility_tree(&book, 0);
+    let tree = accessibility_tree(&book, 0).expect("chapter 0");
+    let nodes: Vec<_> = tree
+        .nodes()
+        .filter(|n| n.children().next().is_none())
+        .collect();
     for pair in nodes.windows(2) {
         assert!(
-            pair[0].range.range().end() <= pair[1].range.range().start(),
+            pair[0].range().range().end() <= pair[1].range().range().start(),
             "{body}: {pair:?}"
         );
     }
     for node in &nodes {
-        assert!(node.range.range().end().get() <= len, "{body}: {node:?}");
+        assert!(node.range().range().end().get() <= len, "{body}: {node:?}");
     }
 }
 
@@ -149,7 +153,9 @@ fn line_feeds_inside_a_paragraph_do_not_lengthen_its_accessibility_node() {
 #[test]
 fn a_link_in_a_blank_paragraph_does_not_take_in_the_link_after_it() {
     let links = |body: &str| {
-        crate::contents::book_links(&book(body, false, ""))
+        book(body, false, "")
+            .links()
+            .unwrap()
             .into_iter()
             .map(|l| (l.at.char_offset.get(), l.text))
             .collect::<Vec<_>>()
@@ -220,41 +226,45 @@ fn random_chapter(rng: &mut Rng) -> (String, String) {
 
 /// 本文の範囲を返す機能の答えを、まとめて 1 つの文字列にする。
 fn ranges_of(book: &Book) -> String {
-    use crate::assist::{dictionary_lookup, ruby_readings};
+    use crate::assist::ruby_readings;
     use crate::location::BookPosition;
     let plain = chapter_plain_text(&book.chapters[0]);
     let len = plain.chars().count();
     let mut out = format!("{plain:?}\n");
-    let nodes: Vec<_> = accessibility_tree(book, 0)
-        .into_iter()
-        .filter(|n| !n.text.is_empty())
-        .collect();
+    let tree = accessibility_tree(book, 0).expect("chapter 0");
+    let nodes: Vec<_> = tree.nodes().filter(|n| !n.text().is_empty()).collect();
     for pair in nodes.windows(2) {
         assert!(
-            pair[0].range.range().end() <= pair[1].range.range().start(),
+            pair[0].range().range().end() <= pair[1].range().range().start(),
             "{pair:?}"
         );
     }
     for node in &nodes {
-        assert!(node.range.range().end().get() <= len, "{node:?}");
+        assert!(node.range().range().end().get() <= len, "{node:?}");
         out += &format!(
             "{}..{} {}\n",
-            node.range.range().start().get(),
-            node.range.range().end().get(),
-            node.text
+            node.range().range().start().get(),
+            node.range().range().end().get(),
+            node.text()
         );
     }
-    for ruby in ruby_readings(book, 0) {
+    for ruby in ruby_readings(book, 0).unwrap() {
         assert!(ruby.range.range().end().get() <= len, "{ruby:?}");
         out += &format!("{ruby:?}\n");
     }
-    let hits = crate::search::search_book(book, "かな", &Default::default()).unwrap();
+    let hits = book.search("かな", &Default::default()).unwrap().hits;
     out += &format!("{hits:?}\n");
-    for segment in crate::speech::speech_segments(book, 0, &Default::default()) {
+    for segment in book
+        .chapter(0)
+        .unwrap()
+        .speech_segments(&Default::default())
+        .unwrap()
+        .segments
+    {
         assert!(segment.range.range().end().get() <= len, "{segment:?}");
         out += &format!("{segment:?}\n");
     }
-    for link in crate::contents::book_links(book) {
+    for link in book.links().unwrap() {
         // 空白だけのリンクは、抜いたほうに無い。
         if !link.text.trim().is_empty() {
             assert!(link.at.char_offset.get() < len, "{link:?}");
@@ -262,7 +272,9 @@ fn ranges_of(book: &Book) -> String {
         }
     }
     for at in (0..len).step_by(5) {
-        let found = dictionary_lookup(book, BookPosition::new(0, CharOffset::new(at)), 4);
+        let found = book
+            .dictionary_lookup(BookPosition::new(0, CharOffset::new(at)), 4)
+            .unwrap();
         out += &format!("{found:?}\n");
     }
     out
@@ -336,8 +348,8 @@ fn a_long_blank_paragraph_is_checked_once_for_accessibility() {
 
 #[test]
 fn a_long_blank_paragraph_is_checked_a_few_times_when_listed_and_laid_out() {
-    assert_blank_check_is_not_repeated("book_links", |book| {
-        crate::contents::book_links(&book);
+    assert_blank_check_is_not_repeated("links", |book| {
+        book.links().unwrap();
     });
     assert_blank_check_is_not_repeated("layout", |book| {
         Engine::new()
@@ -349,7 +361,9 @@ fn a_long_blank_paragraph_is_checked_a_few_times_when_listed_and_laid_out() {
 }
 
 fn link_list(body: &str) -> Vec<(usize, String)> {
-    crate::contents::book_links(&book(body, false, ""))
+    book(body, false, "")
+        .links()
+        .unwrap()
         .into_iter()
         .map(|l| (l.at.char_offset.get(), l.text))
         .collect()

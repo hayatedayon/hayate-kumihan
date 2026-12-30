@@ -5,7 +5,10 @@
 //! 文法にあるが組版が扱わない値（`line-break` の将来の値など）を持つための値で、文法にない値は
 //! ここで落ちるので `Other` にならない。
 
-use super::{parse_box_length, parse_color, parse_length, split_value_tokens, ResolveContext};
+use super::{
+    ascii_lower, parse_box_length, parse_color, parse_length, spaced_slashes, split_top_level,
+    split_value_tokens, ResolveContext,
+};
 
 /// 線の幅の値（`thin`・`medium`・`thick` か長さ）。
 fn line_width_ok(l: &str, v: &str, em: f32, ctx: &ResolveContext) -> bool {
@@ -15,15 +18,15 @@ fn line_width_ok(l: &str, v: &str, em: f32, ctx: &ResolveContext) -> bool {
 /// 宣言の値 `v`（`var()` を解き、前後の空白を除いたもの）が、`prop` の文法で読めるか。
 /// 知らないプロパティと、値の文法を調べないプロパティは `true`。
 pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bool {
-    let lower = v.trim().to_ascii_lowercase();
+    let lower = ascii_lower(v.trim());
     // 全部のプロパティで書ける値。ここでは「読めた」ことにして、今までの扱いを変えない。
     if matches!(
-        lower.as_str(),
+        &*lower,
         "inherit" | "initial" | "unset" | "revert" | "revert-layer"
     ) {
         return true;
     }
-    let l = lower.as_str();
+    let l = &*lower;
     match prop {
         // 行の組み方
         "text-align" => one_of(l, TEXT_ALIGN),
@@ -32,6 +35,9 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
         "word-break" => one_of(l, &["normal", "break-all", "keep-all", "break-word"]),
         "overflow-wrap" | "word-wrap" => one_of(l, &["normal", "break-word", "anywhere"]),
         "hyphens" | "-epub-hyphens" | "-webkit-hyphens" => one_of(l, &["none", "manual", "auto"]),
+        "text-underline-position" => crate::css::parse_underline_position(l).is_some(),
+        "hyphenate-limit-lines" => one_of(l, &["no-limit"]) || l.parse::<u32>().is_ok(),
+        "font-size-adjust" => crate::css::SizeAdjust::parse(l).is_some(),
         "hanging-punctuation" => {
             one_of(l, &["none"]) || all_in(l, &["first", "last", "force-end", "allow-end"], 3)
         }
@@ -86,6 +92,18 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
             ],
         ),
         "image-orientation" => one_of(l, &["from-image", "none"]),
+        "image-rendering" => one_of(
+            l,
+            &[
+                "auto",
+                "smooth",
+                "high-quality",
+                "pixelated",
+                "crisp-edges",
+                "-moz-crisp-edges",
+                "-webkit-optimize-contrast",
+            ],
+        ),
         "text-orientation" => one_of(
             l,
             &[
@@ -144,6 +162,9 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
                 "inter-character",
                 "left",
                 "right",
+                // `-webkit-ruby-position` の値。
+                "before",
+                "after",
             ],
             3,
         ),
@@ -164,7 +185,12 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
                 ],
             ) || length_ok(v, em, ctx)
         }
-        "line-height" => l == "normal" || l.parse::<f32>().is_ok() || length_ok(v, em, ctx),
+        "line-height" => {
+            l == "normal"
+                || !l.starts_with('-')
+                    && l.parse::<f32>()
+                        .map_or_else(|_| length_ok(v, em, ctx), f32::is_finite)
+        }
         // 字体
         "font-style" => {
             let tokens: Vec<&str> = l.split_whitespace().collect();
@@ -279,20 +305,45 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
             ],
             4,
         ),
-        "background-repeat" => all_in(
-            l,
-            &[
-                "repeat",
-                "no-repeat",
-                "repeat-x",
-                "repeat-y",
-                "space",
-                "round",
-            ],
-            2,
-        ),
+        "background-repeat" => l
+            .split(',')
+            .all(|part| super::BackgroundRepeat::parse(part).is_some()),
+        "background" if l == "none" || color_ok(l) => true,
+        "background" => {
+            let layers = split_top_level(l, ',');
+            let count = layers.len();
+            layers
+                .iter()
+                .enumerate()
+                .all(|(at, layer)| background_layer_ok(layer, at + 1 == count, em, ctx))
+        }
+        "background-image" => split_top_level(l, ',')
+            .iter()
+            .all(|part| part.trim() == "none" || background_image_ok(part.trim(), em, ctx)),
+        "background-size" => split_top_level(l, ',').iter().all(|part| {
+            let tokens = split_value_tokens(part);
+            matches!(tokens.as_slice(), [one] if one == "cover" || one == "contain")
+                || ((1..=2).contains(&tokens.len())
+                    && tokens.iter().all(|t| {
+                        t == "auto" || (!t.starts_with('-') && background_length_ok(t, em, ctx))
+                    }))
+        }),
+        "background-attachment" => l
+            .split(',')
+            .all(|part| one_of(part.trim(), BACKGROUND_ATTACHMENTS)),
+        "background-origin" => l
+            .split(',')
+            .all(|part| one_of(part.trim(), BACKGROUND_BOXES)),
+        "background-clip" | "-webkit-background-clip" => l
+            .split(',')
+            .all(|part| one_of(part.trim(), BACKGROUND_BOXES) || part.trim() == "text"),
+        "text-fill-color" | "text-stroke-color" => color_ok(l),
+        "text-stroke-width" => super::parse_stroke_width(l, em, ctx).is_some(),
+        "text-stroke" => super::parse_text_stroke(l, em, ctx).is_some(),
+        "paint-order" => super::parse_paint_order(l).is_some(),
         "object-fit" => one_of(l, &["fill", "contain", "cover", "none", "scale-down"]),
         "isolation" => one_of(l, &["auto", "isolate"]),
+        "box-decoration-break" | "-webkit-box-decoration-break" => one_of(l, &["slice", "clone"]),
         "mix-blend-mode" => one_of(l, BLEND_MODES),
         "background-blend-mode" => l.split(',').all(|part| one_of(part.trim(), BLEND_MODES)),
         "background-color"
@@ -449,6 +500,9 @@ const TEXT_ALIGN: &[&str] = &[
     "justify",
     "justify-all",
     "match-parent",
+    // `th` の既定に使う内の値。
+    // UA のシートだけで使う内の値（th の中央寄せ）。本の CSS に書いても通る。
+    "-internal-center",
 ];
 
 const TEXT_ALIGN_LAST: &[&str] = &[
@@ -568,6 +622,85 @@ fn one_of(value: &str, set: &[&str]) -> bool {
     set.contains(&value)
 }
 
+const BACKGROUND_ATTACHMENTS: &[&str] = &["scroll", "fixed", "local"];
+const BACKGROUND_BOXES: &[&str] = &["border-box", "padding-box", "content-box"];
+
+/// 背景の絵の値（`url()` か、色でない関数。組版が描かないグラデーションなども読めた値にして、
+/// 同じ宣言の色を残す）。
+fn background_image_ok(value: &str, em: f32, ctx: &ResolveContext) -> bool {
+    // 読めない絵の関数（描かない関数や古い書き方）は、宣言ごと捨てて前の宣言を残す。
+    value.starts_with("url(")
+        || image_set_ok(value)
+        || super::parse_gradient(value, em, ctx).is_some()
+}
+
+fn image_set_ok(value: &str) -> bool {
+    value
+        .find('(')
+        .is_some_and(|open| super::image_set::opens_image_set(&value.as_bytes()[..open]))
+}
+
+/// 背景の位置か大きさに書ける長さか割合。単位の無い数は 0 だけで、数でない値は書けない。
+fn background_length_ok(value: &str, em: f32, ctx: &ResolveContext) -> bool {
+    if let Some(Ok(percent)) = value.strip_suffix('%').map(str::parse::<f32>) {
+        return percent.is_finite();
+    }
+    match value.parse::<f32>() {
+        Ok(number) => number == 0.0,
+        Err(_) => length_ok(value, em, ctx),
+    }
+}
+
+/// `background` の 1 層。色は最後の層にだけ書ける。
+fn background_layer_ok(layer: &str, last: bool, em: f32, ctx: &ResolveContext) -> bool {
+    let tokens = split_value_tokens(&spaced_slashes(layer));
+    let (mut images, mut colors, mut attachments, mut boxes, mut repeats) = (0, 0, 0, 0, 0);
+    for token in &tokens {
+        let t = token.as_str();
+        if t == "/" {
+        } else if t == "none" {
+            images += 1;
+        } else if color_ok(t) {
+            colors += 1;
+        } else if matches!(
+            t,
+            "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+        ) {
+            repeats += 1;
+        } else if one_of(t, BACKGROUND_ATTACHMENTS) {
+            attachments += 1;
+        } else if one_of(t, BACKGROUND_BOXES) || t == "text" {
+            boxes += 1;
+        } else if matches!(
+            t,
+            "cover" | "contain" | "auto" | "left" | "right" | "top" | "bottom" | "center"
+        ) || background_length_ok(t, em, ctx)
+        {
+        } else if background_image_ok(t, em, ctx) {
+            images += 1;
+        } else {
+            return false;
+        }
+    }
+    let written = tokens
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.as_str(),
+                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+            )
+        })
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    !tokens.is_empty()
+        && (written.is_empty() || super::BackgroundRepeat::parse(&written.join(" ")).is_some())
+        && images <= 1
+        && colors <= u32::from(last)
+        && attachments <= 1
+        && boxes <= 2
+        && repeats <= 2
+}
+
 /// 空白で区切った語が 1 つ以上 `max` 個以下で、全部が `set` にあるか。
 fn all_in(value: &str, set: &[&str], max: usize) -> bool {
     let mut count = 0;
@@ -611,12 +744,12 @@ fn is_function(value: &str) -> bool {
 }
 
 fn length_ok(v: &str, em: f32, ctx: &ResolveContext) -> bool {
-    parse_length(v, em, ctx).is_some() || is_function(&v.trim().to_ascii_lowercase())
+    parse_length(v, em, ctx).is_some() || is_function(&ascii_lower(v.trim()))
 }
 
 /// `width`・`height` などの箱の大きさ。`auto` と、組版が扱わない大きさのキーワードも読める値。
 fn box_length_ok(v: &str, em: f32, ctx: &ResolveContext) -> bool {
-    let l = v.trim().to_ascii_lowercase();
+    let l = ascii_lower(v.trim());
     one_of(
         &l,
         &[
@@ -644,7 +777,7 @@ fn length_free_angle(token: &str) -> bool {
 
 /// 色として読める値か。`currentcolor` と `transparent`、色の関数（読めない色空間のものも）を含む。
 fn color_ok(value: &str) -> bool {
-    let l = value.trim().to_ascii_lowercase();
+    let l = ascii_lower(value.trim());
     if l.starts_with("light-dark(") {
         // カスケードは置き換えてから読む。`@supports` はここで、両方の色が読めるかを見る。
         return [crate::ColorScheme::Light, crate::ColorScheme::Dark]
@@ -703,6 +836,11 @@ mod tests {
             abs_scale: 1.0,
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
+            media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
         }
     }
 

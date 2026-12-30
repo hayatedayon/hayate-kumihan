@@ -10,23 +10,44 @@ pub(crate) enum StyleRef {
     Inline { css: String, media: Option<String> },
 }
 
+/// [`style_refs_prepared`] の結果。
+pub(crate) struct StyleRefs {
+    /// 文書の順の参照。
+    pub(crate) refs: Vec<StyleRef>,
+    /// `refs` のうち頭にある物の数。
+    pub(crate) head: usize,
+    /// 章の `<base>`。
+    pub(crate) base: Option<Base>,
+    /// `base` を当てる最初の参照の番号。`<base>` が本文にしか無い章は、頭の参照には当てない。
+    pub(crate) base_from: usize,
+}
+
 /// Stylesheets a document declares for itself: `<link
 /// rel="stylesheet">` (alternate sheets are not applied) and
 /// `<style>` elements, in document order. A `type` other than CSS
 /// is skipped, and so is anything in a part that the text reader
 /// drops (comments, `template`, unchosen `epub:switch` branches).
 /// At most `max` references are returned.
-pub(crate) fn style_refs(xhtml: &str, max: usize) -> Vec<StyleRef> {
-    // 本文を読むのと同じ下ごしらえをして、同じ区切り方で読む。
-    style_refs_prepared(&prepare(xhtml), max)
-}
-
-/// [`style_refs`] の、下ごしらえを通した字を読む口。
-pub(crate) fn style_refs_prepared(cleaned: &str, max: usize) -> Vec<StyleRef> {
+///
+/// `cleaned` は本文を読むのと同じ下ごしらえを通した字で、同じ区切り方で読む。
+///
+/// 頭は `body` の開きタグまで。`body` の無い文書、根が `svg` の文書、頭に土台を置く `<base>` の
+/// ある章は、全部の参照を頭に数える。頭と本文を分けて使うのは EPUB だけ。
+///
+/// 土台は、同じ読みで見つけた章の `<base>`（[`Base::find`] と同じ物）で、参照には当てていない。
+pub(crate) fn style_refs_prepared(chapter_href: &str, cleaned: &str, max: usize) -> StyleRefs {
     let mut refs = Vec::new();
     let mut lexer = Lexer::new(cleaned);
     // 読んでいる途中の `<style>` の、中身と `media`。
     let mut style: Option<(String, Option<String>)> = None;
+    // `base` のタグがある章だけ、土台を読む。
+    let mut based = false;
+    // `body` の開きタグが来た時の、その位置と参照の数。
+    let mut body = None;
+    // 根の要素をもう見たか。`!DOCTYPE` のような宣言は要素でない。
+    let mut seen_root = false;
+    // 根が `svg` の文書は、`body` という名の要素があっても分けない。
+    let mut svg_root = false;
     while let Some(lexeme) = lexer.next_lexeme() {
         let tag = lexer.body(&lexeme);
         if let Some((mut css, media)) = style.take() {
@@ -60,6 +81,14 @@ pub(crate) fn style_refs_prepared(cleaned: &str, max: usize) -> Vec<StyleRef> {
             continue;
         }
         let name = tag_local_name(tag);
+        based |= name == "base";
+        if !seen_root && !tag.starts_with(['!', '?']) {
+            seen_root = true;
+            svg_root = name == "svg";
+        }
+        if body.is_none() && !svg_root && name == "body" {
+            body = Some((lexeme.start, refs.len()));
+        }
         if !(name == "link" || name == "style") || !is_css_type(tag) {
             continue;
         }
@@ -86,7 +115,22 @@ pub(crate) fn style_refs_prepared(cleaned: &str, max: usize) -> Vec<StyleRef> {
             }
         }
     }
-    refs
+    let base = based.then(|| Base::find(chapter_href, cleaned)).flatten();
+    let mut found = StyleRefs {
+        head: refs.len(),
+        base_from: 0,
+        refs,
+        base,
+    };
+    // 頭の決めに効くのは、`body` より前の `<base>` だけ。章を頭だけ読んでも同じ答えになる。
+    if let Some((at, head)) = body {
+        let head_based = based && Base::find(chapter_href, &cleaned[..at]).is_some();
+        if !head_based {
+            found.head = head;
+            found.base_from = head;
+        }
+    }
+    found
 }
 
 /// `link`・`style` の `type` が CSS を指すか。指定が無いか空なら CSS。

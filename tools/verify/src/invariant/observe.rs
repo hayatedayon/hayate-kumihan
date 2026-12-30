@@ -1,13 +1,11 @@
 //! 本を組んで、比べる物（表示リスト・本文・検索・読み上げ・CFI の往復）を取り出す。
 
+use crate::items::{flat, Flat};
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use hayate_kumihan::book::chapter_plain_text;
-use hayate_kumihan::display::{DisplayItem, GlyphRole, Page};
-use hayate_kumihan::search::search_book;
-use hayate_kumihan::speech::speech_segments;
+use hayate_kumihan::display::{GlyphRole, Page};
 use hayate_kumihan::{Book, CharOffset, Engine, Format, OpenOptions};
 
 use super::Source;
@@ -217,7 +215,11 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
         OpenOptions::default().open_bytes(&stored_zip(&refs), Format::Epub)
     }
     .map_err(|e| format!("本を開けない: {e:?}"))?;
-    let plain: Vec<String> = book.chapters.iter().map(chapter_plain_text).collect();
+    let plain: Vec<String> = book
+        .chapters()
+        .map(|c| c.plain_text().map(|text| text.to_string()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("本文: {e:?}"))?;
     let queries = if queries.is_empty() {
         pick_queries(&plain)
     } else {
@@ -227,8 +229,10 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     let mut search = Vec::new();
     let mut search_loose = Vec::new();
     for query in &queries {
-        let hits =
-            search_book(&book, query, &Default::default()).map_err(|e| format!("検索: {e:?}"))?;
+        let hits = book
+            .search(query, &Default::default())
+            .map_err(|e| format!("検索: {e:?}"))?
+            .hits;
         // 前後の文は字数で切るので、空白の数が変わると端がずれる。当たった章の並びだけを比べる。
         search_loose.push(format!(
             "{query}: {:?}",
@@ -243,7 +247,11 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     let mut cfi = Vec::new();
     let mut roundtrip = Vec::new();
     for (chapter, text) in plain.iter().enumerate() {
-        for segment in speech_segments(&book, chapter, &Default::default()) {
+        let handle = book.chapter(chapter).ok_or("章が無い")?;
+        let read = handle
+            .speech_segments(&Default::default())
+            .map_err(|e| e.to_string())?;
+        for segment in read.segments {
             speech_loose.push(format!(
                 "{chapter} {:?} {:?}",
                 fold_space(&segment.text),
@@ -251,9 +259,7 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
             ));
             speech.push(format!("{segment:?}"));
         }
-        let chapter_cfi = book
-            .chapter_cfi(chapter)
-            .map_err(|e| format!("CFI: {e:?}"))?;
+        let chapter_cfi = handle.cfi().map_err(|e| format!("CFI: {e:?}"))?;
         let chars: Arc<Vec<char>> = Arc::new(text.chars().collect());
         let miss = |offset, got| Miss {
             chapter,
@@ -263,7 +269,10 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
         };
         let mut offsets = Vec::new();
         for offset in 0..=chars.len() {
-            match chapter_cfi.cfi_for(CharOffset::new(offset)) {
+            match chapter_cfi
+                .cfi_for(CharOffset::new(offset))
+                .map_err(|e| format!("CFI: {e:?}"))?
+            {
                 Some(s) => {
                     offsets.push(offset);
                     cfi.push(s);
@@ -285,6 +294,7 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
         }
     }
 
+    crate::LINK_BOOK.with(|links| *links.borrow_mut() = Some(book.clone()));
     let mut session = engine
         .session(book)
         .map_err(|e| format!("本を開けない: {e:?}"))?;
@@ -315,9 +325,10 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     let mut misplaced = Vec::new();
     let mut drawn = HashSet::new();
     for page in &pages {
-        let chapter = page.range().chapter_index();
-        for item in page.items() {
-            if let DisplayItem::Glyph(g) = item {
+        for item in flat(page) {
+            if let Flat::Glyph(g) = item {
+                // 章の違うページを合わせた見開きは、字ごとに章が違う。
+                let chapter = page.chapter_of(g);
                 chars.push(g.source_char());
                 if g.role() == GlyphRole::Annotation {
                     chars.push('\u{2}');

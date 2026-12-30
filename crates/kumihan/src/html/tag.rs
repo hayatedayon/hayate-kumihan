@@ -115,7 +115,8 @@ impl PartialEq<String> for Tag {
 /// 集める文字列の数と長さに上限があり（超えたら、その文字列は集めずに確保する）、表自身は大きくならない。
 #[derive(Default)]
 pub(crate) struct Interner {
-    set: HashSet<Tag>,
+    /// 本の文字列が鍵なので、種を持つ。
+    set: HashSet<Tag, foldhash::fast::RandomState>,
 }
 
 impl Interner {

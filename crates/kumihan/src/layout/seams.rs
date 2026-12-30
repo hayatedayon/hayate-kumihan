@@ -33,11 +33,11 @@ pub(super) struct Trim {
 impl Trim {
     pub(super) fn of(style: &RunStyle, vertical: bool) -> Self {
         Self {
-            trim: style.spacing_trim,
-            by_font_upright: narrowed_by_font(style, vertical),
-            by_font_sideways: narrowed_by_font(style, false),
-            spacing: style.letter_spacing,
-            baseline: style.baseline_shift,
+            trim: style.shape.spacing_trim,
+            by_font_upright: narrowed_by_font(&style.shape, vertical),
+            by_font_sideways: narrowed_by_font(&style.shape, false),
+            spacing: style.shape.letter_spacing,
+            baseline: style.shape.baseline_shift,
         }
     }
 }
@@ -136,7 +136,7 @@ impl Seam<'_> {
     /// 2 つの要素の字の間に、余白・枠・詰めのある要素の辺があるか。共通の祖先の辺は、間に無い。
     fn crosses_an_edge(&self, a: ElemId, b: ElemId, edge: &mut impl FnMut(ElemId) -> bool) -> bool {
         // 深い方を同じ深さまで上げてから、両方を親へたどる。出会う前に通る要素が、間の辺を持ちうる。
-        let depth = |id| std::iter::successors(Some(id), |&id| self.elems.parent(id)).count();
+        let depth = |id| self.elems.chain_len(id);
         let (mut a, mut b) = (Some(a), Some(b));
         let (mut deep_a, mut deep_b) = (a.map_or(0, depth), b.map_or(0, depth));
         while a != b {
@@ -187,7 +187,7 @@ pub(super) fn narrow(
         .map_while(|item| match item {
             Item::Glyph(g) => Some(std::slice::from_ref(g)),
             Item::Hyphen { active: false, .. } => Some(&[][..]),
-            Item::Sideways(glyphs) => Some(glyphs.as_slice()),
+            Item::Sideways(glyphs, _) => Some(glyphs.as_slice()),
             _ => None,
         })
         .flatten()
@@ -208,7 +208,7 @@ pub(super) fn narrow(
         match &head[at] {
             Item::Glyph(g) if g.advance > 0.0 => break g,
             Item::Glyph(_) | Item::Hyphen { active: false, .. } => {}
-            Item::Sideways(glyphs) => {
+            Item::Sideways(glyphs, _) => {
                 sideways = true;
                 match glyphs.iter().rev().find(|g| g.advance > 0.0) {
                     Some(g) => break g,
@@ -240,7 +240,7 @@ pub(super) fn narrow(
     for item in head[start..].iter_mut().rev() {
         let glyphs = match item {
             Item::Glyph(g) => std::slice::from_mut(g),
-            Item::Sideways(glyphs) => glyphs.as_mut_slice(),
+            Item::Sideways(glyphs, _) => glyphs.as_mut_slice(),
             _ => continue,
         };
         for g in glyphs.iter_mut().rev() {

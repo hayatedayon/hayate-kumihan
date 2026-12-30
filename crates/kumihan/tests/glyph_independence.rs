@@ -1,8 +1,9 @@
 //! 1 字を 65,536 字形にする字体（`fonts/HayateTestBomb.ttf`）を使う本でも、章の組みの結果が、その章の
 //! 中身と設定と字体だけで決まる（先に組んだ別の章・別の本、章を並べて組む作業者の数、章だけの組み直しに
 //! よらない）ことを確かめる。字形を増やしすぎた整形の回数は、章ごとに数える。
-use hayate_kumihan::display::DisplayItem;
-use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
+mod items;
+use hayate_kumihan::{Book, BookBuilder, Engine, LayoutSettings};
+use items::{flat, Flat};
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
 const BOMB: &[u8] = include_bytes!("fonts/HayateTestBomb.ttf");
@@ -13,15 +14,12 @@ const MANY: &str = "<p>あ あ あ あ あ あ あ あ</p>";
 const PLAIN: &str = "<p>いうえ abc 吾輩 あ</p>";
 
 fn book_of(bodies: &[&str]) -> Book {
-    let mut book = Book::default();
+    let mut book = BookBuilder::new();
     for (i, body) in bodies.iter().enumerate() {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = true;
-        book.chapters.push(chapter);
+        let xhtml = format!("<html><body>{body}</body></html>");
+        book = book.chapter_html(format!("c{i}.xhtml"), xhtml);
     }
-    book
+    book.build().unwrap()
 }
 
 fn engine(threads: usize) -> (Engine, LayoutSettings) {
@@ -40,8 +38,8 @@ fn engine(threads: usize) -> (Engine, LayoutSettings) {
 fn items_of(layout: &hayate_kumihan::Layout) -> String {
     let mut out = String::new();
     for page in &layout.pages {
-        for item in page.items() {
-            if let DisplayItem::Glyph(g) = item {
+        for item in flat(page) {
+            if let Flat::Glyph(g) = item {
                 out.push_str(&format!(
                     "{} {:?} {} {:?} {:?}\n",
                     g.glyph_id(),

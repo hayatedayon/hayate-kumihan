@@ -33,8 +33,9 @@ CFI の約束の範囲は、EPUB と青空文庫だけです。
 
 - ここでいうメンテナーはリポジトリの持ち主（hayatedayon）、利用者はこのライブラリを使う人です。
 - エージェントには作業ブランチでの変更・コミット・テスト・下書きを任せられます。
-- push、PR のマージ、タグの操作、リリース本文の編集、リモートブランチの削除、リポジトリの設定の変更は、メンテナー自身が行うか、メンテナーがその操作を明示的に許可したときだけエージェントが行います。
+- `main` とタグへの push、PR の作成とマージ、タグの操作、リリース本文の編集、リモートブランチの削除、リポジトリの設定の変更は、メンテナー自身が行うか、メンテナーがその操作を明示的に許可したときだけエージェントが行います。
 - 許可は操作のたびに取り、前の許可は次の操作に使いません。
+- 検査とレビューを通した変更を作業ブランチに push するとき（`--force-with-lease` で書き換える push を含む）は、操作ごとの許可が要りません。
 - 公開したタグは動かしも消しもしません。
 
 crates.io への公開は、公開すると決めたときに、この文書へ手順を足します。今は公開しておらず、手順もありません。
@@ -96,7 +97,7 @@ squash や rebase でマージせず、マージ後は `main` の CI が通る�
 
 ### 10. 下書きと記録を残す
 
-コミット、PR、リリースノートの下書きと tsuzuri の記録はリポジトリの外に残し、下書きの内容は公開した本文とそろえます。
+マージコミット、PR、リリースノートの下書きと tsuzuri の記録はリポジトリの外に残し、下書きの内容は公開した本文とそろえます。
 
 ## 公開後の問題
 
@@ -127,7 +128,7 @@ squash や rebase でマージせず、マージ後は `main` の CI が通る�
 - 件名は日本語の常体で「〜する」のように言い切る動詞で終え、句点は付けません（例 `fix(epub): 壊れた目次を開いても落ちないようにする`）。ただし Dependabot のコミットと自動マージのコミットの件名は、Dependabot が作る英語です（「Dependabot の PR」）。
 - 本文は常体で、何が問題だったか（原因）、どう変えたか、何で確かめたか（テストの種類と件数）を書きます。
 - 公開する API や保存した記録の意味を変えるなどの破壊的変更には型の後に `!` を付け、`BREAKING CHANGE:` のフッターを書きます。
-- 作業ブランチの履歴もマージコミットを通じて `main` に残るため、すべてのコミットのメッセージを tsuzuri で書き、記録はリポジトリの外に残します。ただし Dependabot のコミットと自動マージのコミットは、「Dependabot の PR」の例外です。
+- マージコミットのメッセージは tsuzuri で書いて記録をリポジトリの外に残しますが、作業ブランチのコミットメッセージは tsuzuri で書かなくてかまいません。ただし自動マージのコミットは、「Dependabot の PR」の例外です。
 - fixup など手元だけの一時的なコミットは push の前にまとめます。
 - リリースのマージコミットの本文は 2 段落にし、1 段落目に主な変更とその理由、2 段落目に確かめた Rust の版とテストの件数を書きます。
 - 公開するメッセージや文書から、作業ブランチにしかないコミットや非公開の記録は参照しません。
@@ -175,7 +176,7 @@ Claude の共著行には、`Claude Opus 5.5` のように先頭が `Claude` の
 - `Limits`・`EngineBuilder::limits`・`Engine::limits`・`Engine::cached_chapter_count`・`Engine::clear_layout_cache` は無くなり、章のキャッシュをやめたので、`with_max_cached_chapters` と `with_max_cached_pages` に代わるものはありません。
 - 単一ファイルの本の大きさの上限は `OpenOptions::max_text_bytes` で下げます。
 - `Engine::layout` などの組版は、`Engine::session` が作る `BookSession` のメソッドに移り、本を引数に取らず、`Layout` や `PageLayout` を返します。
-- 組んだページは `Layout::pages` と `PageLayout::page` で取り出し、`fixed_layout_single_page_typeset` は `Option<PageLayout>` を返します。
+- 組んだページは `Layout::pages` と `PageLayout::page` で取り出し、`fixed_layout_single_page_typeset` は `PageLayout` を返し、固定ページの外の番号と空の窓は `ErrorKind::InvalidInput` のエラーです。
 - `Engine::take_layout_warnings` は無くなり、警告は `Layout::warnings` と `PageLayout::warnings` で受け取ります。
 - `LayoutWarningKind::LimitReached` は、届いた上限を `Limit` で持つ `LimitReached(Limit)` になりました。
 - `EngineStats::embedded_fonts` は `user_fonts` と `book_fonts` に分かれ、章のキャッシュの欄は無くなりました。

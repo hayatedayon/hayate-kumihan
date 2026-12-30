@@ -13,11 +13,17 @@ pub(crate) struct AttrData {
     pub(super) attr_namespaces: Vec<(String, String)>,
     /// 属性の名前と値。同じ名前（と短い値）は、章の中で 1 つの確保を共有する。
     pub(super) attrs: Box<[(Tag, Tag)]>,
+    /// 要素の木の値の上限より長い、音声・映像の `src`。行の写しどうしで分け合う。
+    pub(super) media_src: Option<Arc<str>>,
+    /// 表の列の要素（`table` の子の `colgroup`・`col`、`colgroup` の子の `col`）。組みが読む。
+    pub(super) columns: Vec<ElemRef>,
 }
 
 /// 要素の開きタグ自身から取る、まれな欄（`style`・`epub:type`・リンク先）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub(crate) struct OwnData {
+    /// `style` に `lh` の字がある。要素を作るときに調べる。
+    pub(super) style_lh: bool,
     pub(super) style: Option<String>,
     pub(super) epub_type: Option<String>,
     pub(super) href: Option<String>,
@@ -77,6 +83,8 @@ pub(crate) struct ElemTree {
     need_prev: bool,
     need_next: bool,
     has_tree: bool,
+    /// 要素の番号を持つ読みで、ほかの要素を指す属性があったか。
+    pub(super) has_references: bool,
 }
 
 impl std::fmt::Debug for ElemTree {
@@ -104,7 +112,36 @@ pub(super) struct TreeNode {
     is_empty: bool,
 }
 
+/// 1 つの表、1 つの `colgroup` から読む列の要素の数の上限。
+pub(crate) const MAX_COLUMNS: usize = 1000;
+
 impl ElemTree {
+    /// 列の要素 1 つ。スタイルを解くのに要る欄（`class`・`id`・`style`・属性）を持つ。
+    fn column_elem(&self, n: u32) -> ElemRef {
+        let node = &self.nodes[n as usize];
+        let mut out = ElemRef {
+            tag: node.tag.clone(),
+            depth: node.depth,
+            sibling_index: node.pos + 1,
+            sibling_count: node.sib_count,
+            type_index: node.type_index,
+            type_count: node.type_count,
+            is_empty: node.is_empty,
+            attr_data: node.attr_data.clone(),
+            colspan: 1,
+            rowspan: 1,
+            ..ElemRef::default()
+        };
+        let class = out.attr("class").map(Tag::from);
+        let id = out.attr("id").map(Tag::from);
+        let own = OwnData {
+            style: out.attr("style").map(str::to_string),
+            ..OwnData::default()
+        };
+        out.set_own(class, id, own, 1, 1);
+        out
+    }
+
     fn siblings(&self, n: u32) -> &[u32] {
         let (start, len) = match self.nodes[n as usize].parent {
             NO_NODE => self.roots,
@@ -538,6 +575,28 @@ impl ElemTree {
     }
 }
 
+/// 接頭辞 `pre` が指す名前空間。要素自身の宣言、祖先の宣言（近い順）、根の宣言の順に引く。
+fn resolve_ns<'a>(
+    pre: &str,
+    decls: &'a [(String, String)],
+    ns_frames: &'a [Vec<(String, String)>],
+    root_decls: &'a [(String, String)],
+) -> Option<&'a str> {
+    match pre {
+        "xml" => return Some("http://www.w3.org/XML/1998/namespace"),
+        "xmlns" => return Some("http://www.w3.org/2000/xmlns/"),
+        _ => {}
+    }
+    decls
+        .iter()
+        .rev()
+        .chain(ns_frames.iter().rev().flatten())
+        .chain(root_decls.iter().rev())
+        .find(|(p, _)| p == pre)
+        .map(|(_, uri)| uri.as_str())
+        .filter(|uri| !uri.is_empty())
+}
+
 /// Pre-scan the chapter building just enough tree structure to
 /// answer structural pseudo-classes, sibling combinators and
 /// `:has()`. The tree has one node per opening tag, in
@@ -547,20 +606,57 @@ impl ElemTree {
 /// they are looked up as ranges of the parent's child list, with the same caps as before
 /// (64 for previous / next siblings and children, 128 for descendants and following,
 /// 256 pending when walking descendants), so selector matching cannot turn quadratic.
+/// 読み上げの木が要素から読む属性。`class`・`style` などは持たずに、確保を減らす。
+fn is_reading_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "alt"
+            | "aria-hidden"
+            | "aria-label"
+            | "dir"
+            | "headers"
+            | "hidden"
+            | "id"
+            | "lang"
+            | "media"
+            | "reversed"
+            | "role"
+            | "scope"
+            | "src"
+            | "start"
+            | "title"
+            | "type"
+            | "value"
+            | "xml:lang"
+    )
+}
+
+/// ほかの要素を指すか、説明を持つ属性。[`is_reading_attr`] の外で、別に数える。
+fn is_reference_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "aria-describedby" | "aria-description" | "aria-labelledby"
+    )
+}
+
 pub(super) fn element_tree(
     xhtml: &str,
     rel: crate::css::SelectorRelations,
+    reading_only: bool,
+    numbered: bool,
     interner: &mut Interner,
     foreign: &OnceCell<CloseTags>,
 ) -> Arc<ElemTree> {
-    const MAX_META_NODES: usize = 200_000;
     let mut nodes: Vec<TreeNode> = Vec::new();
+    let mut has_references = false;
     let mut has_text: Vec<bool> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     // Namespace declaration frames parallel to `stack`, plus
     // the declarations on the (skipped) <html> element.
     let mut ns_frames: Vec<Vec<(String, String)>> = Vec::new();
     let mut root_decls: Vec<(String, String)> = Vec::new();
+    // 属性の無い要素の入れ物。直前に作った 1 つを持つ。
+    let mut bare: Option<Arc<AttrData>> = None;
     let mut skip_depth = 0usize;
     let mut lexer = Lexer::new(xhtml);
     while let Some(lexeme) = lexer.next_lexeme() {
@@ -593,7 +689,7 @@ pub(super) fn element_tree(
             }
             continue;
         }
-        if SKIP_TAGS.contains(&name.as_str()) {
+        if SKIP_TAGS.contains(&&*name) {
             if closing {
                 skip_depth = skip_depth.saturating_sub(1);
             } else if !self_closing {
@@ -605,7 +701,7 @@ pub(super) fn element_tree(
             continue;
         }
         if closing {
-            if let Some(pos) = stack.iter().rposition(|&i| nodes[i].tag == name) {
+            if let Some(pos) = stack.iter().rposition(|&i| *nodes[i].tag == *name) {
                 stack.truncate(pos);
                 ns_frames.truncate(pos);
             }
@@ -618,22 +714,12 @@ pub(super) fn element_tree(
         let parent = stack.last().copied();
         let attrs = parse_attrs(tag);
         let decls = xmlns_decls(&attrs);
-        let resolve_ns = |pre: &str| -> Option<String> {
-            match pre {
-                "xml" => return Some("http://www.w3.org/XML/1998/namespace".to_string()),
-                "xmlns" => return Some("http://www.w3.org/2000/xmlns/".to_string()),
-                _ => {}
-            }
-            decls
-                .iter()
-                .rev()
-                .chain(ns_frames.iter().rev().flatten())
-                .chain(root_decls.iter().rev())
-                .find(|(p, _)| p == pre)
-                .map(|(_, uri)| uri.clone())
-                .filter(|uri| !uri.is_empty())
-        };
-        let namespace = resolve_ns(prefix.as_deref().unwrap_or(""));
+        let namespace = resolve_ns(
+            prefix.as_deref().unwrap_or(""),
+            &decls,
+            &ns_frames,
+            &root_decls,
+        );
         let attr_namespaces: Vec<(String, String)> = attrs
             .iter()
             .filter_map(|(k, _)| {
@@ -641,21 +727,46 @@ pub(super) fn element_tree(
                 if pre == "xmlns" {
                     return None;
                 }
-                resolve_ns(pre).map(|uri| (k.clone(), uri))
+                resolve_ns(pre, &decls, &ns_frames, &root_decls)
+                    .map(|uri| (k.clone(), uri.to_string()))
             })
-            .take(32)
+            .take(if reading_only { 0 } else { 32 })
             .collect();
+        let mut attrs = attrs;
+        if reading_only {
+            attrs.retain(|(k, _)| {
+                let reference = is_reference_attr(k);
+                has_references |= reference;
+                reference || is_reading_attr(k)
+            });
+        } else if numbered {
+            has_references |= attrs.iter().any(|(k, _)| is_reference_attr(k));
+        }
         let attr_data = if namespace.is_none() && attr_namespaces.is_empty() && attrs.is_empty() {
             None
+        } else if attr_namespaces.is_empty()
+            && attrs.is_empty()
+            && bare
+                .as_ref()
+                .is_some_and(|data| data.namespace.as_deref() == namespace)
+        {
+            // 属性の無い要素は、名前空間が同じなら入れ物を分け合う。
+            bare.clone()
         } else {
-            Some(Arc::new(AttrData {
-                namespace,
+            let data = Arc::new(AttrData {
+                media_src: None,
+                namespace: namespace.map(str::to_string),
                 attr_namespaces,
                 attrs: attrs
                     .iter()
                     .map(|(k, v)| (interner.tag(k), interner.tag(v)))
                     .collect(),
-            }))
+                columns: Vec::new(),
+            });
+            if attrs.is_empty() && data.attr_namespaces.is_empty() {
+                bare = Some(Arc::clone(&data));
+            }
+            Some(data)
         };
         nodes.push(TreeNode {
             tag: interner.tag(&name),
@@ -692,7 +803,7 @@ pub(super) fn element_tree(
             "br", "img", "image", "hr", "meta", "link", "input", "source", "col", "wbr", "track",
             "area", "base",
         ];
-        if !VOID_TAGS.contains(&name.as_str()) && !self_closing && stack.len() < MAX_ELEMENT_DEPTH {
+        if !VOID_TAGS.contains(&&*name) && !self_closing && stack.len() < MAX_ELEMENT_DEPTH {
             stack.push(idx);
             ns_frames.push(decls);
         }
@@ -764,6 +875,7 @@ pub(super) fn element_tree(
         need_prev,
         need_next,
         has_tree: rel.has_tree,
+        has_references,
     };
     if tree.has_tree {
         let mut scratch: Vec<u32> = Vec::new();
@@ -775,6 +887,27 @@ pub(super) fn element_tree(
             tree.following_into(i as u32, &mut scratch);
             tree.nodes[i].desc_len = desc;
             tree.nodes[i].fol_len = scratch.len() as u8;
+        }
+    }
+    // 列の要素は子のほうから作る（`colgroup` の中の `col` を先に）。
+    for i in (0..n).rev() {
+        let tag = tree.nodes[i].tag.as_str();
+        if !matches!(tag, "table" | "colgroup") {
+            continue;
+        }
+        let columns: Vec<ElemRef> = tree
+            .kids_of(i as u32)
+            .iter()
+            .filter(|&&k| {
+                let child = tree.nodes[k as usize].tag.as_str();
+                child == "col" || (tag == "table" && child == "colgroup")
+            })
+            .take(MAX_COLUMNS)
+            .map(|&k| tree.column_elem(k))
+            .collect();
+        if !columns.is_empty() {
+            let data = tree.nodes[i].attr_data.get_or_insert_with(Default::default);
+            Arc::make_mut(data).columns = columns;
         }
     }
     Arc::new(tree)

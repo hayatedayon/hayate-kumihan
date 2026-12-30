@@ -20,10 +20,19 @@ fn read_time(xhtml: &str) -> Duration {
             mark_headings: false,
             keep_blocks: false,
             media: None,
+            mark_empty: false,
+            number_elements: false,
+            mark_places: false,
+            all_attrs: false,
         },
     );
     let full = parse_chapter_without_relations(xhtml, "c.xhtml");
-    let layout = parse_blocks_for_layout(xhtml, "c.xhtml", crate::css::SelectorRelations::all());
+    let layout = parse_blocks_for_layout(
+        xhtml,
+        "c.xhtml",
+        crate::css::SelectorRelations::all(),
+        false,
+    );
     let took = started.elapsed();
     assert_eq!(plain.plain_text, full.plain_text);
     drop(layout);
@@ -100,6 +109,45 @@ fn deep_nesting_and_long_runs_are_read_in_linear_time() {
     });
 }
 
+/// `::before`・`::after` のある本の読みは、`ruby` の中の要素を控える。控える量が要素の数に
+/// 比例し、開くたびに数え直さない。
+#[test]
+fn elements_in_one_ruby_are_recorded_in_linear_time() {
+    for inner in ["<b>字</b>", "<rb>字</rb>", "<b/>"] {
+        scaling::assert_not_quadratic(inner, 5_000, |n| {
+            let xhtml = body(&format!("<ruby>{}<rt>よみ</rt></ruby>", inner.repeat(n)));
+            let started = scaling::Stopwatch::start();
+            let parsed = parse_blocks_for_layout(
+                &xhtml,
+                "c.xhtml",
+                crate::css::SelectorRelations::all(),
+                true,
+            );
+            let took = started.elapsed();
+            drop(parsed);
+            took
+        });
+    }
+    // 長い親文字の後ろに要素が並ぶ形。要素を開くたびに親文字を数え直さない。
+    scaling::assert_not_quadratic("長い親文字の後ろの空の要素", 5_000, |n| {
+        let xhtml = body(&format!(
+            "<ruby>{}{}<rt>よみ</rt></ruby>",
+            "字".repeat(n * 20),
+            "<b/>".repeat(n)
+        ));
+        let started = scaling::Stopwatch::start();
+        let parsed = parse_blocks_for_layout(
+            &xhtml,
+            "c.xhtml",
+            crate::css::SelectorRelations::all(),
+            true,
+        );
+        let took = started.elapsed();
+        drop(parsed);
+        took
+    });
+}
+
 /// 印や `<hr>` ごとに、それまでの本文や行内を数え直さない。
 #[test]
 fn marks_and_rules_do_not_recount_what_came_before() {
@@ -111,4 +159,47 @@ fn marks_and_rules_do_not_recount_what_came_before() {
     grows_linearly("空白の行内の後ろの hr", 400, |n| {
         body(&format!("<p>{}a{}</p>", blank.repeat(n), "<hr/>".repeat(n)))
     });
+}
+
+/// ブロックを包む行内の要素を閉じた後の字は、`::before`・`::after` の有る無しによらず、
+/// 外の要素の段落にする。
+#[test]
+fn the_block_after_a_wrapping_element_belongs_to_the_outer_element() {
+    let xhtml = body("<div><span><p>a</p></span>b</div>");
+    for mark_empty in [false, true] {
+        let (blocks, elems, _) = parse_blocks_for_layout(
+            &xhtml,
+            "c.xhtml",
+            crate::css::SelectorRelations::all(),
+            mark_empty,
+        );
+        let last = blocks.last().unwrap();
+        assert_eq!(elems.get(last.elem).tag, "div", "{mark_empty}");
+    }
+}
+
+/// 読みの無いルビと入れ子のルビの本文の字は、`::before`・`::after` の有る無しで変わらない。
+#[test]
+fn the_text_of_rubies_does_not_depend_on_generated_content() {
+    let xhtml =
+        body("<p><ruby><b></b><i>漢</i>字</ruby><ruby>前<ruby>中<rt>なか</rt></ruby></ruby></p>");
+    let text = |mark_empty: bool| {
+        let (blocks, _, _) = parse_blocks_for_layout(
+            &xhtml,
+            "c.xhtml",
+            crate::css::SelectorRelations::all(),
+            mark_empty,
+        );
+        blocks
+            .iter()
+            .flat_map(|block| &block.inlines)
+            .map(|inline| match inline {
+                Inline::Text { text, .. } => text.as_str(),
+                Inline::Ruby { base, .. } => base.as_str(),
+                _ => "",
+            })
+            .collect::<String>()
+    };
+    assert_eq!(text(true), "漢字前中");
+    assert_eq!(text(false), "漢字前中");
 }

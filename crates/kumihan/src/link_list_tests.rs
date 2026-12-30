@@ -2,9 +2,8 @@
 
 use crate::book::Book;
 use crate::book::{BookParts, ChapterPart};
-use crate::contents::{book_links, external_links, LINK_WORK};
+use crate::contents::LINK_WORK;
 use crate::location::CharOffset;
-use crate::notes::{footnote_for_href, footnotes, note_references};
 
 /// 章の本文の並びから本を作る。章の href は `c0.xhtml` から順。
 fn book(bodies: Vec<String>) -> Book {
@@ -16,7 +15,8 @@ fn book(bodies: Vec<String>) -> Book {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!(
                     "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>"
-                ),
+                )
+                .into(),
                 linear: true,
                 spine_index: i,
                 ..Default::default()
@@ -79,9 +79,9 @@ fn plain_links_to_typed_notes(n: usize) -> Book {
 #[test]
 fn the_work_for_the_lists_grows_with_the_number_of_links_not_its_square() {
     type Case = (&'static str, fn(usize) -> Book, fn(&Book));
-    let links: fn(&Book) = |b| drop(book_links(b));
-    let refs: fn(&Book) = |b| drop(note_references(b));
-    let notes: fn(&Book) = |b| drop(footnotes(b));
+    let links: fn(&Book) = |b| drop(b.links().unwrap());
+    let refs: fn(&Book) = |b| drop(b.note_references().unwrap().references);
+    let notes: fn(&Book) = |b| drop(b.footnotes().unwrap().notes);
     let cases: [Case; 8] = [
         (
             "links to another chapter",
@@ -99,7 +99,7 @@ fn the_work_for_the_lists_grows_with_the_number_of_links_not_its_square() {
         ("references to untyped targets", untyped_targets, refs),
         ("plain links to notes", plain_links_to_typed_notes, refs),
         ("external links", links_into_the_next_chapter, |b| {
-            drop(external_links(b))
+            drop(b.external_links().unwrap())
         }),
     ];
     let mut grown = Vec::new();
@@ -115,7 +115,8 @@ fn the_work_for_the_lists_grows_with_the_number_of_links_not_its_square() {
 }
 
 fn offsets(book: &Book) -> Vec<(Option<usize>, Option<usize>)> {
-    book_links(book)
+    book.links()
+        .unwrap()
         .iter()
         .map(|l| {
             (
@@ -169,13 +170,13 @@ fn the_link_list_stops_at_its_limit_with_the_targets_filled() {
         format!("<p>{first}</p>"),
         "<p>あ</p><p id=\"t\">い</p>".to_string(),
     ]);
-    let links = book_links(&book);
+    let links = book.links().unwrap();
     assert_eq!(links.len(), 100_000);
     let last = links.last().unwrap();
     assert_eq!(last.text, "x続き");
     assert_eq!(last.target.map(|t| t.char_offset), Some(CharOffset::new(2)));
     // 外部のリンクの一覧も、内部を含めて数えた上限で止まる。
-    assert_eq!(external_links(&book).len(), 99_900);
+    assert_eq!(book.external_links().unwrap().len(), 99_900);
 }
 
 #[test]
@@ -187,8 +188,8 @@ fn overlapping_notes_are_told_apart_by_the_id_the_reference_names() {
          <p>前<span id=\"x\">中</span><span epub:type=\"footnote\" id=\"y\">内</span></p>"
             .to_string(),
     ]);
-    assert_eq!(footnotes(&book).len(), 2);
-    let refs = note_references(&book);
+    assert_eq!(book.footnotes().unwrap().notes.len(), 2);
+    let refs = book.note_references().unwrap().references;
     assert_eq!(refs[0].note.as_ref().unwrap().text, "前中内");
     assert_eq!(refs[1].note.as_ref().unwrap().text, "内");
 }
@@ -202,8 +203,8 @@ fn a_note_found_for_one_reference_is_not_added_again_for_the_next() {
          <p id=\"a\">注の前<span id=\"b\">注の後</span></p>"
             .to_string(),
     ]);
-    assert_eq!(footnotes(&book).len(), 1);
-    let refs = note_references(&book);
+    assert_eq!(book.footnotes().unwrap().notes.len(), 1);
+    let refs = book.note_references().unwrap().references;
     assert_eq!(refs.len(), 2);
     assert_eq!(refs[0].note, refs[1].note);
 }
@@ -215,7 +216,7 @@ fn an_anchor_at_the_end_of_a_block_belongs_to_that_block() {
          <p>前の段落<span id=\"e\"></span></p><p>次の段落</p>"
             .to_string(),
     ]);
-    let refs = note_references(&book);
+    let refs = book.note_references().unwrap().references;
     assert_eq!(refs[0].note.as_ref().unwrap().text, "前の段落");
 }
 
@@ -232,7 +233,7 @@ fn target_at(start: usize) -> Book {
 #[test]
 fn the_text_of_an_untyped_note_is_cut_at_the_right_chars() {
     for start in [2, 255, 256, 257, 258, 511, 512, 513, 1024] {
-        let notes = footnotes(&target_at(start));
+        let notes = target_at(start).footnotes().unwrap().notes;
         assert_eq!(notes.len(), 1, "{start}");
         assert_eq!(notes[0].text, "注a😀の本文𠮷", "{start}");
         // 前の全角の空白の分だけ、注はブロックの始まりより後ろから始まる。
@@ -256,7 +257,7 @@ fn every_untyped_note_of_a_long_chapter_is_the_slice_of_its_plain_text() {
     let plain: Vec<char> = crate::html::chapter_plain_text(&book.chapters[0])
         .chars()
         .collect();
-    let notes = footnotes(&book);
+    let notes = book.footnotes().unwrap().notes;
     assert_eq!(notes.len(), 400);
     for note in notes {
         let slice: String = plain[note.range.range().start().get()..note.range.range().end().get()]
@@ -271,7 +272,9 @@ fn labels_of(links: &str) -> Vec<String> {
     let book = book(vec![format!(
         "<p>{links}</p><aside epub:type=\"footnote\" id=\"n\">注</aside>"
     )]);
-    note_references(&book)
+    book.note_references()
+        .unwrap()
+        .references
         .into_iter()
         .map(|r| r.label)
         .collect()
@@ -309,15 +312,15 @@ fn pointing_at(target: &str) -> Book {
 /// 注は `text` の 1 つだけで、3 つの関数がどれも同じ注を答える。
 fn assert_one_note(target: &str, text: &str) {
     let book = pointing_at(target);
-    let notes = footnotes(&book);
+    let notes = book.footnotes().unwrap().notes;
     assert_eq!(notes.len(), 1, "{target}: {notes:?}");
     assert_eq!(notes[0].text, text, "{target}");
-    let refs = note_references(&book);
+    let refs = book.note_references().unwrap().references;
     assert_eq!(refs.len(), 3, "{target}: {refs:?}");
     for reference in &refs {
         assert_eq!(reference.note.as_ref(), Some(&notes[0]), "{target}");
     }
-    let popup = footnote_for_href(&book, "c0.xhtml#n");
+    let popup = book.footnote_for_href("c0.xhtml#n").unwrap();
     assert_eq!(popup.as_ref(), Some(&notes[0]), "{target}");
 }
 
@@ -357,9 +360,13 @@ fn a_note_without_visible_text_is_not_listed() {
         "<p><span epub:type=\"footnote\" id=\"n\">　　</span></p>",
     ] {
         let book = pointing_at(target);
-        assert_eq!(footnotes(&book), [], "{target}");
-        assert_eq!(footnote_for_href(&book, "c0.xhtml#n"), None, "{target}");
-        for reference in note_references(&book) {
+        assert_eq!(book.footnotes().unwrap().notes, [], "{target}");
+        assert_eq!(
+            book.footnote_for_href("c0.xhtml#n").unwrap(),
+            None,
+            "{target}"
+        );
+        for reference in book.note_references().unwrap().references {
             assert_eq!(reference.note, None, "{target}");
         }
     }
@@ -373,9 +380,18 @@ fn nested_notes_that_begin_with_blank_chars_are_found_by_their_own_references() 
          <aside epub:type=\"footnote\" id=\"o\">　外<aside epub:type=\"endnote\" id=\"i\">　内</aside>後</aside>"
             .to_string(),
     ]);
-    let texts: Vec<String> = footnotes(&book).into_iter().map(|n| n.text).collect();
+    let texts: Vec<String> = book
+        .footnotes()
+        .unwrap()
+        .notes
+        .into_iter()
+        .map(|n| n.text)
+        .collect();
     assert_eq!(texts, ["外", "内", "後"]);
-    let found: Vec<Option<String>> = note_references(&book)
+    let found: Vec<Option<String>> = book
+        .note_references()
+        .unwrap()
+        .references
         .into_iter()
         .map(|r| r.note.map(|n| n.text))
         .collect();
@@ -390,10 +406,10 @@ fn a_block_named_by_two_ids_keeps_the_id_of_the_first_reference() {
              い<a epub:type=\"noteref\" href=\"c0.xhtml#{second}\">2</a></p>\
              <p id=\"a\">　前<span id=\"b\">後</span></p>"
         )]);
-        let notes = footnotes(&book);
+        let notes = book.footnotes().unwrap().notes;
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].id.as_deref(), Some(first));
-        for reference in note_references(&book) {
+        for reference in book.note_references().unwrap().references {
             assert_eq!(reference.note.as_ref(), Some(&notes[0]));
         }
     }
@@ -406,7 +422,7 @@ fn many_references_to_one_blank_led_block_do_not_read_the_block_each_time() {
         let links: String = (0..references).map(|_| format!("あ{NOTEREF}")).collect();
         book(vec![format!("<p>{links}</p><p id=\"n\">　{long}</p>")])
     };
-    let refs: fn(&Book) = |b| drop(note_references(b));
+    let refs: fn(&Book) = |b| drop(b.note_references().unwrap().references);
     let one = work(&make(1), refs);
     let many = work(&make(500), refs);
     // 参照を足した分は、1 つにつき数回。ブロックの長さは掛からない。
@@ -426,10 +442,13 @@ fn an_anchor_after_the_trailing_blank_chars_of_the_last_block_finds_the_note() {
     let book = book(vec![format!(
         "<p>あ{NOTEREF}</p><p>注の本文　　<span id=\"n\"></span></p>"
     )]);
-    let notes = footnotes(&book);
+    let notes = book.footnotes().unwrap().notes;
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(note_references(&book)[0].note.as_ref(), Some(&notes[0]));
-    let popup = footnote_for_href(&book, "c0.xhtml#n");
+    assert_eq!(
+        book.note_references().unwrap().references[0].note.as_ref(),
+        Some(&notes[0])
+    );
+    let popup = book.footnote_for_href("c0.xhtml#n").unwrap();
     assert_eq!(popup.as_ref(), Some(&notes[0]));
 }
 
@@ -437,7 +456,7 @@ fn an_anchor_after_the_trailing_blank_chars_of_the_last_block_finds_the_note() {
 /// 本文は空白を除いて比べる。
 fn assert_one_element_note(target: &str, text: &str) {
     let book = pointing_at(target);
-    let notes = footnotes(&book);
+    let notes = book.footnotes().unwrap().notes;
     assert_eq!(notes.len(), 1, "{target}: {notes:?}");
     let compact: String = notes[0]
         .text
@@ -445,12 +464,12 @@ fn assert_one_element_note(target: &str, text: &str) {
         .filter(|c| !c.is_whitespace())
         .collect();
     assert_eq!(compact, text, "{target}");
-    let refs = note_references(&book);
+    let refs = book.note_references().unwrap().references;
     assert_eq!(refs.len(), 3, "{target}: {refs:?}");
     for reference in &refs {
         assert_eq!(reference.note.as_ref(), Some(&notes[0]), "{target}");
     }
-    let popup = footnote_for_href(&book, "c0.xhtml#n");
+    let popup = book.footnote_for_href("c0.xhtml#n").unwrap();
     assert_eq!(popup.as_ref(), Some(&notes[0]), "{target}");
 }
 
@@ -511,7 +530,10 @@ fn adjacent_note_elements_stay_separate_notes() {
             ["一", "二"],
         ),
     ] {
-        let found: Vec<String> = footnotes(&book(vec![body.to_string()]))
+        let found: Vec<String> = book(vec![body.to_string()])
+            .footnotes()
+            .unwrap()
+            .notes
             .into_iter()
             .map(|n| n.text)
             .collect();
@@ -527,7 +549,7 @@ fn notes_with_many_paragraphs_are_listed_in_linear_work() {
             "<p>あ{NOTEREF}</p><aside epub:type=\"footnote\" id=\"n\">{body}</aside>"
         )])
     };
-    let list: fn(&Book) = |b| drop(note_references(b));
+    let list: fn(&Book) = |b| drop(b.note_references().unwrap().references);
     let small = work(&make(200), list);
     let large = work(&make(2000), list);
     assert!(large < small * 20, "{small} -> {large}");
@@ -542,7 +564,10 @@ fn adjacent_note_elements_with_no_id_or_the_same_id_are_separate_notes() {
                     "<p><{tag} epub:type=\"footnote\"{id}>一</{tag}>{between}\
                      <{tag} epub:type=\"footnote\"{id}>二</{tag}></p>"
                 );
-                let found: Vec<String> = footnotes(&book(vec![body.clone()]))
+                let found: Vec<String> = book(vec![body.clone()])
+                    .footnotes()
+                    .unwrap()
+                    .notes
                     .into_iter()
                     .map(|n| n.text)
                     .collect();
@@ -562,7 +587,10 @@ fn notes_nested_in_a_note_of_the_same_kind_and_id_stay_one_note() {
         ),
     ] {
         let body = format!("<aside epub:type=\"footnote\">{inner}</aside>");
-        let found: Vec<String> = footnotes(&book(vec![body.clone()]))
+        let found: Vec<String> = book(vec![body.clone()])
+            .footnotes()
+            .unwrap()
+            .notes
             .into_iter()
             .map(|n| n.text)
             .collect();
@@ -577,12 +605,18 @@ fn answers(body: &str, ids: &[&str]) -> Vec<Option<String>> {
         .map(|id| format!("あ<a epub:type=\"noteref\" href=\"c0.xhtml#{id}\">1</a>"))
         .collect();
     let book = book(vec![format!("{body}<p>{links}</p>")]);
-    let found: Vec<Option<String>> = note_references(&book)
+    let found: Vec<Option<String>> = book
+        .note_references()
+        .unwrap()
+        .references
         .into_iter()
         .map(|r| r.note.map(|n| n.text))
         .collect();
     for (id, text) in ids.iter().zip(&found) {
-        let popup = footnote_for_href(&book, &format!("c0.xhtml#{id}")).map(|n| n.text);
+        let popup = book
+            .footnote_for_href(&format!("c0.xhtml#{id}"))
+            .unwrap()
+            .map(|n| n.text);
         assert_eq!(&popup, text, "{body} #{id}");
     }
     found
@@ -665,10 +699,10 @@ fn a_blank_line_paragraph_before_a_short_last_paragraph_does_not_repeat_the_note
     let book = book(vec![format!(
         "<p>あ{NOTEREF}い{NOTEREF}う{NOTEREF}</p><p>　　　</p><p>注　<span id=\"n\"></span></p>"
     )]);
-    let notes = footnotes(&book);
+    let notes = book.footnotes().unwrap().notes;
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].text, "注");
-    for reference in note_references(&book) {
+    for reference in book.note_references().unwrap().references {
         assert_eq!(reference.note.as_ref(), Some(&notes[0]));
     }
 }
@@ -684,7 +718,7 @@ fn links_to_chapters_without_notes_do_not_build_tables_for_them() {
             format!("<p>あ</p><p id=\"t\">{}</p>", "a ".repeat(chars)),
         ])
     };
-    let list: fn(&Book) = |b| drop(note_references(b));
+    let list: fn(&Book) = |b| drop(b.note_references().unwrap().references);
     assert_eq!(work(&make(10), list), work(&make(10_000), list));
 }
 
@@ -711,9 +745,9 @@ fn a_reference_to_a_note_with_nothing_to_see_does_not_get_the_note_beside_it() {
         "<p><span epub:type=\"footnote\">甲</span>\
          <span epub:type=\"footnote\" id=\"n\">　</span></p>",
     );
-    assert_eq!(footnotes(&book).len(), 1);
-    assert_eq!(footnote_for_href(&book, "c0.xhtml#n"), None);
-    for reference in note_references(&book) {
+    assert_eq!(book.footnotes().unwrap().notes.len(), 1);
+    assert_eq!(book.footnote_for_href("c0.xhtml#n").unwrap(), None);
+    for reference in book.note_references().unwrap().references {
         assert_eq!(reference.note, None);
     }
 }
@@ -733,12 +767,15 @@ fn a_note_of_only_a_picture_does_not_answer_for_other_targets_in_a_paragraph_wit
         ),
     ] {
         let book = pointing_at(target);
-        let popup = footnote_for_href(&book, "c0.xhtml#n").map(|n| n.text);
+        let popup = book
+            .footnote_for_href("c0.xhtml#n")
+            .unwrap()
+            .map(|n| n.text);
         assert_eq!(popup.as_deref(), Some(text), "{target}");
-        for reference in note_references(&book) {
+        for reference in book.note_references().unwrap().references {
             assert_eq!(reference.note.map(|n| n.text), popup, "{target}");
         }
-        assert_eq!(footnotes(&book).len(), 2, "{target}");
+        assert_eq!(book.footnotes().unwrap().notes.len(), 2, "{target}");
     }
 }
 
@@ -761,7 +798,10 @@ fn a_link_in_a_paragraph_of_only_blanks_covers_no_chars() {
     let plain = "<p><a href=\"c0.xhtml#n\">&#x3000;</a></p>";
     let note = "<aside epub:type=\"footnote\" id=\"n\"><p>注</p></aside>";
     for link in [typed, plain] {
-        let refs = note_references(&book(vec![format!("<p>あ</p>{link}<p>い</p>{note}")]));
+        let refs = book(vec![format!("<p>あ</p>{link}<p>い</p>{note}")])
+            .note_references()
+            .unwrap()
+            .references;
         let ranges: Vec<_> = refs
             .iter()
             .map(|r| (r.range.range().start().get(), r.range.range().end().get()))
@@ -769,7 +809,10 @@ fn a_link_in_a_paragraph_of_only_blanks_covers_no_chars() {
         assert_eq!(ranges, [(2, 2)], "{link}");
     }
     // 空白だけの段落の参照は、次の段落の同じ行き先の参照とまとめない。
-    let refs = note_references(&book(vec![format!("{typed}<p>{NOTEREF}</p>{note}")]));
+    let refs = book(vec![format!("{typed}<p>{NOTEREF}</p>{note}")])
+        .note_references()
+        .unwrap()
+        .references;
     let labels: Vec<_> = refs.iter().map(|r| r.label.as_str()).collect();
     assert_eq!(labels, ["\u{3000}", "1"]);
 }

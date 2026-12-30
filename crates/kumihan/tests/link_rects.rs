@@ -1,13 +1,14 @@
 //! 文字のリンクの `LinkArea` が、そのリンクの字を描く矩形と同じ所にできること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::scaling::{self, Stopwatch};
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, Book, ChapterRange, DisplayItem, Engine, GlyphPlacement, LayoutSettings,
-    OpenOptions, Page, Rect,
+    formats::Format, Book, ChapterRange, Engine, Glyph, LayoutSettings, OpenOptions, Page, Rect,
 };
 
 const FONT: &str = concat!(
@@ -88,7 +89,7 @@ fn same(a: Rect, b: Rect) -> bool {
 }
 
 /// `transform` を掛けた字形の欄を囲む矩形（行列の原点は欄の左上）。
-fn drawn(g: &GlyphPlacement) -> Rect {
+fn drawn(g: Glyph<'_>) -> Rect {
     let cell = g.cell();
     let Some(m) = g.effects().transform else {
         return cell;
@@ -118,11 +119,10 @@ fn check(pages: &[Page], glyphs: usize) -> Vec<String> {
     let mut wrong = Vec::new();
     let mut found = 0;
     for (number, page) in pages.iter().enumerate() {
-        let linked: Vec<&GlyphPlacement> = page
-            .items()
-            .iter()
+        let linked: Vec<Glyph<'_>> = flat(page)
+            .into_iter()
             .filter_map(|item| match item {
-                DisplayItem::Glyph(g) => Some(g),
+                Flat::Glyph(g) => Some(g),
                 _ => None,
             })
             .filter(|g| LINKED.contains(&g.source_char()))
@@ -315,16 +315,15 @@ fn link_areas_of_transformed_characters_enclose_what_is_drawn() {
         ] {
             for vertical in [false, true] {
                 let pages = lay(&body, vertical, 400.0, 600.0);
-                let glyphs: Vec<&GlyphPlacement> = pages[0]
-                    .items()
-                    .iter()
+                let glyphs: Vec<Glyph<'_>> = flat(&pages[0])
+                    .into_iter()
                     .filter_map(|item| match item {
-                        DisplayItem::Glyph(g) if LINKED.contains(&g.source_char()) => Some(g),
+                        Flat::Glyph(g) if LINKED.contains(&g.source_char()) => Some(g),
                         _ => None,
                     })
                     .collect();
                 assert_eq!(glyphs.len(), 3, "{body}");
-                let want = glyphs.iter().map(|g| drawn(g)).reduce(union).unwrap();
+                let want = glyphs.iter().map(|&g| drawn(g)).reduce(union).unwrap();
                 let cells = glyphs.iter().map(|g| g.cell()).reduce(union).unwrap();
                 assert!(!same(want, cells), "{body}: the transform moves nothing");
                 let links = pages[0].links();
@@ -351,11 +350,10 @@ fn a_link_area_does_not_take_in_the_characters_of_a_link_lying_on_it() {
         );
         let pages = lay(&body, vertical, 400.0, 600.0);
         let cells = |c: char| {
-            pages[0]
-                .items()
-                .iter()
+            flat(&pages[0])
+                .into_iter()
                 .filter_map(|item| match item {
-                    DisplayItem::Glyph(g) if g.source_char() == c => Some(drawn(g)),
+                    Flat::Glyph(g) if g.source_char() == c => Some(drawn(g)),
                     _ => None,
                 })
                 .reduce(union)

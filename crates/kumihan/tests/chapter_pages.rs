@@ -1,8 +1,8 @@
 //! `BookSession::chapter_pages` の検査。`ChapterPages` を最後まで回して集めたページは、
 //! `layout_chapter` のページと同じ。
 use hayate_kumihan::{
-    Book, BookPosition, BookSession, CancelToken, Chapter, ChapterRange, CharOffset, Engine,
-    ErrorKind, LayoutControl, LayoutSettings, Page,
+    Book, BookBuilder, BookPosition, BookSession, CancelToken, ChapterRange, ChapterSpec,
+    CharOffset, Engine, ErrorKind, LayoutControl, LayoutSettings, Page,
 };
 
 const SERIF: &[u8] = include_bytes!("fonts/HayateTestSerif.ttf");
@@ -13,7 +13,6 @@ fn book() -> Book {
     let body =
         "<p>これは章の本文の段落で、<a href=\"c0.xhtml\">最初の章</a>へ戻るリンクもあります。</p>"
             .repeat(70);
-    let mut book = Book::default();
     let chapters = [
         format!("<h1>始め</h1>{body}"),
         "<p>短い章。</p>".to_string(),
@@ -21,14 +20,13 @@ fn book() -> Book {
         "<div style=\"break-after: page\"><hr/></div><p>次の頁。</p>".to_string(),
         String::new(),
     ];
+    let mut book = BookBuilder::new();
     for (i, body) in chapters.into_iter().enumerate() {
-        let mut chapter = Chapter::default();
-        chapter.href = format!("c{i}.xhtml");
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        chapter.linear = i != 2;
-        book.chapters.push(chapter);
+        let xhtml = format!("<html><body>{body}</body></html>");
+        let chapter = ChapterSpec::new(format!("c{i}.xhtml"), xhtml).with_linear(i != 2);
+        book = book.chapter(chapter);
     }
-    book
+    book.build().unwrap()
 }
 
 fn open(book: Book) -> (Engine, BookSession, LayoutSettings) {
@@ -171,9 +169,7 @@ fn dropping_a_job_midway_leaves_the_session_usable() {
 fn another_session_is_refused_and_ends_the_job() {
     let (engine, mut session, settings) = open(book());
     // 同じ本を同じ engine で開き直しても、別の session。
-    let mut other = engine
-        .session(std::sync::Arc::clone(session.book()))
-        .unwrap();
+    let mut other = engine.session(session.book()).unwrap();
     for start in [false, true] {
         let mut job = session.chapter_pages(0, &settings).unwrap();
         if start {

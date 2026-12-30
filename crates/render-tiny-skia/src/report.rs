@@ -4,6 +4,7 @@
 //! code that uses them.
 
 use hayate_kumihan::display::ImageId;
+use hayate_kumihan::CancelToken;
 use hayate_kumihan::ErrorKind;
 
 /// The most image failures a report lists.
@@ -57,12 +58,21 @@ pub struct RenderOptions {
     scale: f32,
     window: Option<PixelRect>,
     effect_budget: u64,
+    cancel: Option<CancelToken>,
 }
 
 impl RenderOptions {
     /// The largest [effect budget](RenderOptions::with_effect_budget), and
     /// the one [`RenderOptions::new`] gives: 64 Mpx.
     pub const MAX_EFFECT_BUDGET: u64 = 64 * 1024 * 1024;
+
+    /// The smallest scale a page is drawn at, 1/64. A drawing at a smaller one
+    /// is refused with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput).
+    pub const MIN_SCALE: f32 = hayate_kumihan::Fonts::MIN_GLYPH_SCALE;
+
+    /// The largest scale a page is drawn at, 64. A page can be too large to
+    /// draw whole well below it.
+    pub const MAX_SCALE: f32 = hayate_kumihan::Fonts::MAX_GLYPH_SCALE;
 
     /// The whole page at `scale` device pixels for one page unit (one CSS
     /// pixel): `1.0` makes a pixmap as many pixels wide as the page is wide,
@@ -74,13 +84,53 @@ impl RenderOptions {
             scale,
             window: None,
             effect_budget: Self::MAX_EFFECT_BUDGET,
+            cancel: None,
         }
+    }
+
+    /// Give up the drawing when `token` is cancelled, from another thread for
+    /// example: [`Renderer::render`](crate::Renderer::render),
+    /// [`Renderer::render_into`](crate::Renderer::render_into) and
+    /// [`Renderer::preload`](crate::Renderer::preload) then return
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled). A token cannot be
+    /// reset, so make a new one for the next drawing. The renderer stays
+    /// usable, and what it keeps (glyph images, image pixels) is only what was
+    /// made whole: the next drawing gives the same pixels as if nothing had
+    /// been cancelled.
+    ///
+    /// The token is looked at between items, between the glyphs, between the
+    /// layers of a colour glyph, between the steps of an effect and between
+    /// bands of rows of the longer loops. Two things are finished first: the
+    /// image file being decoded, and the one outline or line being painted.
+    /// These can take a while: decoding a PNG of 4000 by 4000 pixels took
+    /// about 0.13 s in a measurement, and one line close to the limit of what
+    /// is painted, the longest case measured, took about 2.3 s. While a glyph
+    /// is being drawn, the fonts are locked, so other threads that use the
+    /// same [`Fonts`](hayate_kumihan::Fonts) wait for it.
+    ///
+    /// What [`render_into`](crate::Renderer::render_into) leaves in the buffer
+    /// after `Cancelled` is not something to rely on, with a window or
+    /// without: it can be untouched, transparent, or a part of the page.
+    ///
+    /// Options that hold different tokens compare unequal.
+    pub fn with_cancel_token(mut self, token: impl Into<Option<CancelToken>>) -> Self {
+        self.cancel = token.into();
+        self
+    }
+
+    /// The token set with
+    /// [`with_cancel_token`](RenderOptions::with_cancel_token).
+    pub fn cancel_token(&self) -> Option<&CancelToken> {
+        self.cancel.as_ref()
     }
 
     /// Spend at most this much on the effects of one drawing, to bound the
     /// work a crafted book can ask for. A value above
     /// [`MAX_EFFECT_BUDGET`](Self::MAX_EFFECT_BUDGET) is taken as that, and
     /// `0` drops every effect.
+    ///
+    /// The budget also bounds the memory of the layers of groups of items:
+    /// those of one page take at most about 16 bytes for each pixel of it.
     ///
     /// The unit is layer pixels times passes, as
     /// [the renderer counts them](crate::Renderer#limits-on-effects). An item
@@ -102,6 +152,12 @@ impl RenderOptions {
 
     /// Draw only this part of the page, into a pixmap of its size. Where the
     /// window reaches past the page, the pixmap is transparent.
+    ///
+    /// Glyphs well away from the window are passed over without asking the
+    /// fonts for them, as far as the box their font states for its glyphs
+    /// ([`Fonts::font_bounds`](hayate_kumihan::Fonts::font_bounds)) lets
+    /// them reach. A glyph that goes outside that box can be left out of a
+    /// window far from it.
     pub fn with_window(mut self, window: impl Into<Option<PixelRect>>) -> Self {
         self.window = window.into();
         self
@@ -331,6 +387,7 @@ pub struct RenderReport {
     pub(crate) image_failures: Vec<ImageFailure>,
     pub(crate) glyphs_not_drawn: usize,
     pub(crate) effects_dropped: usize,
+    pub(crate) strokes_dropped: usize,
     pub(crate) images_shrunk: usize,
     pub(crate) effect_budget_used: u64,
 }
@@ -375,10 +432,24 @@ impl RenderReport {
         self.glyphs_not_drawn
     }
 
-    /// The items drawn without some of their effects, because a limit on
-    /// effects was reached (see [`Renderer`](crate::Renderer)).
+    /// The items and layers drawn without some of their effects, because a
+    /// limit on effects was reached (see [`Renderer`](crate::Renderer)). A
+    /// layer that is not made keeps its opacity, item by item, and its
+    /// clip: a plain rectangle as it is, another shape or a mask as the
+    /// rectangle around it.
+    ///
+    /// The gradients and repeated backgrounds left out past 64 times the page
+    /// count as one, however many there are. The layout gives no warning for
+    /// them: this report is where they show.
     pub fn effects_dropped(&self) -> usize {
         self.effects_dropped
+    }
+
+    /// The glyphs drawn without their stroke: those of colour layers or a
+    /// bitmap, and those whose outline has too many steps. Glyphs with a clear
+    /// fill are painted in the colour of the stroke instead.
+    pub fn strokes_dropped(&self) -> usize {
+        self.strokes_dropped
     }
 
     /// How many times an SVG was drawn smaller than shown and stretched,
@@ -393,6 +464,7 @@ impl RenderReport {
         self.images_not_drawn == 0
             && self.glyphs_not_drawn == 0
             && self.effects_dropped == 0
+            && self.strokes_dropped == 0
             && self.images_shrunk == 0
     }
 

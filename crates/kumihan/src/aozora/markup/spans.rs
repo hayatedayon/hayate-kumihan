@@ -49,10 +49,12 @@ pub(super) struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     pub(super) fn new(line: &'a [char]) -> Self {
+        let bytes = utf8_len(line);
         Builder {
             line,
-            // 伸ばし直さないように、行の長さで先に取る (本文の字は、行の字より多くならないことが多い)。
-            html: String::with_capacity(line.len() * 3),
+            // 伸ばし直さないように、行の字のバイト数で先に取る (本文の字は、行の字より多くならない
+            // ことが多い)。組版まで持つので、字数の 3 倍のように余らせない。
+            html: String::with_capacity(bytes),
             plain: Vec::with_capacity(line.len()),
             starts: Vec::with_capacity(line.len()),
             ends: Vec::with_capacity(line.len()),
@@ -79,7 +81,9 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn plain_text(&self) -> String {
-        self.plain.iter().collect()
+        let mut text = String::with_capacity(utf8_len(&self.plain));
+        text.extend(&self.plain);
+        text
     }
 
     /// 作品の文字を 1 つ足す。
@@ -528,6 +532,11 @@ fn suffix_array(text: &str) -> (Vec<char>, Vec<usize>) {
         }
         width *= 2;
     }
+}
+
+/// `chars` を UTF-8 で書いたときのバイト数。
+fn utf8_len(chars: &[char]) -> usize {
+    chars.iter().map(|c| c.len_utf8()).sum()
 }
 
 #[cfg(test)]

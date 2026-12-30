@@ -1,7 +1,11 @@
 //! 組版 1 回ぶんの状態（上限で止まった控え）が、ほかの本や章の組版と混ざらないことを確かめる。
 
 use super::book_language_tests::{font_system, plain_book};
-use super::{layout_chapter_of, LayoutCeiling, LayoutOutcome, RunShared, TEST_MATCH_WORK};
+use super::native_shaper::{SINGLE_EVICTED, SINGLE_EVICTIONS};
+use super::{
+    layout_chapter_of, layout_chapters, ChapterText, LayoutCeiling, LayoutOutcome, RunShared,
+    TEST_MATCH_WORK,
+};
 use crate::book::Book;
 use crate::font_order::Os;
 use crate::fonts::FontSystem;
@@ -9,12 +13,12 @@ use crate::{Color, DisplayItem, Engine, LayoutSettings, Page};
 
 /// 上限を `items` にして 1 章目を組む。`None` なら本来の上限。
 fn lay(fs: &mut FontSystem, book: &Book, items: Option<usize>) -> LayoutOutcome {
-    let mut shared = RunShared::for_call(None);
+    let mut shared = RunShared::for_call(None, Default::default());
     if let Some(items) = items {
         shared.limits.items = items;
     }
     let settings = LayoutSettings::default();
-    layout_chapter_of(fs, book, 0, &settings, &[], false, &shared)
+    layout_chapter_of(fs, book, 0, &settings, &Default::default(), false, &shared)
 }
 
 fn assert_cut(outcome: &LayoutOutcome) {
@@ -26,6 +30,43 @@ fn assert_cut(outcome: &LayoutOutcome) {
         "{:?}",
         outcome.cut
     );
+}
+
+/// 章をいくつも 1 回で組むときも、1 字の語の表の枠を捨てる回数は、章ごとに数える。
+#[test]
+fn every_chapter_of_one_call_may_evict_the_single_character_slots() {
+    let mut fs = font_system(Os::Unix, "ja");
+    let book = plain_book(None, 1);
+    // 太さの違う書式が、枠の数より多く、1 字ごとに替わる。
+    let spans: String = (0..1200)
+        .map(|i| {
+            let weight = (i % 8 + 1) * 100;
+            format!("<span style=\"font-weight:{weight}\">あ</span>")
+        })
+        .collect();
+    let xhtml = format!("<html><body><p>{spans}</p></body></html>");
+    let xhtml = std::sync::Arc::new(xhtml);
+    let chapter = |index| ChapterText {
+        index,
+        href: "c.xhtml",
+        xhtml: std::sync::Arc::clone(&xhtml),
+        css: None,
+        starts_document: true,
+    };
+    let shared = RunShared::for_call(None, Default::default());
+    let settings = LayoutSettings::default();
+    SINGLE_EVICTED.set(0);
+    let range = [chapter(0), chapter(1)];
+    layout_chapters(
+        &mut fs,
+        &book,
+        &settings,
+        &Default::default(),
+        &range,
+        false,
+        &shared,
+    );
+    assert_eq!(SINGLE_EVICTED.get(), 2 * SINGLE_EVICTIONS);
 }
 
 #[test]
@@ -63,7 +104,7 @@ fn cut_marks_do_not_leak_between_threads() {
 fn a_cut_is_kept_when_the_page_box_is_adjusted_and_laid_out_again() {
     let mut fs = font_system(Os::Unix, "ja");
     let book = plain_book(None, 1);
-    let mut shared = RunShared::for_call(None);
+    let mut shared = RunShared::for_call(None, Default::default());
     shared.limits.items = 10;
     let settings = LayoutSettings {
         margin_top: Some(80.0),
@@ -74,7 +115,7 @@ fn a_cut_is_kept_when_the_page_box_is_adjusted_and_laid_out_again() {
         &book,
         0,
         &settings,
-        &[],
+        &Default::default(),
         false,
         &shared,
     ));
@@ -90,7 +131,8 @@ fn red_book(count: usize) -> Book {
              <ul><li class=\"l\">項目</li></ul><p class=\"b\">末尾</p><!--{}--></body></html>",
             // 並行の組版になる大きさ（章の合計が 16 KiB 以上）にする。
             "x".repeat(6000)
-        );
+        )
+        .into();
     }
     book.css = ".a, rt, .s, td.c, li.l, .b { color: #f00 } \
                 .b::before { content: \"前\"; color: #f00 } \
@@ -119,12 +161,20 @@ fn glyphs_and_red(pages: &[Page]) -> (usize, usize) {
 /// 1 章目を、照合の仕事量を `work` にして組んだ字の数。
 fn counts_with(work: Option<u64>) -> (usize, usize) {
     let mut fs = font_system(Os::Unix, "ja");
-    let mut shared = RunShared::for_call(None);
+    let mut shared = RunShared::for_call(None, Default::default());
     if let Some(work) = work {
         shared.limits.match_work = work;
     }
     let settings = LayoutSettings::default();
-    let outcome = layout_chapter_of(&mut fs, &red_book(1), 0, &settings, &[], false, &shared);
+    let outcome = layout_chapter_of(
+        &mut fs,
+        &red_book(1),
+        0,
+        &settings,
+        &Default::default(),
+        false,
+        &shared,
+    );
     glyphs_and_red(&outcome.pages)
 }
 
@@ -155,4 +205,27 @@ fn each_chapter_starts_with_the_whole_match_work() {
         assert!(red > 0 && red < all);
     }
     TEST_MATCH_WORK.set(None);
+}
+
+/// 式の字形は、式が 1 つの項目でも、1 ブロックの項目の数に入れる。上限を超えた後の本文は組まない
+/// ので、そこにしか無い字は、字形の無い字の控えに入らない。
+#[test]
+fn the_glyphs_of_a_formula_count_towards_the_items_of_a_block() {
+    let mut fs = font_system(Os::Unix, "ja");
+    let mut book = plain_book(None, 1);
+    let formula = "<mi>x</mi>".repeat(40);
+    book.chapters[0].xhtml = format!(
+        "<html><body><p><math xmlns=\"http://www.w3.org/1998/Math/MathML\">{formula}</math>\
+         <span>\u{10fffe}</span></p></body></html>"
+    )
+    .into();
+    let whole = lay(&mut fs, &book, None);
+    assert!(
+        whole.missing_chars.contains(&'\u{10fffe}'),
+        "{:?}",
+        whole.missing_chars
+    );
+    let cut = lay(&mut fs, &book, Some(30));
+    assert!(cut.cut.is_some());
+    assert!(cut.missing_chars.is_empty(), "{:?}", cut.missing_chars);
 }

@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hayate_kumihan::display::{DecodedImage, ImageHandle, ImageId};
-use hayate_kumihan::{CancelToken, DisplayItem, ErrorKind, Page, Result};
+use hayate_kumihan::{CancelToken, ErrorKind, Item, Page, Result};
 
-use crate::images::{bytes_of_size, decode, decode_cost, take};
+use crate::images::{bytes_of_size, cost, decode, decode_cost, halved_to, take};
+use crate::stopped;
 use crate::{
     cache_size, catch_render, check_scale, svg_size, RenderOptions, RenderReport, Renderer,
 };
@@ -63,6 +64,8 @@ struct Job {
     image: ImageHandle,
     href: Option<String>,
     size: Option<(u32, u32)>,
+    /// 覚えにあった大きい画素。あれば、ファイルを展開せずに段を作る。
+    larger: Option<Arc<DecodedImage>>,
     /// ページに出てくる回数。報告は出てくるたびに数える。
     times: usize,
 }
@@ -89,9 +92,22 @@ struct Spend {
 impl Spend {
     /// 覚えに残せない画像は、展開しても描画の前に消えるので `None`。後ろの小さい画像は、
     /// 入ることがある。
-    fn run(&mut self, job: &Job) -> Option<Outcome> {
+    ///
+    /// 縮めている途中で取り消したときも `None`。失敗としては覚えず、予算も引かない。
+    fn run(&mut self, job: &Job, cancel: Option<&CancelToken>) -> Option<Outcome> {
         if bytes_of_size(&job.image, job.size) > self.room {
             return None;
+        }
+        if let (Some(larger), Some(size)) = (&job.larger, job.size) {
+            return Some(match halved_to(larger, size, cancel) {
+                Err(ErrorKind::Cancelled) => return None,
+                Ok(pixels) => {
+                    let made = cost(&job.image, pixels.pixels().len() as u64);
+                    self.room = self.room.saturating_sub(made);
+                    Outcome::Made(pixels)
+                }
+                Err(kind) => Outcome::Refused(kind),
+            });
         }
         let bytes = decode_cost(&job.image, job.size);
         let left = take(self.left, self.budget, bytes);
@@ -100,10 +116,12 @@ impl Spend {
             (Ok(left), Ok(failed_left)) => (left, failed_left),
             (Err(kind), _) | (_, Err(kind)) => return Some(Outcome::Refused(kind)),
         };
-        Some(match decode(&job.image, job.size) {
+        Some(match decode(&job.image, job.size, cancel) {
+            Err(ErrorKind::Cancelled) => return None,
             Ok(pixels) => {
                 self.left = left;
-                self.room = self.room.saturating_sub(pixels.rgba().len() as u64);
+                let made = cost(&job.image, pixels.pixels().len() as u64);
+                self.room = self.room.saturating_sub(made);
                 Outcome::Made(pixels)
             }
             Err(kind) => {
@@ -125,7 +143,11 @@ impl PreloadPlan {
 
     /// Decode the images of the plan. The renderer is not needed, so it can
     /// go on drawing meanwhile. When `cancel` is cancelled, the images not yet
-    /// started are left for the drawing; the one being decoded is finished.
+    /// started are left for the drawing. The one being made is finished, unless
+    /// it is being shrunk, in which case it is given up and left too.
+    ///
+    /// Cancelling is not an error here: the images made until then are good,
+    /// and [`Renderer::keep_preloaded`] keeps them.
     ///
     /// Until [`Renderer::keep_preloaded`] takes them, the pixels made here are
     /// held beside the renderer's image cache. For one plan they are about as
@@ -146,9 +168,10 @@ impl PreloadPlan {
                 before();
             }
             let spend = &mut self.spend;
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spend.run(&job)))
-                    .unwrap_or(Some(Outcome::Refused(ErrorKind::Panicked)));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                spend.run(&job, Some(cancel))
+            }))
+            .unwrap_or(Some(Outcome::Refused(ErrorKind::Panicked)));
             if let Some(outcome) = outcome {
                 // 失敗の報告に使う番号はファイルを全部読むので、錠の外で作っておく。
                 if !matches!(outcome, Outcome::Made(_)) {
@@ -218,13 +241,20 @@ impl Renderer {
             self.resume(&mut batch);
             // 1 枚ずつ入れて、覚えの外に持つ画素を増やさない。
             for job in jobs {
-                if let Some(outcome) = spend.run(&job) {
+                if stopped(options.cancel_token()) {
+                    break;
+                }
+                if let Some(outcome) = spend.run(&job, options.cancel_token()) {
                     self.settle(&job, outcome, batch.boundary);
                 }
             }
             Ok(())
         })?;
-        Ok(self.finish())
+        let report = self.finish();
+        if stopped(options.cancel_token()) {
+            return Err(crate::cancelled());
+        }
+        Ok(report)
     }
 
     /// The first of the three steps of a preload that decodes outside the
@@ -241,7 +271,7 @@ impl Renderer {
     /// use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
     ///
     /// # fn main() -> hayate_kumihan::Result<()> {
-    /// let next = Page::new(100.0, 100.0);
+    /// let next = Page::new((100.0, 100.0));
     /// let options = RenderOptions::new(2.0);
     /// let renderer = Arc::new(Mutex::new(Renderer::new()));
     ///
@@ -301,7 +331,7 @@ impl Renderer {
         for item in page.items() {
             let placed = match item {
                 // 切り抜きが空の画像は描かないので、作らない。
-                DisplayItem::Image(img) => svg_size(img, scale)
+                Item::Image(img) => svg_size(img, scale)
                     .is_some()
                     .then(|| (img.image(), img.href(), cache_size(img, scale))),
                 _ => None,
@@ -336,6 +366,7 @@ impl Renderer {
                                     image: image.clone(),
                                     href: href.map(str::to_string),
                                     size,
+                                    larger: self.images.larger(image, size),
                                     times: 1,
                                 });
                             }
@@ -435,7 +466,7 @@ mod tests {
     fn visited_by_preloading(count: u16) -> u64 {
         use hayate_kumihan::display::{ImagePlacement, Rect};
 
-        let mut page = Page::new(10.0, 10.0);
+        let mut page = Page::new((10.0, 10.0));
         for n in 0..count {
             let [low, high] = n.to_le_bytes();
             let mut pixel = tiny_skia::Pixmap::new(1, 1).unwrap();
@@ -458,11 +489,11 @@ mod tests {
         assert!(twice <= 2 * some + 2, "{some} then {twice}");
     }
 
-    /// 1 枚で覚えの 4 バイトを使う、`n` で違う画像のページ。
+    /// 1 枚で覚えの [`ENTRY_FLOOR`] バイトを使う、`n` で違う画像のページ。
     fn pixel_page(n: &[u16]) -> Page {
         use hayate_kumihan::display::{ImagePlacement, Rect};
 
-        let mut page = Page::new(10.0, 10.0);
+        let mut page = Page::new((10.0, 10.0));
         for n in n {
             let [low, high] = n.to_le_bytes();
             let mut pixel = tiny_skia::Pixmap::new(1, 1).unwrap();
@@ -476,12 +507,14 @@ mod tests {
         page
     }
 
+    use crate::images::ENTRY_FLOOR;
+
     /// `pages` 枚の画像が入る覚え。
     struct Small(Renderer);
 
     impl Small {
         fn new(pages: u64) -> Self {
-            let options = crate::RendererOptions::new().with_image_cache(4 * pages);
+            let options = crate::RendererOptions::new().with_image_cache(ENTRY_FLOOR * pages);
             Self(Renderer::with_options(options))
         }
 
@@ -505,7 +538,7 @@ mod tests {
 
         /// 次の先読みで作れる画像の数。
         fn free(&self) -> u64 {
-            self.0.images.free_for_a_preload() / 4
+            self.0.images.free_for_a_preload() / ENTRY_FLOOR
         }
     }
 
@@ -598,6 +631,36 @@ mod tests {
     }
 
     #[test]
+    fn an_image_given_up_partway_is_left_for_the_drawing() {
+        use hayate_kumihan::display::{ImagePlacement, Rect};
+
+        let file = tiny_skia::Pixmap::new(64, 64)
+            .unwrap()
+            .encode_png()
+            .unwrap();
+        let mut page = Page::new((10.0, 10.0));
+        page.push_image(ImagePlacement::new(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            ImageHandle::from_encoded(file).unwrap(),
+        ));
+        let options = RenderOptions::new(1.0);
+        let mut renderer = Renderer::new();
+        let mut plan = renderer.plan_preload(&page, &options).unwrap();
+        let token = CancelToken::new();
+        let cancel = token.clone();
+        // 展開に入ってから印を立てる。
+        plan.before_each = Some(Hook(Box::new(move || cancel.cancel())));
+        let made = plan.decode(&token);
+        assert!(made.made.is_empty());
+        assert!(renderer.keep_preloaded(made).unwrap().is_clean());
+        assert!(renderer
+            .render(&page, &options)
+            .unwrap()
+            .report()
+            .is_clean());
+    }
+
+    #[test]
     fn a_drawing_does_not_wait_for_the_decoding() {
         use std::sync::mpsc;
 
@@ -605,12 +668,12 @@ mod tests {
 
         let pixels = DecodedImage::new(1, 1, vec![255; 4]).unwrap();
         let file = tiny_skia::Pixmap::new(4, 4).unwrap().encode_png().unwrap();
-        let mut next = Page::new(10.0, 10.0);
+        let mut next = Page::new((10.0, 10.0));
         next.push_image(ImagePlacement::new(
             Rect::new(0.0, 0.0, 10.0, 10.0),
             ImageHandle::from_encoded(file).unwrap(),
         ));
-        let mut shown = Page::new(10.0, 10.0);
+        let mut shown = Page::new((10.0, 10.0));
         shown.push_image(ImagePlacement::new(
             Rect::new(0.0, 0.0, 10.0, 10.0),
             ImageHandle::from_decoded(pixels),

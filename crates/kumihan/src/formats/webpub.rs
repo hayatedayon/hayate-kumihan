@@ -4,7 +4,8 @@ use super::common::*;
 use super::*;
 #[cfg(feature = "web")]
 use crate::book::unread_kind;
-use crate::book::BookParts;
+use crate::book::{BookParts, MAX_TOC_ENTRIES};
+use crate::resource::{looks_plain, Held};
 
 /// Open a `.webpub` package: a zip with a Readium Web
 /// Publication Manifest (`manifest.json`) whose `readingOrder`
@@ -17,6 +18,60 @@ pub(crate) fn open_webpub(path: &Path) -> Result<BookParts> {
 
 pub(crate) fn open_webpub_unguarded(path: &Path) -> Result<BookParts> {
     open_webpub_reader(std::fs::File::open(path)?, path)
+}
+
+/// リンクの指す、本の中の名前。ネットワーク上の物は `None`。
+fn href_of(link: &Json) -> Option<String> {
+    let href = link.get("href").and_then(|v| v.as_str())?;
+    let href = href.split('#').next().unwrap_or(href);
+    if href.contains("://") || href.starts_with("//") {
+        return None;
+    }
+    Some(percent_decode(href.trim_start_matches('/')))
+}
+
+/// 一覧表の全部のリンク。
+fn links(manifest: &Json) -> impl Iterator<Item = &Json> {
+    ["readingOrder", "resources", "links"]
+        .into_iter()
+        .filter_map(|key| manifest.get(key))
+        .flat_map(|items| items.as_arr())
+}
+
+/// `properties.encrypted` を持つリンクの名前。
+fn encrypted_hrefs(manifest: &Json) -> std::collections::HashSet<String> {
+    links(manifest)
+        .filter(|link| {
+            link.get("properties")
+                .and_then(|properties| properties.get("encrypted"))
+                .is_some()
+        })
+        .filter_map(href_of)
+        .collect()
+}
+
+/// 資源を後から読むときに要る、項目の種類と、暗号化された項目の名前。
+pub(crate) fn resource_facts<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<(HashMap<String, String>, std::collections::HashSet<String>)> {
+    let entry = zip.by_name("manifest.json").map_err(Error::zip)?;
+    let mut bytes = Vec::new();
+    crate::cancel::Stoppable(entry)
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::limit_exceeded("webpub manifest size"));
+    }
+    let manifest = parse_json(&bytes).map_err(|_| Error::unsupported("webpub manifest json"))?;
+    let mut types = HashMap::new();
+    let sealed = encrypted_hrefs(&manifest);
+    for link in links(&manifest) {
+        let Some(href) = href_of(link) else { continue };
+        if let Some(media) = link.get("type").and_then(|v| v.as_str()) {
+            types.insert(href, media.to_string());
+        }
+    }
+    Ok((types, sealed))
 }
 
 /// [`open_webpub`] for any archive that can be read and sought. `path` only
@@ -50,7 +105,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         .get("title")
         .and_then(|v| v.as_text())
         .unwrap_or_else(|| title_hint(path));
-    let mut metadata = Metadata {
+    let metadata = Metadata {
         titles: vec![title.clone()],
         creators: metadata_json
             .get("author")
@@ -71,21 +126,17 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
             .and_then(|v| v.as_text()),
         ..Metadata::default()
     };
-    if metadata.creators.len() > 256 {
-        metadata.creators.truncate(256);
-    }
-
-    let href_of = |link: &Json| -> Option<String> {
-        let href = link.get("href").and_then(|v| v.as_str())?;
-        let href = href.split('#').next().unwrap_or(href);
-        if href.contains("://") || href.starts_with("//") {
-            return None;
-        }
-        Some(percent_decode(href.trim_start_matches('/')))
-    };
-    let mut chapters: Vec<Chapter> = Vec::new();
+    let media = links(&manifest)
+        .filter_map(|link| link.get("type").and_then(|v| v.as_str()))
+        .any(crate::resource::is_media);
+    // 暗号のままの画像は持たない。一覧表がそう言っていても、中身が画像なら持つ。
+    let encrypted = encrypted_hrefs(&manifest);
+    let is_sealed =
+        |href: &str, bytes: &[u8]| encrypted.contains(href) && !looks_plain(bytes, Held::Image);
+    let mut chapters: Vec<ChapterPart> = Vec::new();
     let mut chapter_titles: Vec<String> = Vec::new();
     let mut total_chapter_bytes = 0usize;
+    let mut picture_bytes: Vec<(String, Vec<u8>)> = Vec::new();
     let mut warnings = Warnings::default();
     for link in manifest
         .get("readingOrder")
@@ -114,9 +165,25 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         if total_chapter_bytes > 256 * 1024 * 1024 {
             return Err(Error::limit_exceeded("webpub chapter bytes"));
         }
-        let text = decode_text_bytes(&bytes);
         let lower = href.to_ascii_lowercase();
-        let xhtml = if lower.ends_with(".txt") || lower.ends_with(".text") {
+        let media = link
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let picture = is_picture_media(media)
+            || (media.is_empty()
+                && [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+                    .iter()
+                    .any(|extension| lower.ends_with(extension)));
+        // 前から章なので、章の列は変わらない。絵のバイトを文書として読まないようにする。
+        let text = if picture {
+            String::new()
+        } else {
+            decode_text_bytes(&bytes)
+        };
+        let xhtml = if picture {
+            picture_xhtml(&href)
+        } else if lower.ends_with(".txt") || lower.ends_with(".text") {
             let mut body = String::new();
             for para in text.split("\n\n") {
                 let para = para.trim();
@@ -135,6 +202,14 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         );
         let index = chapters.len();
         chapters.push(chapter(&href, xhtml, index));
+        if picture {
+            chapters[index].marks.picture = true;
+            if is_sealed(&href, &bytes) {
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(&href));
+            } else {
+                picture_bytes.push((href, bytes));
+            }
+        }
     }
     if chapters.is_empty() {
         return Err(Error::missing("webpub reading order chapters"));
@@ -144,6 +219,16 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
     let mut css = String::new();
     let mut cover = None;
     let mut total_image_bytes = 0usize;
+    for (href, bytes) in picture_bytes {
+        if images.contains_key(&href) {
+            continue;
+        }
+        total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+        if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
+            return Err(Error::limit_exceeded("total image bytes"));
+        }
+        images.insert(href, bytes);
+    }
     let mut resource_links: Vec<Json> = Vec::new();
     for key in ["resources", "links"] {
         if let Some(items) = manifest.get(key) {
@@ -156,7 +241,25 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
         let media = link.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if is_image_name(&href) || media.starts_with("image/") {
             if let Some(bytes) = read_named(&mut zip, &href, MAX_IMAGE_BYTES as u64) {
-                total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+                if is_sealed(&href, &bytes) {
+                    warnings.push(BookWarningKind::ResourceUnsupported, Some(&href));
+                    if rels.iter().any(|r| r == "cover") && cover.is_none() {
+                        // 中身は読めないので、一覧表に無ければ名前から決める。
+                        let media_type = if media.is_empty() {
+                            crate::image::guess_image_media_type(&href, &[])
+                        } else {
+                            media.to_string()
+                        };
+                        let mut sealed = crate::book::Cover::new(href.clone(), media_type);
+                        sealed.encrypted = true;
+                        cover = Some(sealed);
+                    }
+                    continue;
+                }
+                // 読む順に載っていた絵は、もう数えてある。
+                if !images.contains_key(&href) {
+                    total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+                }
                 if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
                     return Err(Error::limit_exceeded("total image bytes"));
                 }
@@ -187,9 +290,10 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
     }
     // TOC from the manifest, else reading-order titles.
     let mut toc: Vec<TocEntry> = Vec::new();
-    fn walk_toc(items: &[Json], chapters: &[Chapter], level: usize, toc: &mut Vec<TocEntry>) {
+    fn walk_toc(items: &[Json], chapters: &[ChapterPart], level: usize, toc: &mut Vec<TocEntry>) {
         for item in items {
-            if toc.len() >= 10_000 || level > 32 {
+            // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+            if toc.len() > MAX_TOC_ENTRIES {
                 return;
             }
             let label = item.get("title").and_then(|v| v.as_text());
@@ -207,7 +311,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
                     fragment,
                     level,
                     chapter_index,
-                    char_offset: Some(CharOffset::new(0)),
+                    at: None,
                     epub_type: None,
                 });
             }
@@ -228,7 +332,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
                     fragment: None,
                     level: 0,
                     chapter_index: Some(i),
-                    char_offset: Some(CharOffset::new(0)),
+                    at: None,
                     epub_type: None,
                 });
             }
@@ -246,6 +350,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
             metadata.language.as_deref(),
         );
     Ok(BookParts {
+        media,
         warnings: warnings.0,
         title,
         chapters,

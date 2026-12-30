@@ -7,7 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::{open, open_bytes, ErrorKind, Format};
+use hayate_kumihan::{open, open_bytes, ErrorKind, Format, OpenOptions};
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocated bytes, and a test binary is not
@@ -283,6 +283,51 @@ fn big_kfx() -> Vec<u8> {
     container(&symbols, entities)
 }
 
+/// 8 MiB の文章の部品と、1 行の目次を持つ KFX。
+fn long_text_kfx() -> Vec<u8> {
+    // 記号: 852 = 節、853 = 本文の流れ、854 = 文章。
+    let symbols = ["sec", "story", "content"].map(str::to_string);
+    let text = "a".repeat(8 << 20);
+    let entities = vec![
+        entity(
+            348,
+            258,
+            &ion_struct(&[(
+                169,
+                ion_list(&[ion_struct(&[(170, ion_list(&[ion_sym(852)]))])]),
+            )]),
+        ),
+        entity(
+            852,
+            260,
+            &ion_struct(&[
+                (174, ion_sym(852)),
+                (141, ion_list(&[ion_struct(&[(176, ion_sym(853))])])),
+            ]),
+        ),
+        entity(
+            853,
+            259,
+            &ion_struct(&[
+                (176, ion_sym(853)),
+                (
+                    146,
+                    ion_list(&[ion_struct(&[
+                        (155, ion_int(901)),
+                        (145, ion_struct(&[(4, ion_sym(854)), (403, ion_int(0))])),
+                    ])]),
+                ),
+            ]),
+        ),
+        entity(
+            854,
+            145,
+            &ion_struct(&[(4, ion_sym(854)), (146, ion_list(&[ion_str(&text)]))]),
+        ),
+    ];
+    container(&symbols, entities)
+}
+
 /// テストが落ちても消える、一時のフォルダ。
 struct TempDir(std::path::PathBuf);
 
@@ -308,6 +353,58 @@ fn overlapping_kfx() -> Vec<u8> {
     bytes
 }
 
+/// 本を開かずに読むときの上限の、どれもすぐ下まで詰めた本。記号の表、覚える値、解いて捨てる
+/// 値のそれぞれが、値 1 つの確保の重い形をしている。
+fn crowded_kfx() -> Vec<u8> {
+    // 記号: 852 = 節、853 = 本文の流れ、854 = 画像の名前、855 = 画像の場所、残りは埋め草。
+    let mut symbols = vec!["sec", "story", "res", "resource/loc"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    symbols.extend((0..90_000).map(|i| format!("s{i}")));
+    let one_field = ion_struct(&[(155, ion_int(1))]);
+    let items = |count: usize| ion_list(&vec![one_field.clone(); count]);
+    let mut entities = vec![
+        entity(
+            348,
+            258,
+            &ion_struct(&[(
+                169,
+                ion_list(&[ion_struct(&[(170, ion_list(&[ion_sym(852)]))])]),
+            )]),
+        ),
+        entity(
+            852,
+            260,
+            &ion_struct(&[
+                (174, ion_sym(852)),
+                (141, ion_list(&[ion_struct(&[(176, ion_sym(853))])])),
+            ]),
+        ),
+        // 解いて捨てる値。最後の項目が画像。
+        entity(853, 259, &{
+            let mut content = vec![one_field.clone(); 99_000];
+            content.push(ion_struct(&[(159, ion_sym(271)), (175, ion_sym(854))]));
+            ion_struct(&[(176, ion_sym(853)), (146, ion_list(&content))])
+        }),
+        entity(
+            854,
+            164,
+            &ion_struct(&[
+                (175, ion_sym(854)),
+                (165, ion_str("resource/loc")),
+                (162, ion_str("image/png")),
+            ]),
+        ),
+        // 覚える値。
+        entity(900, 164, &items(49_000)),
+        entity(855, 417, b"\x89PNG\r\n\x1a\n"),
+    ];
+    // 索引の行。
+    entities.extend((0..90_000).map(|i| entity(1000 + i, 500, &[])));
+    container(&symbols, entities)
+}
+
 #[test]
 fn opening_a_big_kfx_keeps_the_peak_near_the_file_size() {
     let bytes = big_kfx();
@@ -322,6 +419,35 @@ fn opening_a_big_kfx_keeps_the_peak_near_the_file_size() {
     let (book, from_bytes) = peak_growth(|| open_bytes(&bytes, Format::Kfx).unwrap());
     assert_all_images(&book);
     drop(book);
+    // 表紙の名前が無い本の書誌は、本を開かず、章が最初に見せる画像 1 枚だけを持つ。
+    // どの上限にも当たらないぎりぎりの本の、本を開かない読み。
+    let crowded = crowded_kfx();
+    let (info, crowded_peak) = peak_growth(|| {
+        OpenOptions::default()
+            .with_navigation(true)
+            .open_info_reader(std::io::Cursor::new(&crowded), Format::Kfx)
+            .unwrap()
+    });
+    assert!(info.warnings().is_empty(), "{:?}", info.warnings());
+    assert_eq!(info.cover().unwrap().href(), "kfx/resource/loc.png");
+    eprintln!(
+        "crowded {} B, open_info peak {crowded_peak} B",
+        crowded.len()
+    );
+    assert!(crowded_peak < 32_000_000, "{crowded_peak} B");
+    drop(info);
+    drop(crowded);
+    let (info, info_peak) = peak_growth(|| {
+        OpenOptions::default()
+            .open_info_reader(std::io::Cursor::new(&bytes), Format::Kfx)
+            .unwrap()
+    });
+    assert_eq!(info.cover().unwrap().href(), "kfx/resource/loc0.png");
+    assert!(
+        info_peak < IMAGE_BYTES + (1 << 20),
+        "open_info peak {info_peak} B"
+    );
+    drop(info);
     drop(bytes);
 
     // ファイルから開くとき。
@@ -359,4 +485,15 @@ fn opening_a_big_kfx_keeps_the_peak_near_the_file_size() {
     let (result, from_file) = peak_growth(|| open(&overlap_path));
     assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::LimitExceeded));
     assert!(from_file < 1 << 20, "open grew {from_file} B");
+
+    // 目次を頼んだ書誌の読みは、文章の部品を読まない。
+    let long = long_text_kfx();
+    let options = OpenOptions::default().with_navigation(true);
+    let (info, growth) = peak_growth(|| {
+        options
+            .open_info_reader(std::io::Cursor::new(&long), Format::Kfx)
+            .unwrap()
+    });
+    assert_eq!(info.navigation().unwrap().chapters().len(), 1);
+    assert!(growth < 1 << 20, "open_info grew {growth} B");
 }

@@ -356,6 +356,31 @@ fn fbz_book() {
 
 #[cfg(feature = "web")]
 #[test]
+fn a_picture_in_the_webpub_reading_order_is_a_chapter_without_text() {
+    let dir = TestDir::new("webpub-picture");
+    let manifest = br#"{"metadata":{"title":"w"},"readingOrder":[{"href":"a.xhtml","type":"application/xhtml+xml"},{"href":"img/1.png","type":"image/png"},{"href":"2.jpg"}]}"#;
+    let webpub = dir.join("book.webpub");
+    write_zip(
+        &webpub,
+        &[
+            ("manifest.json", manifest.as_slice()),
+            ("a.xhtml", b"<html><body><p>x</p></body></html>"),
+            ("img/1.png", b"\x89PNG-1"),
+            ("2.jpg", b"\xff\xd8-2"),
+        ],
+    );
+    let book = open_webpub(&webpub).unwrap();
+    assert_eq!(book.chapters.len(), 3);
+    for chapter in &book.chapters[1..] {
+        assert!(chapter.marks.picture);
+        assert_eq!(chapter.marks.added_in, 0);
+        assert!(chapter.xhtml.starts_with("<html><body><img src="));
+        assert!(book.images.contains_key(&chapter.href), "{}", chapter.href);
+    }
+}
+
+#[cfg(feature = "web")]
+#[test]
 fn webpub_book() {
     let dir = TestDir::new("webpub");
 
@@ -499,7 +524,7 @@ fn heading_toc_keeps_its_offsets() {
     let got: Vec<(&str, usize, Option<usize>)> = book
         .toc
         .iter()
-        .map(|e| (e.label.as_str(), e.level, e.char_offset.map(|o| o.get())))
+        .map(|e| (e.label.as_str(), e.level, e.at.map(|o| o.get())))
         .collect();
     // ルビの読みは項目名にも本文にも入らない。
     assert_eq!(
@@ -525,8 +550,8 @@ fn html_book_title_style_toc() {
     assert!(book.css.contains("color:red"));
     assert_eq!(book.toc.len(), 2);
     assert_eq!(book.toc[0].label, "第一章");
-    assert_eq!(book.toc[0].char_offset, Some(CharOffset::new(0)));
-    assert!(book.toc[1].char_offset.unwrap() > CharOffset::new(0));
+    assert_eq!(book.toc[0].at, Some(CharOffset::new(0)));
+    assert!(book.toc[1].at.unwrap() > CharOffset::new(0));
 }
 
 #[cfg(feature = "markup")]
@@ -564,7 +589,7 @@ fn rules_and_text(book: &Book) -> (usize, String) {
         .iter()
         .flat_map(|p| &p.items)
         .filter_map(|i| match i {
-            crate::DisplayItem::Glyph(g) if !g.annotation => Some(g.ch),
+            crate::DisplayItem::Glyph(g) if !g.annotation() => Some(g.ch),
             _ => None,
         })
         .collect();
@@ -598,7 +623,7 @@ fn pml_rule_commands_are_rules_that_add_no_characters() {
         let book = BookParts {
             chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
-                xhtml: format!("<html><body>{html}</body></html>"),
+                xhtml: format!("<html><body>{html}</body></html>").into(),
                 linear: true,
                 ..Default::default()
             }],
@@ -1534,7 +1559,7 @@ fn headings_are_read_like_the_text() {
         let toc: Vec<_> = book
             .toc
             .iter()
-            .map(|e| (e.level, e.label.as_str(), e.char_offset.map(|o| o.get())))
+            .map(|e| (e.level, e.label.as_str(), e.at.map(|o| o.get())))
             .collect();
         assert_eq!(toc, expected, "{body}");
     }
@@ -1547,7 +1572,7 @@ fn an_unclosed_heading_is_cut() {
     let book = parse_html_book(&html, "hint").unwrap();
     assert_eq!(book.toc.len(), 1);
     assert_eq!(book.toc[0].label.chars().count(), 1_000);
-    assert_eq!(book.toc[0].char_offset.map(|o| o.get()), Some(0));
+    assert_eq!(book.toc[0].at.map(|o| o.get()), Some(0));
 }
 
 /// 読まない所（`template`）の中の `body` は本文にせず、閉じタグを省いた `body` は終わりまで読む。
@@ -1664,4 +1689,183 @@ fn the_first_bytes_say_the_format() {
     ] {
         assert_eq!(Format::sniff(&bytes), want, "{bytes:?}");
     }
+}
+
+#[cfg(feature = "aozora")]
+#[test]
+fn a_zip_without_an_extension_is_told_apart_by_its_entries() {
+    let detect = |entries: &[(&str, &[u8])]| {
+        let bytes = zip_bytes(entries);
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        classify_archive(&mut zip).unwrap()
+    };
+    let packaged = |entries: &[(&str, &[u8])]| match detect(entries) {
+        ArchiveKind::Packaged(format) => Some(format),
+        _ => None,
+    };
+    let png: &[u8] = b"\x89PNG";
+    let pages: Vec<(String, &[u8])> = (0..MIN_PAGES_WITH_TEXT)
+        .map(|n| (format!("p{n}.png"), png))
+        .collect();
+    let with = |extra: &[(&str, &[u8])]| {
+        let mut entries: Vec<(&str, &[u8])> = pages.iter().map(|(n, b)| (&**n, *b)).collect();
+        entries.extend_from_slice(extra);
+        detect(&entries)
+    };
+
+    assert_eq!(
+        packaged(&[("word/document.xml", b"<w/>"), ("word/media/a.png", png)]),
+        Some(Format::Docx)
+    );
+    assert_eq!(
+        packaged(&[
+            ("[Content_Types].xml", b"<x/>"),
+            ("Documents/1/Pages/1.fpage", b"<x/>"),
+        ]),
+        Some(Format::Xps)
+    );
+    assert_eq!(
+        packaged(&[("FixedDocSeq.fdseq", b"<x/>"), ("a.png", png)]),
+        Some(Format::Xps)
+    );
+    let odt_type: &[u8] = b"application/vnd.oasis.opendocument.text";
+    assert_eq!(
+        packaged(&[("mimetype", odt_type), ("content.xml", b"<x/>")]),
+        Some(Format::Odt)
+    );
+    let ods_type: &[u8] = b"application/vnd.oasis.opendocument.spreadsheet";
+    assert_eq!(
+        packaged(&[("mimetype", ods_type), ("content.xml", b"<x/>")]),
+        None
+    );
+    assert_eq!(packaged(&[("book.fb2", b"<x/>")]), Some(Format::Fbz));
+    let publication: &[u8] =
+        br#"{"metadata":{},"readingOrder":[{"href":"c.xhtml","type":"application/xhtml+xml"}]}"#;
+    assert_eq!(
+        packaged(&[("manifest.json", publication), ("c.xhtml", b"<p/>")]),
+        Some(Format::Webpub)
+    );
+    // 版 2、頭の長さ 18、見出しは頭の直後で長さ 0 の、CONT の入れ物の頭。
+    let cont: &[u8] = b"CONT\x02\x00\x12\0\0\0\x12\0\0\0\0\0\0\0";
+    assert_eq!(packaged(&[("book.kfx", cont)]), Some(Format::Kfx));
+    assert_eq!(
+        packaged(&[("a.azw", cont), ("a.res", cont)]),
+        Some(Format::Kfx)
+    );
+    let voucher: (&str, &[u8]) = ("amzn1.drm-voucher.v1.a.voucher", b"x");
+    assert_eq!(
+        packaged(&[voucher, ("a.azw", b"encrypted")]),
+        Some(Format::Kfx)
+    );
+    assert_eq!(
+        packaged(&[("book.kfx", b"not a container"), ("a.png", png)]),
+        None
+    );
+
+    // 今コミックや青空文庫として開く本は、そのまま。
+    let pictures_only: &[u8] = br#"{"readingOrder":[{"href":"p0.png","type":"image/png"}]}"#;
+    let comic = ArchiveKind::Zip(ZipKind::Comic);
+    assert_eq!(with(&[("manifest.json", pictures_only)]), comic);
+    assert_eq!(with(&[("manifest.json", b"{}")]), comic);
+    assert_eq!(with(&[("book.fb2", b"<x/>")]), comic);
+    assert_eq!(with(&[("content.xml", b"<x/>")]), comic);
+    // `CONT` は英単語の始まりでもある。
+    let readme: (&str, &[u8]) = ("README.md", b"CONTENTS\n\nThe pictures of the trip.\n");
+    assert_eq!(with(&[readme]), comic);
+    assert!(matches!(
+        detect(&[readme, ("book.txt", b"a\n")]),
+        ArchiveKind::Zip(ZipKind::Text(..))
+    ));
+    // voucher の名前の項目だけでは、KFX にしない。
+    assert_eq!(with(&[voucher, readme]), comic);
+    assert!(matches!(
+        detect(&[voucher, ("book.txt", b"a\n")]),
+        ArchiveKind::Zip(ZipKind::Text(..))
+    ));
+    assert_eq!(detect(&[("p.png", png), ("book.fb2", b"<x/>")]), comic);
+    assert!(matches!(
+        detect(&[("book.txt", b"a\n"), ("book.fb2", b"<x/>")]),
+        ArchiveKind::Zip(ZipKind::Text(..))
+    ));
+    assert_eq!(
+        detect(&[
+            ("META-INF/container.xml", b"<x/>"),
+            ("manifest.json", publication)
+        ]),
+        ArchiveKind::Epub
+    );
+}
+
+#[cfg(all(
+    feature = "aozora",
+    feature = "documents",
+    feature = "fb2",
+    feature = "web"
+))]
+#[test]
+fn a_packaged_zip_opens_as_zip_the_way_it_opens_by_its_name() {
+    let docx = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>朝が来た</w:t></w:r></w:p></w:body></w:document>"#;
+    let odt = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>朝が来た。</text:p></office:text></office:body></office:document-content>"#;
+    let fb2 = "<FictionBook><description><title-info><book-title>自前FBZ</book-title></title-info></description><body><section><p>本文です。</p></section></body></FictionBook>";
+    let manifest = r#"{"metadata":{"title":"自前WebPub"},"readingOrder":[{"href":"c1.xhtml","type":"application/xhtml+xml"}]}"#;
+    let chapter =
+        "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>朝が来た。</p></body></html>";
+    let cases = [
+        (
+            Format::Docx,
+            zip_bytes(&[("word/document.xml", docx.as_bytes())]),
+        ),
+        (
+            Format::Odt,
+            zip_bytes(&[
+                ("mimetype", b"application/vnd.oasis.opendocument.text"),
+                ("content.xml", odt.as_bytes()),
+            ]),
+        ),
+        (Format::Fbz, zip_bytes(&[("book.fb2", fb2.as_bytes())])),
+        (
+            Format::Webpub,
+            zip_bytes(&[
+                ("manifest.json", manifest.as_bytes()),
+                ("c1.xhtml", chapter.as_bytes()),
+            ]),
+        ),
+    ];
+    let dir = TestDir::new("packaged");
+    for (format, bytes) in cases {
+        let named = open_bytes(&bytes, format).unwrap();
+        let told = open_bytes(&bytes, Format::Zip).unwrap();
+        assert_eq!(told.format, Some(format), "{format:?}");
+        assert_eq!(told.chapters.len(), named.chapters.len(), "{format:?}");
+        assert_eq!(
+            told.chapters[0].xhtml, named.chapters[0].xhtml,
+            "{format:?}"
+        );
+
+        // ファイル名が同じなら題も同じになるので、拡張子だけを変えて比べる。
+        let open_path = |extension: &str| {
+            let path = dir.join(format!("{format:?}.{extension}"));
+            std::fs::write(&path, &bytes).unwrap();
+            crate::open(&path).unwrap()
+        };
+        let by_name = open_path(&format!("{format:?}").to_ascii_lowercase());
+        let from_path = open_path("zip");
+        assert_eq!(from_path.format, Some(format), "{format:?}");
+        assert_eq!(
+            from_path.chapters[0].xhtml, by_name.chapters[0].xhtml,
+            "{format:?}"
+        );
+    }
+}
+
+#[cfg(all(feature = "aozora", not(feature = "documents")))]
+#[test]
+fn a_packaged_zip_without_its_feature_says_which_format_it_is() {
+    let bytes = zip_bytes(&[("word/document.xml", b"<w/>")]);
+    let error = open_bytes(&bytes, Format::Zip).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(
+        error.to_string().contains("docx (feature `documents`"),
+        "{error}"
+    );
 }

@@ -10,15 +10,16 @@
 //! 3. 欄の型を変えるときは、同じ名前を使い回さず、新しい名前の欄にする。古い名前の欄は
 //!    [`Stored`] に残して直す。
 //! 4. `tests/serde-golden/<公開する版>/` に今の形の見本を足し、`tests/serde_golden.rs` の版の
-//!    並びに足す。公開した版の見本は書き換えない。
+//!    並びに足す。公開した版の見本は書き換えない。結果の型と範囲の見本は
+//!    `src/serde_results_tests.rs` の版の並びに足す。
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    Color, ColorScheme, GenericFamily, Hyphenation, LayoutSettings, NonLinear, PageSide,
-    WritingMode,
+    Color, ColorScheme, GenericFamily, Hyphenation, LayoutSettings, LinePitchMode, NonLinear,
+    PageSide, WritingMode,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +41,7 @@ struct Stored {
     latin_font_family: Option<String>,
     generic_families: Families,
     line_pitch: Option<f32>,
+    line_pitch_mode: String,
     ruby_scale: f32,
     ruby_visible: bool,
     letter_spacing: f32,
@@ -107,6 +109,10 @@ macro_rules! names {
     };
 }
 
+names!(
+    LinePitchMode, line_pitch_mode_name, parse_line_pitch_mode, check_line_pitch_mode,
+    "line pitch mode", Override => "override", Base => "base"
+);
 names!(PageSide, page_side_name, parse_page_side, check_page_side, "page side", Left => "left", Right => "right");
 names!(
     WritingMode, writing_mode_name, parse_writing_mode, check_writing_mode, "writing mode",
@@ -127,7 +133,7 @@ names!(
 names!(
     GenericFamily, generic_family_name, parse_generic_family, check_generic_family, "generic family",
     Serif => "serif", SansSerif => "sans-serif", Monospace => "monospace",
-    Cursive => "cursive", Fantasy => "fantasy"
+    Cursive => "cursive", Fantasy => "fantasy", Math => "math"
 );
 
 impl Default for Stored {
@@ -157,6 +163,7 @@ impl From<&LayoutSettings> for Stored {
             latin_font_family,
             generic_families,
             line_pitch,
+            line_pitch_mode,
             ruby_scale,
             ruby_visible,
             letter_spacing,
@@ -192,6 +199,7 @@ impl From<&LayoutSettings> for Stored {
                     .collect(),
             ),
             line_pitch,
+            line_pitch_mode: line_pitch_mode_name(line_pitch_mode),
             ruby_scale,
             ruby_visible,
             letter_spacing,
@@ -263,6 +271,8 @@ impl Stored {
                 .map(|(name, list)| Ok((parse_generic_family(&name)?, list)))
                 .collect::<Result<_, String>>()?,
             line_pitch: self.line_pitch,
+            // 後の版が値を足しても読めるように、知らない値は既定にする。
+            line_pitch_mode: parse_line_pitch_mode(&self.line_pitch_mode).unwrap_or_default(),
             ruby_scale: self.ruby_scale,
             ruby_visible: self.ruby_visible,
             letter_spacing: self.letter_spacing,
@@ -338,6 +348,7 @@ mod tests {
 
     #[test]
     fn an_enum_written_alone_has_the_text_of_the_table() {
+        super::check_line_pitch_mode();
         super::check_page_side();
         super::check_writing_mode();
         super::check_non_linear();

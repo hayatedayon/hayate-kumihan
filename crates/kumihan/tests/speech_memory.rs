@@ -5,10 +5,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayate_kumihan::speech::{
-    chapter_ssml, speech_segments, SpeechOptions, SsmlOptions, MAX_SENTENCES_PER_CHAPTER,
-};
+use hayate_kumihan::speech::{SpeechOptions, SsmlOptions};
 use hayate_kumihan::Book;
+
+/// What one call gives from one chapter at most.
+const MAX_SENTENCES_PER_CHAPTER: usize = 200_000;
 
 // No `unsafe` was added to the library itself: the `unsafe impl` below is a
 // test-only allocator that counts allocated bytes, and a test binary is not
@@ -76,15 +77,18 @@ fn a_chapter_of_millions_of_short_sentences_stays_within_the_memory_bound() {
     let book = Book::from_html(&html, "c.xhtml").unwrap();
     drop(html);
 
-    let (segments, growth) = peak_growth(|| speech_segments(&book, 0, &SpeechOptions::default()));
-    assert_eq!(segments.len(), MAX_SENTENCES_PER_CHAPTER);
+    let chapter = book.chapter(0).unwrap();
+    let (speech, growth) =
+        peak_growth(|| chapter.speech_segments(&SpeechOptions::default()).unwrap());
+    assert_eq!(speech.segments.len(), MAX_SENTENCES_PER_CHAPTER);
+    assert!(speech.truncated);
     assert!(
         growth < LIMIT,
         "speech_segments grew by {} MiB",
         growth >> 20
     );
 
-    let (ssml, growth) = peak_growth(|| chapter_ssml(&book, 0, &SsmlOptions::default()));
+    let (ssml, growth) = peak_growth(|| chapter.ssml(&SsmlOptions::default()).unwrap());
     assert_eq!(ssml.marks.len(), MAX_SENTENCES_PER_CHAPTER);
     assert!(ssml.truncated);
     assert!(growth < LIMIT, "chapter_ssml grew by {} MiB", growth >> 20);

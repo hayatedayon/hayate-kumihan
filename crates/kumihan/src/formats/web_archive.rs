@@ -3,6 +3,7 @@
 use super::common::*;
 use super::*;
 use crate::book::BookParts;
+use crate::html::Base;
 
 pub(crate) const MAX_ARCHIVE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_ARCHIVE_PARTS: usize = 10_000;
@@ -164,12 +165,17 @@ pub(crate) struct WebPart {
 /// stylesheet, and references (Content-Location URLs and `cid:`)
 /// are rewritten to stored names. External references are left
 /// as-is and never fetched.
-pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Result<BookParts> {
+pub(crate) fn book_from_web_parts(mut parts: Vec<WebPart>, title_hint: &str) -> Result<BookParts> {
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     let mut css = String::new();
     let mut rewrites: Vec<(String, String)> = Vec::new();
     let mut total_image_bytes = 0usize;
     let mut warnings = Warnings::default();
+    // 読む所は上限より 1 つ多く読む。超えた分は落として知らせる。
+    if parts.len() > MAX_ARCHIVE_PARTS {
+        parts.truncate(MAX_ARCHIVE_PARTS);
+        warnings.push(BookWarningKind::LimitReached(crate::Limit::Chapters), None);
+    }
     for (index, part) in parts.iter().enumerate() {
         if part.content_type.starts_with("image/")
             && part.body.len() <= MAX_IMAGE_BYTES
@@ -210,17 +216,23 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
             css.push('\n');
         }
     }
-    let rewrite = |text: &str| -> String {
+    // `rooted` は、本の中を指す `<base>` のある頁。保存した物の名前は、`<base>` を当てない形にする。
+    let rewrite = |text: &str, rooted: bool| -> String {
         let mut out = text.to_string();
         for (from, to) in &rewrites {
             if out.contains(from.as_str()) {
-                out = out.replace(from.as_str(), to);
+                // 相対の `Content-Location` は字の途中にも当たるので、`/` を足さない。
+                out = if rooted && from.contains(':') {
+                    out.replace(from.as_str(), &format!("/{to}"))
+                } else {
+                    out.replace(from.as_str(), to)
+                };
             }
         }
         out
     };
-    css = rewrite(&css);
-    let mut chapters: Vec<Chapter> = Vec::new();
+    css = rewrite(&css, false);
+    let mut chapters: Vec<ChapterPart> = Vec::new();
     let mut title: Option<String> = None;
     for part in &parts {
         crate::cancel::check()?;
@@ -234,7 +246,12 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
             );
             break;
         }
-        let html = rewrite(&decode_charset(&part.body, part.charset.as_deref()));
+        let html = decode_charset(&part.body, part.charset.as_deref());
+        let rooted = matches!(
+            Base::of_document("index.html", &html),
+            Some(Base::Inside(_))
+        );
+        let html = rewrite(&html, rooted);
         let parsed = parse_html_book(&html, title_hint)?;
         if title.is_none() {
             title = Some(parsed.title.clone());
@@ -303,7 +320,7 @@ pub(crate) fn mhtml_from_bytes(bytes: &[u8], path: &Path) -> Result<BookParts> {
     let mut parts: Vec<WebPart> = Vec::new();
     let mut total = 0usize;
     let mut pos = 0usize;
-    while pos < body.len() && parts.len() < MAX_ARCHIVE_PARTS {
+    while pos < body.len() && parts.len() <= MAX_ARCHIVE_PARTS {
         if crate::cancel::is_cancelled() {
             break;
         }
@@ -443,7 +460,7 @@ pub(crate) fn warc_from_bytes(raw: Vec<u8>, path: &Path) -> Result<BookParts> {
     let mut parts: Vec<WebPart> = Vec::new();
     let mut total = 0usize;
     let mut pos = 0usize;
-    while pos < bytes.len() && parts.len() < MAX_ARCHIVE_PARTS {
+    while pos < bytes.len() && parts.len() <= MAX_ARCHIVE_PARTS {
         if crate::cancel::is_cancelled() {
             break;
         }

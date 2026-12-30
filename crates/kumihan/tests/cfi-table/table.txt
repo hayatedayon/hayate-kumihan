@@ -340,24 +340,27 @@ resolve	epubcfi(/6/2!/4/2/2/2/1:0)	-
 
 ## pre
 html	<html><head><title>t</title></head><body><pre>一行目\n  二行目\n\t三行目</pre><p>後</p></body></html>
-plain	13	一行目  二行目三行目\n後
+plain	16	一行目\n  二行目\n\t三行目\n後
 0	epubcfi(/6/2!/4/2/1:0)	0
 1	epubcfi(/6/2!/4/2/1:1)	1
 2	epubcfi(/6/2!/4/2/1:2)	2
-3	epubcfi(/6/2!/4/2/1:4)	3
-4	epubcfi(/6/2!/4/2/1:5)	4
-5	epubcfi(/6/2!/4/2/1:6)	5
-6	epubcfi(/6/2!/4/2/1:7)	6
-7	epubcfi(/6/2!/4/2/1:8)	7
-8	epubcfi(/6/2!/4/2/1:11)	8
-9	epubcfi(/6/2!/4/2/1:12)	9
-10	epubcfi(/6/2!/4/2/1:13)	10
-11	epubcfi(/6/2!/4/2/1:14)	11
-12	epubcfi(/6/2!/4/4/1:0)	12
-13	epubcfi(/6/2!/4/4/1:1)	13
+3	epubcfi(/6/2!/4/2/1:3[;vnd.hayate.ws=1])	3
+4	epubcfi(/6/2!/4/2/1:4)	4
+5	epubcfi(/6/2!/4/2/1:5)	5
+6	epubcfi(/6/2!/4/2/1:6)	6
+7	epubcfi(/6/2!/4/2/1:7)	7
+8	epubcfi(/6/2!/4/2/1:8)	8
+9	epubcfi(/6/2!/4/2/1:9[;vnd.hayate.ws=1])	9
+10	epubcfi(/6/2!/4/2/1:10[;vnd.hayate.ws=1])	10
+11	epubcfi(/6/2!/4/2/1:11)	11
+12	epubcfi(/6/2!/4/2/1:12)	12
+13	epubcfi(/6/2!/4/2/1:13)	13
+14	epubcfi(/6/2!/4/2/1:14)	14
+15	epubcfi(/6/2!/4/4/1:0)	15
+16	epubcfi(/6/2!/4/4/1:1)	16
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
-resolve	epubcfi(/6/2!/4/4)	12
+resolve	epubcfi(/6/2!/4/4)	15
 resolve	epubcfi(/6/2!/4/2/1:0)	0
 resolve	epubcfi(/6/2!/4/2/1:1)	1
 resolve	epubcfi(/6/2!/4/2/2)	-
@@ -373,15 +376,16 @@ resolve	epubcfi(/6/2!/4/2/2/2/1:0)	-
 
 ## textarea-select
 html	<html><head><title>t</title></head><body><p>前<textarea>入力\n欄</textarea><select><option>甲</option><option>乙</option></select>後</p></body></html>
-plain	7	前入力欄甲乙後
+plain	8	前入力\n欄甲乙後
 0	epubcfi(/6/2!/4/2/1:0)	0
 1	epubcfi(/6/2!/4/2/2/1:0)	1
 2	epubcfi(/6/2!/4/2/2/1:1)	2
-3	epubcfi(/6/2!/4/2/2/1:3)	3
-4	epubcfi(/6/2!/4/2/4/2/1:0)	4
-5	epubcfi(/6/2!/4/2/4/4/1:0)	5
-6	epubcfi(/6/2!/4/2/5:0)	6
-7	epubcfi(/6/2!/4/2/5:1)	7
+3	epubcfi(/6/2!/4/2/2/1:2[;vnd.hayate.ws=1])	3
+4	epubcfi(/6/2!/4/2/2/1:3)	4
+5	epubcfi(/6/2!/4/2/4/2/1:0)	5
+6	epubcfi(/6/2!/4/2/4/4/1:0)	6
+7	epubcfi(/6/2!/4/2/5:0)	7
+8	epubcfi(/6/2!/4/2/5:1)	8
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	-
@@ -389,8 +393,8 @@ resolve	epubcfi(/6/2!/4/2/1:0)	0
 resolve	epubcfi(/6/2!/4/2/1:1)	1
 resolve	epubcfi(/6/2!/4/2/2)	1
 resolve	epubcfi(/6/2!/4/2/2/1:0)	1
-resolve	epubcfi(/6/2!/4/2/3:0)	4
-resolve	epubcfi(/6/2!/4/2/4/1:0)	4
+resolve	epubcfi(/6/2!/4/2/3:0)	5
+resolve	epubcfi(/6/2!/4/2/4/1:0)	5
 resolve	epubcfi(/6/2!/4/4/2)	-
 resolve	epubcfi(/6/2!/4/6/1:0)	-
 resolve	epubcfi(/6/2!/4/8)	-
@@ -1087,18 +1091,20 @@ resolve	epubcfi(/6/2!/4/2/2/2/1:0)	-
 
 ## pre-crlf
 html	<html><head><title>t</title></head><body><pre>一\r\n二\r\n三</pre><p>後</p></body></html>
-plain	5	一二三\n後
+plain	7	一\n二\n三\n後
 0	epubcfi(/6/2!/4/2/1:0)	0
-1	epubcfi(/6/2!/4/2/1:2)	1
-2	epubcfi(/6/2!/4/2/1:4)	2
-3	epubcfi(/6/2!/4/2/1:5)	3
-4	epubcfi(/6/2!/4/4/1:0)	4
-5	epubcfi(/6/2!/4/4/1:1)	5
+1	epubcfi(/6/2!/4/2/1:1[;vnd.hayate.ws=1])	1
+2	epubcfi(/6/2!/4/2/1:2)	2
+3	epubcfi(/6/2!/4/2/1:3[;vnd.hayate.ws=1])	3
+4	epubcfi(/6/2!/4/2/1:4)	4
+5	epubcfi(/6/2!/4/2/1:5)	5
+6	epubcfi(/6/2!/4/4/1:0)	6
+7	epubcfi(/6/2!/4/4/1:1)	7
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
-resolve	epubcfi(/6/2!/4/4)	4
+resolve	epubcfi(/6/2!/4/4)	6
 resolve	epubcfi(/6/2!/4/2/1:0)	0
-resolve	epubcfi(/6/2!/4/2/1:1)	1
+resolve	epubcfi(/6/2!/4/2/1:1)	2
 resolve	epubcfi(/6/2!/4/2/2)	-
 resolve	epubcfi(/6/2!/4/2/2/1:0)	-
 resolve	epubcfi(/6/2!/4/2/3:0)	-
@@ -1317,7 +1323,7 @@ resolve	epubcfi(/6/2!/4/2/2/2/1:0)	-
 
 ## mixed
 html	<html><head><title>t</title></head><body><h1 id=\"t\">題</h1><p>前<q>引用</q>あ<wbr/>い<input value=\"値\"/><br/>次</p><table><tr><td>甲</td><td/></tr></table><pre>x\ny</pre><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>後<template><p>隠</p></template>末</p></body></html>
-plain	26	題\n前「引用」あ\u{200b}い値\n次\n甲\u{3000}\nxy\n彼は漢字後末
+plain	27	題\n前「引用」あ\u{200b}い値\n次\n甲\u{3000}\nx\ny\n彼は漢字後末
 0	epubcfi(/6/2!/4/2[t]/1:0)	0
 1	epubcfi(/6/2!/4/2[t]/1:1)	1
 2	epubcfi(/6/2!/4/4/1:0)	2
@@ -1336,15 +1342,16 @@ plain	26	題\n前「引用」あ\u{200b}い値\n次\n甲\u{3000}\nxy\n彼は漢�
 15	epubcfi(/6/2!/4/6/2/2/1:1)	15
 16	epubcfi(/6/2!/4/8/1:0)	17
 17	epubcfi(/6/2!/4/8/1:0)	17
-18	epubcfi(/6/2!/4/8/1:2)	18
-19	epubcfi(/6/2!/4/8/1:3)	19
-20	epubcfi(/6/2!/4/10/1:0)	20
-21	epubcfi(/6/2!/4/10/1:1)	21
-22	epubcfi(/6/2!/4/10/2/1:0)	22
-23	epubcfi(/6/2!/4/10/2/1:1)	23
-24	epubcfi(/6/2!/4/10/3:0)	24
-25	epubcfi(/6/2!/4/10/5:0)	25
-26	epubcfi(/6/2!/4/10/5:1)	26
+18	epubcfi(/6/2!/4/8/1:1[;vnd.hayate.ws=1])	18
+19	epubcfi(/6/2!/4/8/1:2)	19
+20	epubcfi(/6/2!/4/8/1:3)	20
+21	epubcfi(/6/2!/4/10/1:0)	21
+22	epubcfi(/6/2!/4/10/1:1)	22
+23	epubcfi(/6/2!/4/10/2/1:0)	23
+24	epubcfi(/6/2!/4/10/2/1:1)	24
+25	epubcfi(/6/2!/4/10/3:0)	25
+26	epubcfi(/6/2!/4/10/5:0)	26
+27	epubcfi(/6/2!/4/10/5:1)	27
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	2

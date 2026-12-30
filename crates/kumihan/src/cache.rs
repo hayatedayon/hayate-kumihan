@@ -31,13 +31,28 @@ use crate::book::Book;
 #[cfg(test)]
 use crate::display::Page;
 use crate::fonts::LayoutEnvironmentKey;
-use crate::location::{BookPosition, CharOffset, PageBounds};
-use crate::pagination::{PageSpan, Pagination};
+use crate::layout::hyphenate::{Tag, WordLang};
+use crate::location::{
+    moved_page, resume_point, resume_points, BookPosition, CharOffset, MovedText, PageBounds,
+    ResumePoint,
+};
+use crate::pagination::{ChapterSpans, PageSpan, Pagination};
 use crate::reading::{self, PageLabel, PageProgress};
 use crate::{
-    ChapterRange, Color, Error, ErrorKind, GenericFamily, Hyphenation, LayoutSettings, NonLinear,
-    TextRange, WritingMode,
+    ChapterRange, Color, Error, ErrorKind, GenericFamily, Hyphenation, LayoutSettings,
+    LinePitchMode, NonLinear, TextRange, WritingMode,
 };
+
+/// `en` でない欧文の言語の札を鍵に書く。
+fn hash_word_tag(lang: WordLang, h: &mut KeyWriter) {
+    let Some(tag) = lang.tag() else {
+        return;
+    };
+    if tag != Tag::EN && tag != Tag::default() {
+        h.str("word-language");
+        h.str(&tag.text());
+    }
+}
 
 /// FNV-1a over 64 bits, fed through explicit methods.
 ///
@@ -149,6 +164,10 @@ pub struct PaginationCache {
     settings_key: u64,
     environment_key: LayoutEnvironmentKey,
     pages: Vec<CachedPage>,
+    /// 移して置いた字の範囲（[`MovedText`]）。ページの番号の順。
+    moved: Vec<MovedText>,
+    /// 始まりの位置で引き直すと戻れないページ（[`resume_points`]）。ページと `moved` から作る。
+    resume: Vec<(usize, Option<ResumePoint>)>,
     /// ページが章の順、章の中は位置の順に並んでいる。そのときは二分探索で引く。
     /// 読み込んだテキストは並んでいないことがあり、そのときは頭から引く。
     ordered: bool,
@@ -164,7 +183,7 @@ pub struct PaginationCacheBuilder {
     environment_key: LayoutEnvironmentKey,
     /// 本の流れの章の番号。
     flow: Vec<usize>,
-    chapters: BTreeMap<usize, Vec<PageSpan>>,
+    chapters: BTreeMap<usize, ChapterSpans>,
     pages: usize,
 }
 
@@ -263,36 +282,75 @@ thread_local! {
 /// one computed later. It is made from an opened [`Book`] and only says
 /// whether a saved page layout still fits.
 pub(crate) fn book_cache_key(book: &Book) -> u64 {
+    keyed_book(book).0
+}
+
+/// [`book_cache_key`] と、読み直せば読めるかもしれない章の失敗の最初の 1 件。あれば、その鍵は
+/// 覚えない。
+pub(crate) fn keyed_book(book: &Book) -> (u64, Option<crate::Error>) {
+    let mut retry = None;
     #[cfg(test)]
     FINGERPRINT_CALLS.with(|c| c.set(c.get() + 1));
     let mut h = KeyWriter::new();
     h.str(book.title());
     h.option(book.metadata().identifier.as_deref(), KeyWriter::str);
     h.usize(book.chapter_len());
-    for chapter in book.chapter_refs() {
+    for chapter in book.chapters() {
         h.str(chapter.href());
-        // Hash the content itself, not just its length: two
-        // different books (or editions) with equal-length
-        // chapters must not share cached pages.
-        match chapter.xhtml() {
-            Ok(xhtml) => h.str(xhtml),
+        // Two different books (or editions) with equal-length
+        // chapters must not share cached pages, so the content
+        // goes in, not just its length. An EPUB chapter is told
+        // by the CRC and size of its entry, which the ZIP index
+        // has without reading the chapter; the CRC is checked
+        // whenever the chapter is read.
+        if let Some((crc, size)) = chapter.part().marks.entry_stamp {
+            // 本文の長さとしてありえない値。本文を書いた鍵とも、読めない章とも違う。
+            h.usize(usize::MAX - 1);
+            h.u64(u64::from(crc));
+            h.u64(size);
+            h.bool(chapter.linear());
+            continue;
+        }
+        match chapter.shared_xhtml() {
+            Ok(xhtml) => h.str(&xhtml),
             // 読めない章は、本文の長さとしてありえない値だけを書く。空の章とも、読めた回とも、
             // 同じ鍵にしない。
-            Err(_) => h.usize(usize::MAX),
+            Err(error) => {
+                if retry.is_none() && crate::book::is_retryable_read(&error) {
+                    retry = Some(error.in_chapter(chapter.index()));
+                }
+                h.usize(usize::MAX);
+            }
         }
         h.bool(chapter.linear());
     }
     h.str(book.book_css());
+    // 組み立てた本の章のシートは、本全体の CSS にも章の本文にも入らないので、ここで書く。
+    if book.layered_css {
+        h.str("built-book");
+        for (href, css) in book.css_files() {
+            h.str(href);
+            h.str(css);
+        }
+    }
     h.bool(book.is_vertical());
     // 本の言語が決める漢字の字体の地域。言語の札そのものでなく決めた地域を書くので、同じ地域に
     // なる札どうしは鍵が同じになる。決められない本（言語なしを含む）は何も書かず、前の鍵のまま。
-    if let Some(han) = book.metadata().han_form() {
+    if let Some(han) = book.han_form() {
         h.str("han-form");
         h.u8(han.code());
     }
     // 欧文の本は本文の家族が変わる。本の言語がそう言うときだけ書く。本文の見本は章の中身で決まり、
     // 章は上で書いている。
-    if book.metadata().latin_by_language() == Some(true) {
+    // 英語の本は語を辞書で分ける。ほかの欧文の本と組みが違う。
+    // 辞書は札の地域まで見て選ぶので、`en` と違う札の本は札も書く。
+    if let Some(lang) = book.word_lang() {
+        if lang.is_english() {
+            h.str("english-book");
+        }
+        hash_word_tag(lang, &mut h);
+    }
+    if book.latin_by_language() == Some(true) {
         h.str("latin-book");
     }
     // Walk the images by href: a `HashMap` has no stable order.
@@ -302,7 +360,25 @@ pub(crate) fn book_cache_key(book: &Book) -> u64 {
         h.str(href);
         h.usize(book.image(href).map_or(0, |bytes| bytes.len()));
     }
-    h.finish()
+    // 字体を差し替えると行の折り返しが変わる。字体の無い本の鍵には何も足さない。
+    let mut fonts: Vec<&str> = book.font_hrefs().collect();
+    fonts.sort_unstable();
+    for href in fonts {
+        h.str("font");
+        h.str(href);
+        // 読めない字体は、長さとしてありえない値を書く。
+        let Ok(Some(bytes)) = book.font_bytes(href) else {
+            h.usize(usize::MAX);
+            continue;
+        };
+        h.usize(bytes.len());
+        // 組み立てた本は同じ名前と長さで字体を差し替えられる。初めと終わりの 64 KiB ずつを読む。
+        // 字体の表の一覧は初めにあり、表ごとの検査値を持つ。
+        if book.layered_css {
+            h.str(&crate::BookFingerprint::of_bytes(&bytes).to_string());
+        }
+    }
+    (h.finish(), retry)
 }
 
 impl LayoutSettings {
@@ -344,6 +420,7 @@ pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         latin_font_family,
         generic_families,
         line_pitch,
+        line_pitch_mode,
         ruby_scale,
         ruby_visible,
         letter_spacing,
@@ -385,6 +462,7 @@ pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
             GenericFamily::Monospace => 2,
             GenericFamily::Cursive => 3,
             GenericFamily::Fantasy => 4,
+            GenericFamily::Math => 5,
         });
         h.u64(names.len() as u64);
         for name in names {
@@ -403,6 +481,10 @@ pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         h.str(latin);
     }
     h.option(*line_pitch, KeyWriter::f32);
+    // `line_pitch` があるときだけ組み方が変わる。既定の値では書かず、前の設定の鍵を変えない。
+    if line_pitch.is_some() && *line_pitch_mode == LinePitchMode::Base {
+        h.str("line-pitch-base");
+    }
     if let Some(css) = user_css.as_deref().filter(|css| !css.is_empty()) {
         h.str("user-css");
         h.str(css);
@@ -457,6 +539,12 @@ pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     if rounded.default_latin() {
         h.str("default-latin");
     }
+    if let Some(lang) = rounded.default_word_lang() {
+        if lang.is_english() {
+            h.str("default-english");
+        }
+        hash_word_tag(lang, &mut h);
+    }
     // 既定の値では書かず、前の設定の鍵を変えない。列挙の番号は保存されるので固定する。
     if *hyphenation != Hyphenation::Auto {
         h.str("hyphenation");
@@ -504,8 +592,101 @@ impl PaginationCache {
     /// white space in the text of a book began to be counted as the white space
     /// shown on screen, which moves the character offsets after it, and when the
     /// record began to be made from the page boundaries of a layout, with a
-    /// settings key that no longer holds the colours.
-    pub const FORMAT: u32 = 12;
+    /// settings key that no longer holds the colours. To 13 when the line breaks
+    /// and the tabs of preformatted text began to be characters of the text,
+    /// which moves the character offsets after them, and when a `line-height`
+    /// written as a length or a percentage began to be inherited as the pixels
+    /// of the element that declares it, and lengths in `lh` and `rlh` to follow
+    /// it, which moves where pages break,
+    /// when warichu began to be set in two lines that break across lines,
+    /// when flex boxes with `auto` or `scroll` overflow began to grow to their content and
+    /// blocks of the other direction began to wrap,
+    /// when a direction set against that of the book began to set every element in it,
+    /// when logical properties of a vertical book began to take its sides and `sideways-rl`
+    /// and `sideways-lr` began to be read as vertical,
+    /// when inline elements began to show their `::before` and `::after` content,
+    /// when the styles of elements inside some rubies began to be kept,
+    /// when the styles and links of elements inside the base of a ruby with a reading
+    /// began to apply to its letters,
+    /// when the styles of `rt` and of the elements inside it began to apply to the
+    /// reading,
+    /// when a `br` inside the base of a ruby began to break the line where it is
+    /// written,
+    /// when `display: none`, `vertical-align` and `text-emphasis` began to apply
+    /// to the base of a ruby with a reading, and punctuation there began to be
+    /// trimmed across elements,
+    /// when the readings of a `ruby` with several `rt` began to be set pair by pair
+    /// (`ruby-merge`), and white space between the parts of a `ruby` stopped
+    /// counting as one of its bases,
+    /// when a long reading over one character began to start in the middle of a line,
+    /// when the split reading of one character stopped leaving one letter on a line,
+    /// when the side of a reading began to come from the style of the reading, and a
+    /// reading over nothing but a `br` began to be shown,
+    /// when the height of a line began to count how far the base of a ruby is raised
+    /// and the emphasis marks outside its reading,
+    /// when the white space directly inside tables stopped being text and the
+    /// white space at the end of a table cell stopped counting towards the width of
+    /// its column,
+    /// when formulas with an `alttext` began to be typeset as formulas and rows with a tall
+    /// formula began to be made taller, which moves page boundaries, when the glyphs of a
+    /// formula began to carry the offsets of the characters they come from, which moves the
+    /// ranges of pages that hold formulas,
+    /// when Latin words began to be split with the bundled dictionary of American English,
+    /// when Latin words in vertical text stopped being cut between letters,
+    /// when hanging punctuation in table cells and columns stopped going past the space
+    /// beside them,
+    /// when shorthands began to reset what they leave out, lists began to be numbered one
+    /// by one with a space after the marker, pictures began to follow `text-align`, only
+    /// paragraphs began to take the default first-line indent, and HTML attributes such as
+    /// `align` and the size of an image began to be read,
+    /// when the space a float takes began to be a range of positions that ends with its
+    /// page,
+    /// when a heading stopped being left alone at the end of a page,
+    /// when formulas longer than a line began to be split into lines at their operators,
+    /// which moves where pages break,
+    /// when the `line-height` of each element began to set the height of its lines,
+    /// when letters sticking out of those lines began to be kept inside the page, and
+    /// columns to be filled by the heights of the lines, which moves where pages break,
+    /// when formulas began to be typeset with the font that has a `MATH` table and to take
+    /// their sizes from it, and the accents above and below to stretch to the width of
+    /// their base, which moves where pages break,
+    /// when the fonts of a book entered the book key,
+    /// when fonts declared in `<style>` elements or written as `data:` URLs
+    /// began to be used, and a book that declares one family with several fonts to
+    /// take the one of the chapter,
+    /// when a ruby with more than one `rt` began to be split, at a line end or a
+    /// `br`, between its pairs of base and reading,
+    /// when a ruby longer than a line began to be split wherever it starts,
+    /// when a reading longer than a line began to go on in lines of its own,
+    /// when `ruby-align` began to spread the shorter of a ruby base and its
+    /// reading, with `space-around` where a book says nothing,
+    /// when text that `::before` or `::after` adds to an empty `rb` became the base of
+    /// that `rb`'s pair, and an `rb` with no text began to count as a base,
+    /// when a ruby whose base letters differ in size or `vertical-align` began to put its
+    /// reading and its emphasis marks outside the one that reaches farthest,
+    /// when `text-indent` percentages began to follow the line length, `first` alone
+    /// stopped hanging punctuation at the line end, and `text-underline-offset` and
+    /// `-position` began to move underlines,
+    /// and when the borders of tables began to take space, with 2px between the cells of a table by
+    /// default, which moves the page boundaries of tables, and when the rows of a table written before
+    /// or after the body they are placed around stopped being part of the range of the page they are on,
+    /// when a `rowspan` began to end at its row group and to reach past 64 rows,
+    /// when a bottom caption in a box stopped taking the space at the start of the box,
+    /// when a book that declares one family with several fonts began to take, where a
+    /// chapter declares none of them, the one declared later,
+    /// when a table row taller than a page began to be split between the lines of its
+    /// cells, which moves page boundaries, and the text of the cells other than the longest
+    /// one in such a row stopped being part of the ranges of its pages,
+    /// when the book key of an EPUB began to take the CRC and size of each chapter's
+    /// entry instead of its text,
+    /// when rows joined by a chain of `rowspan`s began to move to the next page together,
+    /// and to be split between pages when they do not fit an empty page, where only a set
+    /// of cells that share no row stays part of the ranges of the pages,
+    /// when a `data:` URL longer than 8 KiB in an attribute that names a picture stopped
+    /// being cut, so that the picture shows,
+    /// and when elements with a table `display`, such as `display: table-cell`, began to
+    /// be laid out as tables.
+    pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
     /// [`Pagination`]: from
@@ -516,8 +697,8 @@ impl PaginationCache {
     /// # use hayate_kumihan::{cache::PaginationCache, Engine, LayoutControl, LayoutSettings};
     /// # fn example(engine: Engine, book: hayate_kumihan::Book) -> hayate_kumihan::Result<()> {
     /// let settings = LayoutSettings::default();
-    /// let mut session = engine.session(book.clone())?;
-    /// let paginated = session.paginate(&settings, LayoutControl::new())?;
+    /// let mut session = engine.session(&book)?;
+    /// let paginated = session.paginate(&settings)?;
     /// let cache = PaginationCache::from_pagination(&paginated.pagination)?;
     /// cache.check(&book, &settings, session.layout_environment_key())?;
     /// # Ok(())
@@ -537,7 +718,7 @@ impl PaginationCache {
         }
         let pages = pagination
             .chapter_spans()
-            .flat_map(|(chapter, spans)| {
+            .flat_map(|(chapter, spans, _)| {
                 spans
                     .iter()
                     .map(move |span| CachedPage::new(chapter, *span))
@@ -548,6 +729,7 @@ impl PaginationCache {
             pagination.settings_key(),
             pagination.layout_environment_key(),
             pages,
+            pagination.moved_text().to_vec(),
         ))
     }
 
@@ -559,11 +741,11 @@ impl PaginationCache {
     /// # use hayate_kumihan::{cache::PaginationCache, Engine, LayoutSettings};
     /// # fn example(engine: Engine, book: hayate_kumihan::Book) -> hayate_kumihan::Result<()> {
     /// let settings = LayoutSettings::default();
-    /// let mut session = engine.session(book.clone())?;
+    /// let mut session = engine.session(&book)?;
     /// let mut builder =
-    ///     PaginationCache::builder(&book, &settings, session.layout_environment_key());
-    /// for chapter in 0..book.chapters.len() {
-    ///     if settings.non_linear.includes(&book.chapters[chapter]) {
+    ///     PaginationCache::builder(&book, &settings, session.layout_environment_key())?;
+    /// for chapter in 0..book.chapters().len() {
+    ///     if book.chapter(chapter).is_some_and(|c| c.in_flow(settings.non_linear)) {
     ///         let layout = session.layout_chapter(chapter, &settings)?;
     ///         builder.push(&layout.pagination())?;
     ///     }
@@ -572,23 +754,34 @@ impl PaginationCache {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// When reading a chapter fails in a way that may succeed if tried again
+    /// ([`ErrorKind::Io`]): a cache made then would not
+    /// match the book once it can be read. A broken chapter gets a key of its
+    /// own.
     pub fn builder(
         book: &Book,
         settings: &LayoutSettings,
         font_key: LayoutEnvironmentKey,
-    ) -> PaginationCacheBuilder {
-        PaginationCacheBuilder {
-            book_key: book_cache_key(book),
+    ) -> crate::Result<PaginationCacheBuilder> {
+        let (book_key, retry) = keyed_book(book);
+        if let Some(error) = retry {
+            return Err(error);
+        }
+        Ok(PaginationCacheBuilder {
+            book_key,
             settings_key: settings.pagination_key(),
             environment_key: font_key,
             flow: book
-                .chapter_refs()
+                .chapters()
                 .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
                 .map(|chapter| chapter.index())
                 .collect(),
             chapters: BTreeMap::new(),
             pages: 0,
-        }
+        })
     }
 
     fn assemble(
@@ -596,6 +789,7 @@ impl PaginationCache {
         settings_key: u64,
         environment_key: LayoutEnvironmentKey,
         pages: Vec<CachedPage>,
+        moved: Vec<MovedText>,
     ) -> Self {
         let ordered = pages.windows(2).all(|pair| {
             let (a, b) = (&pair[0], &pair[1]);
@@ -604,11 +798,14 @@ impl PaginationCache {
                     && a.char_start <= b.char_start
                     && (!a.has_text || a.char_end <= b.char_start))
         });
+        let bounds: Vec<_> = pages.iter().map(CachedPage::bounds).collect();
         Self {
             book_key,
             settings_key,
             environment_key,
+            resume: resume_points(&bounds, &moved),
             pages,
+            moved,
             ordered,
         }
     }
@@ -621,6 +818,7 @@ impl PaginationCache {
         font_key: LayoutEnvironmentKey,
         pages: &[Page],
     ) -> Self {
+        let moved = ChapterSpans::of(pages).moved;
         let pages = pages
             .iter()
             .map(|page| CachedPage::new(page.chapter_index, PageSpan::of(page)))
@@ -630,6 +828,7 @@ impl PaginationCache {
             settings.pagination_key(),
             font_key,
             pages,
+            moved,
         )
     }
 
@@ -668,6 +867,17 @@ impl PaginationCache {
         ))
     }
 
+    /// A position to save for the page at `page_index`, the answer
+    /// [`Page::resume_position`](crate::Page::resume_position) gives for the
+    /// pages of the same layout: [`page_for_position`](Self::page_for_position)
+    /// returns that page for it. `None` when there is no such page, and for the
+    /// pages no position leads back to.
+    pub fn position_of_page(&self, page_index: usize) -> Option<BookPosition> {
+        let page = self.pages.get(page_index)?;
+        resume_point(&self.resume, page_index, page.char_start)
+            .map(|point| BookPosition::new(page.chapter_index, point.offset))
+    }
+
     /// 章 `chapter_index` のページの番号の範囲。`ordered` のときだけ使う。
     fn chapter_pages(&self, chapter_index: usize) -> Range<usize> {
         let start = self
@@ -681,6 +891,9 @@ impl PaginationCache {
     /// answer as [`BookPosition::page_in`] does for the pages these boundaries
     /// were made from.
     pub fn page_for_position(&self, position: BookPosition) -> Option<usize> {
+        if let Some(page) = self.moved_page_of(position.chapter_index, position.char_offset) {
+            return Some(page);
+        }
         if !self.ordered {
             return position.page_among(self.pages.iter().map(CachedPage::bounds));
         }
@@ -695,6 +908,21 @@ impl PaginationCache {
         position
             .page_among(pages[from..].iter().map(CachedPage::bounds))
             .map(|i| chapter.start + from + i)
+    }
+
+    /// 章 `chapter_index` の `offset` の字を、書いた順と違う所へ移して置いたページ。
+    fn moved_page_of(&self, chapter_index: usize, offset: CharOffset) -> Option<usize> {
+        if self.ordered {
+            return moved_page(&self.moved, self.chapter_pages(chapter_index), offset);
+        }
+        self.moved
+            .iter()
+            .find(|m| {
+                self.pages[m.page].chapter_index == chapter_index
+                    && m.start <= offset
+                    && offset < m.end
+            })
+            .map(|m| m.page)
     }
 
     /// The page numbers of `position`, the same as
@@ -729,21 +957,18 @@ impl PaginationCache {
     }
 
     /// Labels for the pages, the same as
-    /// [`reading::page_labels`] gives for the pages
+    /// [`Book::page_labels`] gives for the pages
     /// these boundaries were made from. `book` is the book of the cache.
-    pub fn page_labels(&self, book: &Book) -> Vec<PageLabel> {
-        crate::book::guarded_default(|| {
-            reading::labels_of(
-                book,
-                self.pages
-                    .iter()
-                    .map(|p| (p.chapter_index, p.char_start, p.char_end)),
-                |position| {
-                    let page = self.page_for_position(position)?;
-                    (self.pages[page].chapter_index == position.chapter_index).then_some(page)
-                },
-            )
-        })
+    ///
+    /// # Errors
+    ///
+    /// As [`Book::page_labels`].
+    pub fn page_labels(&self, book: &Book) -> crate::Result<Vec<PageLabel>> {
+        reading::labels_of(
+            book,
+            self.pages.iter().map(CachedPage::bounds),
+            |chapter, offset| self.moved_page_of(chapter, offset),
+        )
     }
 
     /// Serialise to the line-based cache format.
@@ -766,6 +991,13 @@ impl PaginationCache {
                 u8::from(p.has_text),
                 u8::from(p.vertical)
             ));
+        }
+        // 表の行を移した本だけに付く。無い本の記録は、この節を持たない。
+        if !self.moved.is_empty() {
+            out.push_str(&format!("moved {}\n", self.moved.len()));
+            for m in &self.moved {
+                out.push_str(&format!("{} {} {}\n", m.page, m.start, m.end));
+            }
         }
         out
     }
@@ -835,11 +1067,53 @@ impl PaginationCache {
                 vertical,
             });
         }
+        let mut moved = Vec::new();
+        if let Some(count) = lines.next().and_then(|l| l.strip_prefix("moved ")) {
+            let count: usize = count
+                .trim()
+                .parse()
+                .ok()
+                .ok_or_else(|| CacheError::Invalid("bad moved line".into()))?;
+            // 数は信じて確保せず、行を読むたびに足す。数だけの行は、足りない行で断る。
+            for _ in 0..count {
+                let line = lines
+                    .next()
+                    .ok_or_else(|| CacheError::Invalid("truncated".into()))?;
+                let mut parts = line.split_whitespace();
+                let mut next_usize = || -> Result<usize, CacheError> {
+                    parts
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| CacheError::Invalid("bad moved line".into()))
+                };
+                let page = next_usize()?;
+                let start = next_usize()?;
+                let end = next_usize()?;
+                // 章はページの順に並び、章の中の範囲は始まりの順で重ならない。
+                let after_last = page < pages.len()
+                    && moved.last().is_none_or(|m: &MovedText| {
+                        if pages[m.page].chapter_index == pages[page].chapter_index {
+                            m.end.get() <= start
+                        } else {
+                            m.page < page
+                        }
+                    });
+                if end < start || !after_last {
+                    return Err(CacheError::Invalid("bad moved line".into()));
+                }
+                moved.push(MovedText {
+                    page,
+                    start: CharOffset::new(start),
+                    end: CharOffset::new(end),
+                });
+            }
+        }
         Ok(Self::assemble(
             book_key,
             settings_key,
             environment_key,
             pages,
+            moved,
         ))
     }
 }
@@ -883,12 +1157,12 @@ impl PaginationCacheBuilder {
             (self.book_key, self.settings_key, self.environment_key),
         )?;
         let mut pages = self.pages;
-        for (chapter, spans) in pagination.chapter_spans() {
+        for (chapter, spans, moved) in pagination.chapter_spans() {
             if self.flow.binary_search(&chapter).is_err() {
                 return Err(CacheError::ChapterOutOfRange(chapter));
             }
             match self.chapters.get(&chapter) {
-                Some(added) if added[..] != *spans => {
+                Some(added) if added.pages[..] != *spans || added.moved != moved => {
                     return Err(CacheError::ChapterConflict(chapter));
                 }
                 Some(_) => {}
@@ -898,10 +1172,13 @@ impl PaginationCacheBuilder {
         if pages > MAX_CACHED_PAGES {
             return Err(CacheError::TooManyPages);
         }
-        for (chapter, spans) in pagination.chapter_spans() {
+        for (chapter, spans, moved) in pagination.chapter_spans() {
             self.chapters
                 .entry(chapter)
-                .or_insert_with(|| spans.to_vec());
+                .or_insert_with(|| ChapterSpans {
+                    pages: spans.to_vec(),
+                    moved,
+                });
         }
         self.pages = pages;
         Ok(())
@@ -921,20 +1198,27 @@ impl PaginationCacheBuilder {
         {
             return Err(CacheError::Incomplete);
         }
-        let pages = self
-            .chapters
-            .iter()
-            .flat_map(|(chapter, spans)| {
+        let mut pages = Vec::with_capacity(self.pages);
+        let mut moved = Vec::new();
+        for (chapter, spans) in &self.chapters {
+            let first = pages.len();
+            moved.extend(spans.moved.iter().map(|m| MovedText {
+                page: m.page + first,
+                ..*m
+            }));
+            pages.extend(
                 spans
+                    .pages
                     .iter()
-                    .map(move |span| CachedPage::new(*chapter, *span))
-            })
-            .collect();
+                    .map(|span| CachedPage::new(*chapter, *span)),
+            );
+        }
         Ok(PaginationCache::assemble(
             self.book_key,
             self.settings_key,
             self.environment_key,
             pages,
+            moved,
         ))
     }
 }
@@ -1166,9 +1450,13 @@ mod tests {
             assert_eq!(key(Some(tag)), key(None), "{tag:?}");
         }
         // A language other than Japanese, Korean and Chinese makes books without a language Latin books.
-        assert_ne!(key(Some("en-US")), key(None));
-        assert_eq!(key(Some("en-US")), key(Some("fr")));
+        assert_ne!(key(Some("fr")), key(None));
+        // Dictionaries are picked by the tag, so each of these languages has its own key.
+        assert_ne!(key(Some("fr")), key(Some("de")));
         assert_ne!(key(Some("en-US")), key(Some("ja")));
+        // English words are split with the English patterns, so English has its own key.
+        assert_eq!(key(Some("en-US")), key(Some("en")));
+        assert_ne!(key(Some("en-US")), key(Some("fr")));
     }
 
     /// The language of the book is in the key as the form it decides, read by the one function
@@ -1198,9 +1486,12 @@ mod tests {
         for tag in ["", "und"] {
             assert_eq!(key(Some(tag), &[]), none, "{tag:?}");
         }
-        // A language other than Japanese, Korean and Chinese: a Latin book, the same key for all of them.
-        assert_ne!(key(Some("en-US"), &[]), none);
-        assert_eq!(key(Some("en-US"), &[]), key(Some("fr"), &[]));
+        // A language other than Japanese, Korean and Chinese: a Latin book. Dictionaries are picked
+        // by the tag, so the key holds it.
+        assert_ne!(key(Some("fr"), &[]), none);
+        assert_ne!(key(Some("fr"), &[]), key(Some("de"), &[]));
+        assert_eq!(key(Some("en-US"), &[]), key(Some("en"), &[]));
+        assert_ne!(key(Some("en-US"), &[]), key(Some("fr"), &[]));
     }
 
     /// A `lang` inside a chapter changes how the chapter looks, and the chapter text is in the key of
@@ -1211,7 +1502,7 @@ mod tests {
             let mut book = BookParts::default();
             book.chapters.push(ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: xhtml.into(),
+                xhtml: xhtml.to_string().into(),
                 ..Default::default()
             });
             let book = book.into_book();
@@ -1329,13 +1620,14 @@ mod tests {
             title: "t".into(),
             chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
-                xhtml: "<html><body><p>本文</p></body></html>".into(),
+                xhtml: "<html><body><p>本文</p></body></html>".to_string().into(),
                 linear: true,
                 spine_index: 0,
                 idref: None,
                 semantic_types: Vec::new(),
                 continued: false,
                 itemref_id: None,
+                marks: Default::default(),
             }],
             ..BookParts::default()
         }
@@ -1345,15 +1637,24 @@ mod tests {
             width: 1200.0,
             height: 1600.0,
             content: crate::Rect::new(0.0, 0.0, 1200.0, 1600.0),
-            items: Vec::new(),
+            items: Vec::new().into(),
             links: Vec::new(),
             lines: Vec::new(),
+            ligatures: None,
+            groups: None,
+            spread_pages: Vec::new(),
+            text_layers: Vec::new(),
             chapter_index: 0,
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(2),
+            moved: Box::default(),
+            resume: None,
             vertical: true,
+            lines_reversed: false,
+            inline_reversed: false,
             background: None,
             lease: None,
+            user_fonts: None,
             flow_used: 0.0,
         }];
         let key = LayoutEnvironmentKey(0x0123_4567_89ab_cdef);
@@ -1377,10 +1678,10 @@ mod tests {
         assert!(PaginationCache::from_text("garbage").is_err());
     }
 
-    /// ページの区切りが変わる直しのたびに版を上げてきた。今の版（12）より前の記録は、読まずに断る。
+    /// ページの区切りが変わる直しのたびに版を上げてきた。今の版（13）より前の記録は、読まずに断る。
     #[test]
     fn a_cache_from_a_previous_version_is_not_reused() {
-        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
             let text = format!(
                 "hayate-pagination-cache {old}\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n"
             );
@@ -1389,13 +1690,13 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PaginationCache::FORMAT, 12);
+        assert_eq!(PaginationCache::FORMAT, 13);
     }
 
-    /// 版 12 で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。
+    /// 今の版で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。
     #[test]
-    fn a_saved_cache_of_version_twelve_is_read_and_written_back_as_it_is() {
-        let text = "hayate-pagination-cache 12\nbook 00000000000000aa\nsettings 00000000000000bb\nfonts 00000000000000cc\npages 2\n0 0 10 1 1\n1 10 10 0 1\n";
+    fn a_saved_cache_of_this_version_is_read_and_written_back_as_it_is() {
+        let text = "hayate-pagination-cache 13\nbook 00000000000000aa\nsettings 00000000000000bb\nfonts 00000000000000cc\npages 2\n0 0 10 1 1\n1 10 10 0 1\n";
         let cache = PaginationCache::from_text(text).unwrap();
         assert_eq!(cache.book_key, 0xaa);
         assert_eq!(cache.settings_key, 0xbb);
@@ -1404,15 +1705,15 @@ mod tests {
         assert_eq!(cache.to_text(), text);
     }
 
-    /// 版 12 の記録は、字体の鍵の行が無ければ読めない。
+    /// 今の版の記録は、字体の鍵の行が無ければ読めない。
     #[test]
     fn a_cache_without_the_fonts_line_is_invalid() {
-        let text = "hayate-pagination-cache 12\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
+        let text = "hayate-pagination-cache 13\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
         assert!(matches!(
             PaginationCache::from_text(text),
             Err(CacheError::Invalid(_))
         ));
-        let text = "hayate-pagination-cache 12\nbook 0000000000000000\nsettings 0000000000000000\nfonts zz\npages 0\n";
+        let text = "hayate-pagination-cache 13\nbook 0000000000000000\nsettings 0000000000000000\nfonts zz\npages 0\n";
         assert!(matches!(
             PaginationCache::from_text(text),
             Err(CacheError::Invalid(_))
@@ -1422,7 +1723,7 @@ mod tests {
     /// ページが章と位置の順に並んでいない記録も読め、頭から引いた答えになる。
     #[test]
     fn a_cache_whose_pages_are_not_in_order_is_searched_from_the_start() {
-        let text = "hayate-pagination-cache 12\nbook 0\nsettings 0\nfonts 0\npages 3\n1 0 10 1 0\n0 10 20 1 0\n0 0 10 1 0\n";
+        let text = "hayate-pagination-cache 13\nbook 0\nsettings 0\nfonts 0\npages 3\n1 0 10 1 0\n0 10 20 1 0\n0 0 10 1 0\n";
         let cache = PaginationCache::from_text(text).unwrap();
         let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
         assert_eq!(cache.page_for_position(at(0, 5)), Some(1));

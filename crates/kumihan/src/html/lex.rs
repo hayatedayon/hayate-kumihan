@@ -176,6 +176,9 @@ pub(crate) struct Lexer<'a> {
     tags: TagEnds,
     /// この位置から始まる CDATA の区画より後ろは、閉じる `]]>` が無い。
     no_cdata_close_from: Option<usize>,
+    no_instruction_close_from: Option<usize>,
+    /// この位置から始まる処理命令より後ろは、`>` も無い。
+    no_instruction_gt_from: Option<usize>,
 }
 
 impl<'a> Lexer<'a> {
@@ -186,6 +189,8 @@ impl<'a> Lexer<'a> {
             search_from: 0,
             tags: TagEnds::default(),
             no_cdata_close_from: None,
+            no_instruction_close_from: None,
+            no_instruction_gt_from: None,
         }
     }
 
@@ -232,6 +237,29 @@ impl<'a> Lexer<'a> {
         close.map(|i| CDATA_OPEN.len() + i + CDATA_CLOSE.len())
     }
 
+    /// `at` から始まる処理命令の長さ。`?>` で終わる。`?>` が後ろに無ければ、HTML の
+    /// 注釈と同じく最初の `>` で終わる。
+    fn instruction_len(&mut self, at: usize) -> Option<usize> {
+        let body = self.src[at..].strip_prefix("<?")?;
+        if self.no_instruction_close_from.is_none_or(|from| at < from) {
+            let close = body.find("?>");
+            scanned(close.unwrap_or(body.len()));
+            match close {
+                Some(i) => return Some(i + 4),
+                None => self.no_instruction_close_from = Some(at),
+            }
+        }
+        if self.no_instruction_gt_from.is_some_and(|from| at >= from) {
+            return None;
+        }
+        let close = body.find('>');
+        scanned(close.unwrap_or(body.len()));
+        if close.is_none() {
+            self.no_instruction_gt_from = Some(at);
+        }
+        close.map(|i| i + 3)
+    }
+
     /// `from` から始まる `script`・`style` の中身の終わり（閉じタグの `<`）。閉じた CDATA の区画の
     /// 中の閉じタグは数えない。閉じなければ、文字の終わり。
     fn raw_text_end(&mut self, from: usize, name: &str) -> usize {
@@ -260,12 +288,19 @@ impl<'a> Lexer<'a> {
                 (LexemeKind::Comment, Some(start + len))
             } else if let Some(len) = self.cdata_len(start) {
                 (LexemeKind::CdataSection, Some(start + len))
+            } else if let Some(len) = self.instruction_len(start) {
+                // 要素でも本文でもないので、注釈と同じに扱う。
+                (LexemeKind::Comment, Some(start + len))
             } else {
                 match tail.as_bytes().get(1) {
                     Some(&c) if c.is_ascii_alphabetic() || c == b'/' => {
                         (LexemeKind::Tag, self.tags.end(src, start))
                     }
-                    Some(b'!' | b'?') => (LexemeKind::Tag, tail.find('>').map(|i| start + i + 1)),
+                    Some(b'!' | b'?') => {
+                        let close = tail.find('>');
+                        scanned(close.unwrap_or(tail.len()));
+                        (LexemeKind::Tag, close.map(|i| start + i + 1))
+                    }
                     _ => {
                         self.search_from = start + 1;
                         continue;
@@ -321,6 +356,17 @@ pub(super) fn raw_text_element(tag: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_instruction_ends_at_its_question_mark() {
+        use LexemeKind::Comment;
+        assert_eq!(
+            lexemes("a<?pi x>y?>b"),
+            (vec![("a", Comment, "<?pi x>y?>")], "b")
+        );
+        // `?>` が無ければ、HTML の注釈と同じく最初の `>` まで。
+        assert_eq!(lexemes("a<?pi>b"), (vec![("a", Comment, "<?pi>")], "b"));
+    }
 
     /// (塊の前の字、塊の種類、塊) の並びと、後ろに残る字。
     fn lexemes(src: &str) -> (Vec<(&str, LexemeKind, &str)>, &str) {
@@ -451,6 +497,9 @@ mod tests {
             "<![CDATA[>",
             "<script><![CDATA[",
             "<a x=\"><!--",
+            "<?",
+            "<? ?",
+            "<?a>",
         ] {
             for tail in ["", ">", "\">", "'>"] {
                 for n in [500, 2_000] {

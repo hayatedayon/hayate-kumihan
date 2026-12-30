@@ -32,10 +32,12 @@ mod compare;
 mod glyphs;
 #[cfg(test)]
 mod invariant;
+mod items;
 #[cfg(test)]
 mod lines;
 mod synth;
 
+use items::{flat, Flat};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -43,13 +45,15 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use hayate_kumihan::display::{
-    BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn,
-    GlyphOrientation, GlyphPlacement, GlyphRole, Gradient, GradientKind, ImagePlacement, LinkArea,
-    LinkTarget, Page, RectPlacement, Shadow, Transform,
+    BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, GlyphOrientation,
+    GlyphRole, Gradient, GradientKind, ImagePlacement, LinkArea, LinkTarget, Page, RectView,
+    Shadow, Transform,
 };
-use hayate_kumihan::fixed_layout::fixed_layout_spreads;
+use hayate_kumihan::Glyph;
+use hayate_kumihan::Item;
 use hayate_kumihan::{
-    BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, ScrollMode, WritingMode,
+    Book, BookSession, Engine, FixedSpreadOptions, FontId, Fonts, LayoutSettings, NonLinear,
+    ScrollMode, Size, StrokeOrder, WritingMode,
 };
 
 /// 本の入った場所。環境変数で必ず渡す（道具の中に既定の場所は持たない）。
@@ -165,6 +169,7 @@ const FIXED_VIEWPORT: (f32, f32) = (1000.0, 1400.0);
 fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
     let engine = Engine::new();
     let book = hayate_kumihan::open(path).expect("本を開く");
+    LINK_BOOK.with(|links| *links.borrow_mut() = Some(book.clone()));
     let mut session = engine.session(book).expect("本を開く");
     let pages = layout_pages(&mut session, &verify_settings(), layout_kind())?;
     if font_names() {
@@ -193,7 +198,8 @@ pub(crate) fn layout_pages(
                 ScrollMode::Stacked
             };
             let mut pages = Vec::new();
-            for chapter in 0..session.book().chapters.len() {
+            let count = session.book().chapters().len();
+            for chapter in 0..count {
                 let laid = session
                     .layout_chapter_scroll(chapter, settings, mode)
                     .expect("スクロールで組む");
@@ -205,26 +211,28 @@ pub(crate) fn layout_pages(
         LayoutKind::Fixed => {
             let (w, h) = FIXED_VIEWPORT;
             let mut pages = Vec::new();
-            let spreads = fixed_layout_spreads(session.book(), w, h, true);
+            let spreads = session
+                .book()
+                .fixed_layout_spreads(Size::new(w, h), &FixedSpreadOptions::default());
             for spread in spreads {
                 let laid = session
-                    .fixed_layout_spread_page_typeset(&spread, w, h, settings)
+                    .fixed_layout_spread_page_typeset(&spread, Size::new(w, h), settings)
                     .expect("見開きを組む");
                 warnings.extend(laid.warnings);
                 pages.push(laid.page);
             }
-            for index in 0..session.book().fixed_layout_pages.len() {
+            for index in 0..session.book().fixed_layout_pages().len() {
                 let laid = session
-                    .fixed_layout_single_page_typeset(index, w, h, settings)
+                    .fixed_layout_single_page_typeset(index, Size::new(w, h), settings)
                     .expect("1 ページを組む");
-                if let Some(laid) = laid {
-                    warnings.extend(laid.warnings);
-                    pages.push(laid.page);
-                }
+                warnings.extend(laid.warnings);
+                pages.push(laid.page);
             }
             pages
         }
     };
+    // 合成の本には、テスト用の字体に無い字がある。ページは代わりの字も含めて照らす。
+    warnings.retain(|w| w.kind != hayate_kumihan::LayoutWarningKind::GlyphsMissing);
     if warnings.is_empty() {
         Ok(pages)
     } else {
@@ -258,6 +266,11 @@ thread_local! {
     /// このスレッドだけ、字体の名前で書く（`--font-names` と同じ）。リポジトリの基準が使う。
     /// テストは並んで動くので、スレッドごとに持つ。
     pub(crate) static FORCE_FONT_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// リンクの行き先の位置を引くための、直近に組んだ本。
+    pub(crate) static LINK_BOOK: RefCell<Option<Book>> = const { RefCell::new(None) };
 }
 
 thread_local! {
@@ -564,8 +577,9 @@ fn write_gradient<W: Write>(bw: &mut BinWriter<W>, g: &Gradient) {
 fn write_decoded_image<W: Write>(bw: &mut BinWriter<W>, img: &DecodedImage) {
     bw.u32(img.width());
     bw.u32(img.height());
-    bw.u64(img.rgba().len() as u64);
-    bw.u64(fnv1a_64(img.rgba()));
+    let rgba = img.to_rgba();
+    bw.u64(rgba.len() as u64);
+    bw.u64(fnv1a_64(&rgba));
 }
 
 fn effects_are_empty(e: &DisplayEffects) -> bool {
@@ -578,6 +592,7 @@ fn effects_are_empty(e: &DisplayEffects) -> bool {
         && e.gradient.is_none()
         && e.blend_mode.is_none()
         && e.backdrop_filter.is_empty()
+        && e.stroke.is_none()
 }
 
 fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: &DisplayEffects) {
@@ -634,9 +649,21 @@ fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: &DisplayEffects) {
     for f in &e.backdrop_filter {
         write_filter(bw, f);
     }
+    // 線の無い字の記録は変えないので、線がある時だけ書き足す。
+    // 後で足す欄と読み違えないように、印を先に書く。
+    if let Some(stroke) = e.stroke {
+        bw.u8(1);
+        bw.f32(stroke.width);
+        bw.rgba(stroke.color);
+        bw.u8(match stroke.order {
+            StrokeOrder::AboveFill => 0,
+            StrokeOrder::BelowFill => 1,
+            _ => panic!("unknown variant"),
+        });
+    }
 }
 
-fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
+fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: Glyph<'_>) {
     let cell = g.cell();
     let range = g.text_range();
     if font_names() {
@@ -658,11 +685,18 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
     bw.u16(g.weight().0);
     // 字の数も位置の差。空白をたたんだ字形は、ソースの空白の数だけ長くなる。
     bw.u16(position(range.end().get() - range.start().get()) as u16);
-    bw.bool(g.orientation() == GlyphOrientation::Sideways);
+    // 縦組みの横倒しまでは真偽の値と同じバイトになる。
+    bw.u8(match g.orientation() {
+        GlyphOrientation::Upright => 0,
+        GlyphOrientation::Sideways => 1,
+        GlyphOrientation::TurnedRight => 2,
+        GlyphOrientation::TurnedLeft => 3,
+        _ => u8::MAX,
+    });
     bw.bool(g.role() == GlyphRole::Annotation);
 }
 
-fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement) {
+fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: RectView<'_>) {
     let rect = r.rect();
     bw.f32(rect.x);
     bw.f32(rect.y);
@@ -719,11 +753,18 @@ fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
         LinkTarget::Internal {
             href,
             chapter_index,
-            char_offset,
+            ..
         } => {
+            let at = LINK_BOOK.with(|book| {
+                book.borrow()
+                    .as_ref()
+                    .expect("リンクのある本は LINK_BOOK に置く")
+                    .link_position(l.target())
+                    .expect("リンクの行き先を引く")
+            });
             bw.str(href);
             bw.opt_usize(Some(*chapter_index));
-            bw.opt_usize(char_offset.map(|c| position(c.get())));
+            bw.opt_usize(at.map(|at| position(at.position.char_offset.get())));
         }
         LinkTarget::External { href } => {
             bw.str(href);
@@ -735,7 +776,7 @@ fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
 }
 
 pub(crate) fn encode_page(page: &Page) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(page.items().len() * 64 + 64);
+    let mut buf = Vec::with_capacity(flat(page).len() * 64 + 64);
     let mut bw = BinWriter { w: &mut buf };
     bw.f32(page.width());
     bw.f32(page.height());
@@ -755,33 +796,59 @@ pub(crate) fn encode_page(page: &Page) -> Vec<u8> {
     for l in page.links() {
         write_link(&mut bw, l);
     }
-    bw.u64(page.items().len() as u64);
-    for item in page.items() {
-        write_item(&mut bw, item);
+    bw.u64(flat(page).len() as u64);
+    for item in flat(page) {
+        write_item(&mut bw, &item);
     }
+    write_layers(&mut bw, page);
     buf
 }
 
-fn write_item<W: Write>(bw: &mut BinWriter<W>, item: &DisplayItem) {
+/// まとまりの開きと閉じを、前にある項目の数と一緒に書く。まとまりの無いページでは何も足さない。
+fn write_layers<W: Write>(bw: &mut BinWriter<W>, page: &Page) {
+    let mut before = 0u64;
+    for item in page.items() {
+        match item {
+            Item::Glyphs(run) => before += run.glyphs().len() as u64,
+            Item::PushLayer(layer) => {
+                bw.u8(4);
+                bw.u64(before);
+                let (frame, bounds) = (layer.frame(), layer.bounds());
+                for rect in [frame, bounds] {
+                    for value in [rect.x, rect.y, rect.width, rect.height] {
+                        bw.f32(value);
+                    }
+                }
+                bw.bytes(format!("{:?} {:?}", layer.transform(), layer.effects()).as_bytes());
+            }
+            Item::PopLayer => {
+                bw.u8(5);
+                bw.u64(before);
+            }
+            _ => before += 1,
+        }
+    }
+}
+
+fn write_item<W: Write>(bw: &mut BinWriter<W>, item: &Flat<'_>) {
     match item {
-        DisplayItem::Glyph(g) => {
+        Flat::Glyph(g) => {
             bw.u8(1);
-            write_glyph(bw, g);
+            write_glyph(bw, *g);
         }
-        DisplayItem::Rect(r) => {
+        Flat::Rect(r) => {
             bw.u8(2);
-            write_rect(bw, r);
+            write_rect(bw, *r);
         }
-        DisplayItem::Image(img) => {
+        Flat::Image(img) => {
             bw.u8(3);
             write_image(bw, img);
         }
-        _ => panic!("unknown variant"),
     }
 }
 
 /// 表示項目 1 つぶんの正準のバイト列（`encode_page` が項目ごとに書くものと同じ）。
-pub(crate) fn encode_item(item: &DisplayItem) -> Vec<u8> {
+pub(crate) fn encode_item(item: &Flat<'_>) -> Vec<u8> {
     let mut buf = Vec::new();
     write_item(&mut BinWriter { w: &mut buf }, item);
     buf
@@ -816,7 +883,7 @@ fn snapshot_all(out_dir: &Path) {
         let name = file_name(path);
         let (_engine, pages) = layout_book(path).unwrap_or_else(|e| panic!("{name}: {e}"));
         write_book_snapshot(&out_dir.join(format!("{name}.snap")), &pages);
-        let total_items: usize = pages.iter().map(|p| p.items().len()).sum();
+        let total_items: usize = pages.iter().map(|p| flat(p).len()).sum();
         let total_links: usize = pages.iter().map(|p| p.links().len()).sum();
         let mut all_hash: u64 = 0xcbf29ce484222325;
         for p in &pages {
@@ -873,7 +940,7 @@ fn compare_all(base_dir: &Path) -> bool {
                     page.range().chapter_index(),
                     exp_buf.len(),
                     got_buf.len(),
-                    page.items().len(),
+                    flat(page).len(),
                     page.range().range().start(),
                     page.range().range().end()
                 );
@@ -889,7 +956,7 @@ fn compare_all(base_dir: &Path) -> bool {
             }
         }
         total_pages += pages.len();
-        let items: usize = pages.iter().map(|p| p.items().len()).sum();
+        let items: usize = pages.iter().map(|p| flat(p).len()).sum();
         total_items += items;
         if !book_diff {
             println!(
@@ -917,10 +984,10 @@ fn pagesum(out: &Path) {
         for (i, p) in pages.iter().enumerate() {
             let h = fnv1a_64(&encode_page(p));
             let (mut glyphs, mut rotated) = (0usize, 0usize);
-            for it in p.items() {
-                if let DisplayItem::Glyph(g) = it {
+            for it in flat(p) {
+                if let Flat::Glyph(g) = it {
                     glyphs += 1;
-                    if g.orientation() == GlyphOrientation::Sideways {
+                    if g.orientation() != GlyphOrientation::Upright {
                         rotated += 1;
                     }
                 }
@@ -933,7 +1000,7 @@ fn pagesum(out: &Path) {
                 p.range().chapter_index(),
                 p.range().range().start(),
                 p.range().range().end(),
-                p.items().len(),
+                flat(p).len(),
                 h,
                 glyphs,
                 rotated
@@ -965,11 +1032,11 @@ fn pagedetail(book_name: &str, keys: &str, out: &Path) {
             p.range().chapter_index(),
             p.range().range().start(),
             p.range().range().end(),
-            p.items().len()
+            flat(p).len()
         )
         .unwrap();
-        for it in p.items() {
-            if let DisplayItem::Glyph(g) = it {
+        for it in flat(p) {
+            if let Flat::Glyph(g) = it {
                 writeln!(
                     w,
                     "G {:?} off={} x={:.2} y={:.2} cw={:.2} ch={:.2} fs={:.2} rot={} ann={}",
@@ -980,7 +1047,7 @@ fn pagedetail(book_name: &str, keys: &str, out: &Path) {
                     g.cell().width,
                     g.cell().height,
                     g.font_size(),
-                    g.orientation() == GlyphOrientation::Sideways,
+                    g.orientation() != GlyphOrientation::Upright,
                     g.role() == GlyphRole::Annotation
                 )
                 .unwrap();
@@ -1004,10 +1071,9 @@ fn pixsum(out: &Path) {
                 )
                 .expect("描く")
                 .into_pixmap();
-            let rotated = p
-                .items()
-                .iter()
-                .filter(|it| matches!(it, DisplayItem::Glyph(g) if g.orientation() == GlyphOrientation::Sideways))
+            let rotated = flat(p)
+                .into_iter()
+                .filter(|it| matches!(it, Flat::Glyph(g) if g.orientation() != GlyphOrientation::Upright))
                 .count();
             writeln!(
                 w,
@@ -1341,22 +1407,21 @@ mod tests {
         let font = engine.load_user_font_bytes(TEST_FONT).expect("字体を読む");
         let book = hayate_kumihan::open(&file).expect("本を開く");
         fs::remove_dir_all(&dir).unwrap();
-        assert!(book.fixed_layout);
-        assert_eq!(book.fixed_layout_pages.len(), 3);
+        assert!(book.is_fixed_layout());
+        assert_eq!(book.fixed_layout_pages().len(), 3);
         let mut settings = verify_settings();
         settings.font_family = font.families[0].clone();
         let page = engine
             .session(book)
             .expect("本を開く")
-            .fixed_layout_single_page_typeset(1, 1000.0, 1400.0, &settings)
+            .fixed_layout_single_page_typeset(1, Size::new(1000.0, 1400.0), &settings)
             .expect("組む")
-            .expect("ページがある")
             .page;
         // 文書の中では、うしろ（-1）・前（3）・間（1）・手前（2）の順に書いてある。
         let position = |rgb: [u8; 3]| {
-            page.items()
-                .iter()
-                .position(|item| matches!(item, DisplayItem::Rect(r) if [r.color().r, r.color().g, r.color().b] == rgb))
+            flat(&page)
+                .into_iter()
+                .position(|item| matches!(item, Flat::Rect(r) if [r.color().r, r.color().g, r.color().b] == rgb))
                 .expect("箱がある")
         };
         let (back, between, front, top) = (

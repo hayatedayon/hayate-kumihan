@@ -5,13 +5,15 @@
 //! (a `Default`, a `new` or another constructor), and a `match` on an enum
 //! must compile with a wildcard arm.
 
+mod items;
 use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
-    Book, BookPosition, BookSession, Chapter, ChapterRange, CharOffset, Color, DisplayItem, Engine,
+    Book, BookBuilder, BookPosition, BookSession, ChapterRange, CharOffset, Color, Engine,
     EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle,
-    Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, TextRange,
-    Utf16Offset,
+    Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, Size,
+    TextRange,
 };
+use items::{flat, Flat};
 
 #[test]
 fn input_types_are_built_from_default_and_assignment() {
@@ -37,19 +39,19 @@ fn input_types_are_built_from_default_and_assignment() {
 
 #[test]
 fn output_types_a_test_needs_to_build_have_a_way() {
-    let page = Page::new(600.0, 800.0).with_range(ChapterRange::new(
+    let page = Page::new((600.0, 800.0)).with_range(ChapterRange::new(
         2,
         TextRange::new(CharOffset::new(0), CharOffset::new(3)),
     ));
     assert_eq!(page.range().chapter_index(), 2);
-    assert!(page.items().is_empty());
+    assert!(flat(&page).is_empty());
 
-    let mut book = Book::default();
-    book.title = "t".to_string();
-    let mut chapter = Chapter::default();
-    chapter.xhtml = "<p>x</p>".to_string();
-    book.chapters.push(chapter);
-    assert_eq!(book.chapters.len(), 1);
+    let book = BookBuilder::new()
+        .title("t")
+        .chapter_html("c.xhtml", "<p>x</p>")
+        .build()
+        .unwrap();
+    assert_eq!(book.chapters().len(), 1);
 }
 
 fn describe_kind(kind: ErrorKind) -> &'static str {
@@ -60,10 +62,10 @@ fn describe_kind(kind: ErrorKind) -> &'static str {
     }
 }
 
-fn describe_item(item: &DisplayItem) -> &'static str {
+fn describe_item(item: Flat<'_>) -> &'static str {
     match item {
-        DisplayItem::Glyph(_) => "glyph",
-        DisplayItem::Rect(_) => "rect",
+        Flat::Glyph(_) => "glyph",
+        Flat::Rect(_) => "rect",
         _ => "something else",
     }
 }
@@ -73,8 +75,8 @@ fn an_enum_match_needs_a_wildcard_arm() {
     let error: Error = std::io::Error::from(std::io::ErrorKind::NotFound).into();
     assert_eq!(describe_kind(error.kind()), "io");
     assert_eq!(describe_kind(ErrorKind::NoFonts), "something else");
-    let page = Page::new(1.0, 1.0);
-    assert!(page.items().iter().map(describe_item).next().is_none());
+    let page = Page::new((1.0, 1.0));
+    assert!(flat(&page).into_iter().map(describe_item).next().is_none());
 }
 
 #[test]
@@ -88,7 +90,7 @@ fn the_main_types_are_send_and_sync() {
     assert::<PageLayout>();
     assert::<Book>();
     assert::<Page>();
-    assert::<DisplayItem>();
+    assert::<Flat<'_>>();
     assert::<ImageHandle>();
     assert::<LayoutSettings>();
     assert::<LayoutWarning>();
@@ -99,7 +101,6 @@ fn the_main_types_are_send_and_sync() {
     assert::<Format>();
     assert::<BookPosition>();
     assert::<CharOffset>();
-    assert::<Utf16Offset>();
     assert::<TextRange>();
     assert::<ChapterRange>();
     assert::<hayate_kumihan::reading::ReadingProgress>();
@@ -109,11 +110,12 @@ fn the_main_types_are_send_and_sync() {
     assert::<hayate_kumihan::SearchHit>();
     assert::<hayate_kumihan::assist::RubyReading>();
     assert::<hayate_kumihan::assist::A11yNode>();
+    assert::<hayate_kumihan::assist::A11yTree>();
     assert::<hayate_kumihan::assist::DictionaryLookup>();
     assert::<hayate_kumihan::reading::DictionaryContext>();
     assert::<hayate_kumihan::contents::BookLink>();
     assert::<hayate_kumihan::contents::ChapterImage>();
-    assert::<hayate_kumihan::media_overlay::OverlayPosition>();
+    assert::<hayate_kumihan::OverlayClip>();
     assert::<hayate_kumihan::notes::Footnote>();
     assert::<hayate_kumihan::notes::NoteReference>();
     assert::<hayate_kumihan::GlyphImage>();
@@ -140,11 +142,10 @@ fn an_engine_without_system_fonts_has_no_fonts_until_one_is_loaded() {
         .system_fonts(false)
         .max_layout_threads(1)
         .build();
-    let mut book = Book::default();
-    let mut chapter = Chapter::default();
-    chapter.xhtml = "<p>text</p>".to_string();
-    chapter.linear = true;
-    book.chapters.push(chapter);
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<p>text</p>")
+        .build()
+        .unwrap();
     let error = engine
         .session(book.clone())
         .unwrap()
@@ -187,17 +188,19 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
     let mut settings = LayoutSettings::default();
     settings.font_family = loaded.families[0].clone();
 
-    let mut book = Book::default();
-    let mut chapter = Chapter::default();
-    chapter.xhtml = "<p>text</p>".to_string();
-    chapter.linear = true;
-    book.chapters.push(chapter);
+    let book = BookBuilder::new()
+        .chapter_html("c.xhtml", "<p>text</p>")
+        .build()
+        .unwrap();
     let shared = Arc::new(book);
 
     let mut owned = engine.session(shared.as_ref().clone()).unwrap();
     let mut session = engine.session(Arc::clone(&shared)).unwrap();
-    assert!(Arc::ptr_eq(session.book(), &shared));
-    assert_eq!(owned.book().chapters.len(), 1);
+    assert!(std::ptr::eq(
+        session.book().chapter(0).unwrap().href(),
+        shared.chapter(0).unwrap().href()
+    ));
+    assert_eq!(owned.book().chapters().len(), 1);
 
     let whole = session.layout(&settings).unwrap();
     assert!(!whole.pages.is_empty());
@@ -209,17 +212,17 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
         .unwrap();
     assert!(scroll.page.has_text());
     assert!(scroll.warnings.is_empty());
-    // A page that does not exist is `None`, not an error.
-    let missing = session
-        .fixed_layout_single_page_typeset(0, 1000.0, 1400.0, &settings)
-        .unwrap();
-    assert!(missing.is_none());
+    // A page that does not exist is refused.
+    let missing = session.fixed_layout_single_page_typeset(0, Size::new(1000.0, 1400.0), &settings);
+    assert_eq!(
+        missing.err().map(|error| error.kind()),
+        Some(hayate_kumihan::ErrorKind::InvalidInput)
+    );
     // The fonts of the session draw its pages.
-    let glyph = chapter.pages[0]
-        .items()
-        .iter()
+    let glyph = flat(&chapter.pages[0])
+        .into_iter()
         .find_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g),
+            Flat::Glyph(g) => Some(g),
             _ => None,
         })
         .expect("a glyph");

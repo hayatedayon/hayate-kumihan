@@ -2,6 +2,8 @@
 //! 入力はテストの中で小さく作る。落ちる・止まる・メモリを使い果たす問題が、
 //! 直ったあとに戻らないことを確かめる。
 #![cfg(feature = "epub")]
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::*;
@@ -103,7 +105,7 @@ fn pdf_outline_that_points_at_itself_finishes_quickly() {
             &small_settings(),
         );
         let book = book.expect("開ける");
-        assert!(book.toc.len() <= 2, "{}", book.toc.len());
+        assert!(book.toc().len() <= 2, "{}", book.toc().len());
         assert!(
             started.elapsed().as_secs() < 20,
             "{n}: {:?}",
@@ -204,8 +206,8 @@ fn large_raster_images_are_laid_out_without_their_pixels() {
     assert!(errors.is_empty(), "{errors:?}");
     let drawn = pages
         .iter()
-        .flat_map(|p| p.items())
-        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .flat_map(flat)
+        .filter(|i| matches!(i, Flat::Image(_)))
         .count();
     assert_eq!(drawn, count);
 }
@@ -240,8 +242,8 @@ fn ordinary_images_are_all_drawn() {
     assert!(book.is_ok());
     let drawn = pages
         .iter()
-        .flat_map(|p| p.items())
-        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .flat_map(flat)
+        .filter(|i| matches!(i, Flat::Image(_)))
         .count();
     assert_eq!(drawn, 12);
 }
@@ -276,8 +278,8 @@ fn drawn_svgs(tag: &str, svg: &str) -> (usize, std::time::Duration) {
     assert!(errors.is_empty(), "{tag}: {errors:?}");
     let drawn = pages
         .iter()
-        .flat_map(|p| p.items())
-        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .flat_map(flat)
+        .filter(|i| matches!(i, Flat::Image(_)))
         .count();
     (drawn, elapsed)
 }
@@ -350,6 +352,7 @@ fn svg_with_filters_costing_too_much_is_not_drawn() {
     assert_eq!(drawn_svgs("svg-morph", &morph).0, 0);
 }
 
+#[cfg(feature = "svg")]
 #[test]
 fn svg_with_a_huge_text_is_placed_without_the_text() {
     let svg = format!(
@@ -433,7 +436,7 @@ fn timed_layout(
     let engine = Engine::new();
     let started = scaling::Stopwatch::start();
     let book = hayate_kumihan::open(&file.0).unwrap_or_else(|e| panic!("{tag}: {e}"));
-    let chapters = book.chapters.len();
+    let chapters = book.chapters().len();
     let layout = engine
         .session(book)
         .and_then(|mut session| session.layout_chapter(0, settings))
@@ -462,10 +465,12 @@ fn a_table_with_many_rows_is_laid_out_in_reasonable_time() {
             settings
         }),
     ] {
-        scaling::assert_not_quadratic(&format!("表の行数（{writing}）"), 8_000, |rows| {
+        // セルは空にする。1 行の組版が軽いほど、行ごとに全部のセルを調べ直す 2 乗の部分が、
+        // 小さい表でも時間に出る。
+        scaling::assert_not_quadratic(&format!("表の行数（{writing}）"), 2_000, |rows| {
             let body = format!(
                 "<table>{}</table>",
-                "<tr><td>x</td><td>y</td></tr>".repeat(rows)
+                "<tr><td></td><td></td></tr>".repeat(rows)
             );
             timed_layout("many-rows", &body, "", &settings)
         });

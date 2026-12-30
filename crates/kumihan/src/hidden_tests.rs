@@ -1,18 +1,19 @@
 //! `display: none`・`visibility: hidden`・`hidden` 属性で隠した所の組みのテスト。
 
-use crate::book::{Book, Chapter};
-use crate::display::{DisplayItem, LinkTarget, Page};
+use crate::book::Inner;
+use crate::book::{Book, ChapterPart};
+use crate::display::{DisplayItem, Page};
 use crate::location::{BookPosition, CharOffset};
-use crate::{Engine, LayoutSettings};
+use crate::{Engine, HitVisibility, LayoutSettings, SearchOptions, SpeechOptions};
 
 fn book(css: &str, bodies: &[&str]) -> Book {
-    let mut book = Book {
+    let mut book = Inner {
         chapters: bodies
             .iter()
             .enumerate()
-            .map(|(i, body)| Chapter {
+            .map(|(i, body)| ChapterPart {
                 href: format!("c{i}.xhtml"),
-                xhtml: format!("<html><body>{body}</body></html>"),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
                 linear: true,
                 spine_index: i,
                 ..Default::default()
@@ -20,7 +21,8 @@ fn book(css: &str, bodies: &[&str]) -> Book {
             .collect(),
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     book.images.insert("i.png".into(), tiny_png(40, 40).into());
     book
 }
@@ -150,26 +152,28 @@ fn a_link_into_a_hidden_place_leads_to_what_follows_it() {
         font_size: 20.0,
         ..LayoutSettings::default()
     };
-    let pages = Engine::new()
-        .session(book(
-            ".n { display: none } .b { page-break-before: always }",
-            &["<p><a href=\"#t\">go</a></p>\
+    let linked = book(
+        ".n { display: none } .b { page-break-before: always }",
+        &["<p><a href=\"#t\">go</a></p>\
                <p class=\"b\">one</p>\
                <div class=\"n\"><p id=\"t\">secret</p></div>\
                <p class=\"b\">two</p>"],
-        ))
+    );
+    let pages = Engine::new()
+        .session(linked.clone())
         .unwrap()
         .layout(&settings)
         .unwrap()
         .pages;
-    let LinkTarget::Internal {
+    let BookPosition {
         chapter_index,
-        char_offset: Some(offset),
+        char_offset: offset,
         ..
-    } = pages[0].links[0].target
-    else {
-        panic!("{:?}", pages[0].links);
-    };
+    } = linked
+        .link_position(&pages[0].links[0].target)
+        .unwrap()
+        .unwrap_or_else(|| panic!("{:?}", pages[0].links))
+        .position;
     let page = BookPosition::new(chapter_index, offset)
         .page_in(&pages)
         .unwrap();
@@ -247,7 +251,9 @@ fn a_chapter_with_a_hidden_body_leaves_the_others_readable() {
         ..LayoutSettings::default()
     };
     let mut hidden = book("", &["<p>ab</p>", "<p>cd</p>", "<p>ef</p>"]);
-    hidden.chapters[1].xhtml = "<html><body style=\"display: none\"><p>cd</p></body></html>".into();
+    hidden.chapters[1].xhtml = "<html><body style=\"display: none\"><p>cd</p></body></html>"
+        .to_string()
+        .into();
     let layout = Engine::new()
         .session(hidden)
         .unwrap()
@@ -367,4 +373,92 @@ fn spaces_around_a_hidden_break_keep_words_apart() {
         assert_eq!(words(body), "ab cd", "{body}");
     }
     assert_eq!(words("<p>ab<br class=\"x\"/>cd</p>"), "abcd");
+}
+
+/// `content-visibility: hidden` の要素は、中身の無い要素と同じに組む。中の指定では戻らない。
+#[test]
+fn skipped_contents_are_not_laid_out() {
+    for css in [
+        ".w { content-visibility: hidden }",
+        ".w { content-visibility: hidden } \
+         .w * { content-visibility: visible; visibility: visible; display: block }",
+        ".w { CONTENT-VISIBILITY: HIDDEN } .w::before { content: \"z\" }",
+    ] {
+        let skipped = pages(css, BOXED);
+        assert_eq!(text(&skipped), "ef", "{css}");
+        assert_eq!(painted(&skipped), (0, 0), "{css}");
+    }
+    for css in [
+        ".w { content-visibility: visible }",
+        ".w { content-visibility: auto }",
+    ] {
+        assert_eq!(text(&pages(css, BOXED)), "abcdef", "{css}");
+    }
+    // 自分の字、`br`、一覧の印、擬似要素も中身。
+    let body = "<ul><li class=\"w\">a<br/>b</li></ul><p>c</p>";
+    let skipped = pages(
+        ".w { content-visibility: hidden } .w::after { content: \"z\" }",
+        body,
+    );
+    assert_eq!(text(&skipped), "c");
+}
+
+/// 箱の大きさを中身から切り離せない行内の要素には効かない。置き換える要素と行内の箱には効く。
+#[test]
+fn skipping_does_not_apply_to_inline_boxes() {
+    let body = "<p>a<span class=\"w\">b<img src=\"i.png\"/></span>c</p>";
+    let hidden = ".w { content-visibility: hidden }";
+    assert_eq!(text(&pages(hidden, body)), "abc");
+    assert_eq!(painted(&pages(hidden, body)).1, 1);
+    for display in ["inline-block", "block"] {
+        let css = format!(".w {{ display: {display}; content-visibility: hidden }}");
+        assert_eq!(text(&pages(&css, body)), "ac", "{display}");
+        assert_eq!(painted(&pages(&css, body)).1, 0, "{display}");
+    }
+    let image = pages(hidden, "<p>a<img class=\"w\" src=\"i.png\"/>b</p>");
+    assert_eq!(painted(&image).1, 0);
+}
+
+/// 表のセルは、中身を飛ばしても列の場所を持つ。
+#[test]
+fn a_cell_with_skipped_contents_keeps_its_column() {
+    let body =
+        "<table><tr><td class=\"w\">p</td><td>q</td></tr><tr><td>a</td><td>b</td></tr></table>";
+    let shown = glyphs(&pages(".w { content-visibility: hidden }", body));
+    let left_of = |ch: char| shown.iter().find(|g| g.0 == ch).map(|g| g.2);
+    assert_eq!(left_of('p'), None);
+    assert_eq!(left_of('q'), left_of('b'));
+    assert!(left_of('q') > left_of('a'));
+}
+
+/// 検索と読み上げも、飛ばした中身を隠れた字にする。字の位置は変わらない。
+#[test]
+fn skipped_contents_are_hidden_from_search_and_speech() {
+    let settings = LayoutSettings::default();
+    let mut session = Engine::new()
+        .session(book(
+            ".w { content-visibility: hidden }",
+            &["<p>ねこ。</p><div class=\"w\"><p>ねこ。</p></div><p class=\"w\">ねこ。</p><p>ねこ。</p>"],
+        ))
+        .unwrap();
+    let options = SearchOptions::default();
+    let all = session.search("ねこ", &settings, &options).unwrap().hits;
+    let seen: Vec<_> = all.iter().map(|hit| hit.visibility).collect();
+    assert_eq!(
+        seen,
+        [
+            HitVisibility::Visible,
+            HitVisibility::Hidden,
+            HitVisibility::Hidden,
+            HitVisibility::Visible,
+        ]
+    );
+    let spoken: String = session
+        .speech_segments(0, &settings, &SpeechOptions::default())
+        .unwrap()
+        .segments
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect();
+    assert_eq!(spoken.matches("ねこ").count(), 2);
 }

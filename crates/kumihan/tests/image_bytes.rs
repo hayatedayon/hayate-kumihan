@@ -1,10 +1,14 @@
 //! The file behind an image handle, and pixels shrunk to a size.
 
+#[cfg(feature = "svg")]
+mod items;
 use hayate_kumihan::display::{DecodedImage, ImageHandle};
 use hayate_kumihan::ErrorKind;
 #[cfg(feature = "svg")]
-use hayate_kumihan::{Book, Chapter, DisplayItem, Engine, LayoutSettings};
+use hayate_kumihan::{BookBuilder, Engine, LayoutSettings};
 use image::{ImageEncoder, Rgb, RgbImage};
+#[cfg(feature = "svg")]
+use items::{flat, Flat};
 
 fn png(width: u32, height: u32) -> Vec<u8> {
     let picture = RgbImage::from_pixel(width, height, Rgb([200, 100, 50]));
@@ -34,15 +38,12 @@ fn turned_jpeg() -> Vec<u8> {
 /// holds `files`.
 #[cfg(feature = "svg")]
 fn placed(files: &[(&str, &[u8])], body: &str) -> Vec<ImageHandle> {
-    let mut book = Book::default();
+    let xhtml = format!("<html><body>{body}</body></html>");
+    let mut book = BookBuilder::new().chapter_html("OEBPS/chap1.xhtml", xhtml);
     for (name, bytes) in files {
-        book.insert_image(format!("OEBPS/{name}"), bytes.to_vec());
+        book = book.image(format!("OEBPS/{name}"), bytes.to_vec());
     }
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = book.build().unwrap();
     let pages = Engine::new()
         .session(book)
         .unwrap()
@@ -51,9 +52,9 @@ fn placed(files: &[(&str, &[u8])], body: &str) -> Vec<ImageHandle> {
         .pages;
     pages
         .iter()
-        .flat_map(|page| page.items())
+        .flat_map(flat)
         .filter_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.image().clone()),
+            Flat::Image(image) => Some(image.image().clone()),
             _ => None,
         })
         .collect()
@@ -72,17 +73,17 @@ fn a_raster_image_gives_its_file_and_shrinks_with_its_ratio() {
     assert_eq!(encoded.media_type, "image/png");
     assert_eq!(encoded.exif_orientation, 1);
 
-    let small = image.decode_scaled(10, 10).unwrap();
+    let small = image.decode_scaled((10, 10)).unwrap();
     assert_eq!(size(&small), (10, 5));
-    assert_eq!(&small.rgba()[..4], [200, 100, 50, 255]);
-    assert_eq!(size(&image.decode_scaled(100, 4).unwrap()), (8, 4));
+    assert_eq!(&small.to_rgba()[..4], [200, 100, 50, 255]);
+    assert_eq!(size(&image.decode_scaled((100, 4)).unwrap()), (8, 4));
     // An image that fits is not enlarged, and a side never goes to 0.
-    assert_eq!(size(&image.decode_scaled(100, 100).unwrap()), (40, 20));
-    assert_eq!(size(&image.decode_scaled(1, 100).unwrap()), (1, 1));
+    assert_eq!(size(&image.decode_scaled((100, 100)).unwrap()), (40, 20));
+    assert_eq!(size(&image.decode_scaled((1, 100)).unwrap()), (1, 1));
     for (width, height) in [(0, 5), (5, 0)] {
-        let error = image.decode_scaled(width, height).unwrap_err();
+        let error = image.decode_scaled((width, height)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        let error = image.decode_at(width, height).unwrap_err();
+        let error = image.decode_at((width, height)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }
@@ -94,7 +95,7 @@ fn a_turned_file_says_how_it_is_turned() {
     let encoded = image.encoded().unwrap().unwrap();
     assert_eq!(encoded.media_type, "image/jpeg");
     assert_eq!(encoded.exif_orientation, 6);
-    assert_eq!(size(&image.decode_scaled(4, 4).unwrap()), (2, 4));
+    assert_eq!(size(&image.decode_scaled((4, 4)).unwrap()), (2, 4));
 }
 
 #[test]
@@ -103,9 +104,9 @@ fn a_handle_made_from_pixels_has_no_file_but_shrinks() {
     let pixels = DecodedImage::new(4, 4, [60, 40, 20, 128].repeat(16)).unwrap();
     let image = ImageHandle::from_decoded(pixels);
     assert!(image.encoded().unwrap().is_none());
-    let small = image.decode_scaled(2, 2).unwrap();
+    let small = image.decode_scaled((2, 2)).unwrap();
     assert_eq!(size(&small), (2, 2));
-    assert_eq!(&small.rgba()[..4], [60, 40, 20, 128]);
+    assert_eq!(&small.to_rgba()[..4], [60, 40, 20, 128]);
 }
 
 #[cfg(feature = "svg")]
@@ -122,9 +123,9 @@ fn an_svg_gives_its_text_and_is_drawn_at_the_smaller_size() {
     let encoded = images[0].encoded().unwrap().unwrap();
     assert_eq!(&*encoded.bytes, file.as_bytes());
     assert_eq!(encoded.media_type, "image/svg+xml");
-    let small = images[0].decode_scaled(20, 20).unwrap();
+    let small = images[0].decode_scaled((20, 20)).unwrap();
     assert_eq!(size(&small), (20, 10));
-    assert_eq!(&small.rgba()[..4], [255, 0, 0, 255]);
+    assert_eq!(&small.to_rgba()[..4], [255, 0, 0, 255]);
 
     let cut = images[1].encoded().unwrap().unwrap();
     assert_eq!(cut.media_type, "image/svg+xml");

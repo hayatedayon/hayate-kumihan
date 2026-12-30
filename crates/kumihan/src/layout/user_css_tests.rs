@@ -1,20 +1,22 @@
 //! 利用者のスタイルシート（`LayoutSettings::user_css`）。
 
-use crate::book::{Book, Chapter, FixedLayoutPage};
+use crate::book::Inner;
+use crate::book::{Book, ChapterPart, FixedLayoutPage};
 use crate::display::{DisplayItem, Page};
 use crate::{cache, css, Engine, LayoutSettings, ScrollMode};
 
 fn book_and_engine(body: &str, css: &str) -> (Book, Engine, LayoutSettings) {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -81,7 +83,9 @@ fn the_user_sheet_applies_to_pseudo_elements_and_chapter_sheets() {
 
     let (mut book, engine, mut settings) = book_and_engine("<p>あ</p>", "");
     book.chapters[0].xhtml =
-        "<html><head><style>p { color: red }</style></head><body><p>あ</p></body></html>".into();
+        "<html><head><style>p { color: red }</style></head><body><p>あ</p></body></html>"
+            .to_string()
+            .into();
     settings.user_css = Some("p::after { content: \"う\" }".into());
     let mut session = engine.session(book).unwrap();
     let laid = session.layout_chapter(0, &settings).unwrap();
@@ -92,11 +96,11 @@ fn the_user_sheet_applies_to_pseudo_elements_and_chapter_sheets() {
 fn one_layout_of_a_book_parses_the_user_sheet_once() {
     let (mut book, engine, mut settings) = book_and_engine("<p>あ</p>", "");
     let chapter = |n: usize| {
-        Chapter {
+        ChapterPart {
         href: format!("c{n}.xhtml"),
         xhtml: format!(
             "<html><head><style>p {{ margin-left: {n}px }}</style></head><body><p>あ</p></body></html>"
-        ),
+        ).into(),
         linear: true,
         ..Default::default()
     }
@@ -134,14 +138,17 @@ fn a_scroll_reads_the_user_sheet_and_a_fixed_layout_text_page_does_not() {
         width: Some(600),
         height: Some(800),
         image: None,
+        has_more_than_image: false,
+        reflowable: false,
+        stretched: Default::default(),
         page_spread: None,
+        text_map: None,
     }];
     settings.user_css = Some(user.into());
     let page = engine
         .session(book)
         .unwrap()
-        .fixed_layout_single_page_typeset(0, 600.0, 800.0, &settings)
-        .unwrap()
+        .fixed_layout_single_page_typeset(0, crate::Size::new(600.0, 800.0), &settings)
         .unwrap()
         .page;
     assert_eq!(glyphs(&page).len(), 1);
@@ -188,7 +195,8 @@ fn the_user_sheet_does_not_name_a_page_of_the_book() {
 /// 使い切ったことは、本のシートだけのときも、章ごとに 1 件知らせる。
 #[test]
 fn a_user_sheet_draws_on_the_same_matching_work_as_the_book() {
-    let body = "<p>あ</p>".repeat(50);
+    // 段落を 1 つずつ違う形にする（同じ形の段落はスタイルを分け合い、照合が増えない）。
+    let body: String = (0..50).map(|i| format!("<p id=\"p{i}\">あ</p>")).collect();
     let red = |user: Option<String>| {
         let (book, engine, mut settings) = book_and_engine(&body, "p { color: #f00 }");
         settings.user_css = user.map(Into::into);
@@ -222,7 +230,8 @@ fn a_book_sheet_that_uses_up_the_matching_work_warns_once() {
     let rules: String = (0..500)
         .map(|i| format!("div p {{ margin-left: {i}px }}\n"))
         .collect();
-    let (book, engine, settings) = book_and_engine(&"<p>あ</p>".repeat(50), &rules);
+    let body: String = (0..50).map(|i| format!("<p id=\"p{i}\">あ</p>")).collect();
+    let (book, engine, settings) = book_and_engine(&body, &rules);
     crate::layout::TEST_MATCH_WORK.set(Some(2_000));
     let laid = engine.session(book).unwrap().layout_chapter(0, &settings);
     crate::layout::TEST_MATCH_WORK.set(None);
@@ -233,6 +242,38 @@ fn a_book_sheet_that_uses_up_the_matching_work_warns_once() {
             crate::Limit::SelectorMatching
         )]
     );
+}
+
+/// CSS を読む上限で当たらなくなった規則があることは、章ごとに 1 件知らせる。
+#[test]
+fn rules_left_out_at_a_limit_of_reading_css_warn_once() {
+    let warnings = |css: &str, user: Option<&str>| -> Vec<crate::LayoutWarningKind> {
+        let (book, engine, mut settings) = book_and_engine("<p>あ</p>", css);
+        settings.user_css = user.map(Into::into);
+        let laid = engine.session(book).unwrap().layout_chapter(0, &settings);
+        laid.unwrap().warnings.iter().map(|w| w.kind).collect()
+    };
+    let left_out = [crate::LayoutWarningKind::LimitReached(
+        crate::Limit::StyleRules,
+    )];
+    let rules = "p{color:red}".repeat(10_001);
+    assert_eq!(warnings(&rules, None), left_out);
+    let spaces = " ".repeat(5_000);
+    for query in [
+        format!("@media screen{spaces}and (min-width:1px){{p{{color:red}}}}"),
+        format!("@container style(--a:{spaces}1){{p{{color:red}}}}"),
+    ] {
+        assert_eq!(warnings(&query, None), left_out);
+    }
+    let mut nested = "color:red".to_string();
+    for _ in 0..6 {
+        nested = format!("&&&&&&&&{{{nested}}}");
+    }
+    assert_eq!(warnings(&format!("p{{{nested}}}"), None), left_out);
+    // 利用者のシートの上限も同じ。
+    assert_eq!(warnings("", Some(&format!("p{{{nested}}}"))), left_out);
+    let ordinary = "p{color:red} .a{& p{color:blue}} @media screen{p{color:red}}";
+    assert_eq!(warnings(ordinary, Some(ordinary)), []);
 }
 
 #[test]

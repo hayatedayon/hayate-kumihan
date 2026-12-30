@@ -1,13 +1,13 @@
 //! MathML の各要素と属性が、描く字と線の位置に出ること。
 #![cfg(feature = "epub")]
 
+mod items;
+use items::{flat, Flat};
 mod common;
 
 use common::scaling::{self, Stopwatch};
 use common::{epub_bytes, single_chapter_epub, xhtml, EpubItem};
-use hayate_kumihan::{
-    formats::Format, DisplayItem, Engine, GlyphPlacement, LayoutSettings, OpenOptions, Page, Rect,
-};
+use hayate_kumihan::{formats::Format, Engine, Glyph, LayoutSettings, OpenOptions, Page, Rect};
 
 const SERIF: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -25,6 +25,11 @@ const ITALIC: &str = concat!(
 );
 
 fn lay_with(body: &str, vertical: bool, math_font: bool) -> Vec<Page> {
+    lay_spaced(body, vertical, math_font, None)
+}
+
+/// `line_height` は、字の大きさを 1 とした行送り。
+fn lay_spaced(body: &str, vertical: bool, math_font: bool, line_height: Option<f32>) -> Vec<Page> {
     let mode = if vertical {
         "vertical-rl"
     } else {
@@ -47,6 +52,7 @@ fn lay_with(body: &str, vertical: bool, math_font: bool) -> Vec<Page> {
     settings.page_width = 2000.0;
     settings.page_height = 2000.0;
     settings.margin = Some(30.0);
+    settings.line_pitch = line_height.map(|n| n * settings.font_size);
     let mut session = engine.session(book).unwrap();
     session.layout(&settings).unwrap().pages
 }
@@ -59,21 +65,21 @@ fn lay(inner: &str) -> Page {
     lay_with(&math(inner), false, false).remove(0)
 }
 
-fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
-    page.items()
-        .iter()
+fn glyphs(page: &Page) -> Vec<Glyph<'_>> {
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Glyph(g) => Some(g),
+            Flat::Glyph(g) => Some(g),
             _ => None,
         })
         .collect()
 }
 
 fn rects(page: &Page) -> Vec<(Rect, [u8; 4])> {
-    page.items()
-        .iter()
+    flat(page)
+        .into_iter()
         .filter_map(|item| match item {
-            DisplayItem::Rect(r) => {
+            Flat::Rect(r) => {
                 let c = r.color();
                 Some((r.rect(), [c.r, c.g, c.b, c.a]))
             }
@@ -82,7 +88,7 @@ fn rects(page: &Page) -> Vec<(Rect, [u8; 4])> {
         .collect()
 }
 
-fn glyph(page: &Page, c: char) -> &GlyphPlacement {
+fn glyph(page: &Page, c: char) -> Glyph<'_> {
     glyphs(page)
         .into_iter()
         .find(|g| g.source_char() == c)
@@ -257,7 +263,7 @@ fn mathsize_mathcolor_and_mathbackground_apply_to_the_token() {
 
 #[test]
 fn mo_lspace_and_rspace_add_room_around_the_operator() {
-    let base = lay("<mn>1</mn><mo>+</mo><mn>2</mn>");
+    let base = lay("<mn>1</mn><mo lspace=\"0\" rspace=\"0\">+</mo><mn>2</mn>");
     let spaced = lay("<mn>1</mn><mo lspace=\"1em\" rspace=\"2em\">+</mo><mn>2</mn>");
     close(x(&spaced, '+') - x(&base, '+'), em(&base));
     close(x(&spaced, '2') - x(&base, '2'), 3.0 * em(&base));
@@ -333,7 +339,7 @@ fn hostile_values_stay_finite_and_bounded() {
     ];
     for case in &cases {
         let page = lay_with(&math(case), false, false).remove(0);
-        assert!(page.items().len() < 20_000, "{}", page.items().len());
+        assert!(flat(&page).len() < 20_000, "{}", flat(&page).len());
         for g in glyphs(&page) {
             let cell = g.cell();
             assert!(cell.x.is_finite() && cell.y.is_finite());
@@ -464,11 +470,11 @@ fn lay_narrow_bytes(bytes: Vec<u8>) -> Vec<Page> {
     session.layout(&settings).unwrap().pages
 }
 
-/// 「前」に続く、`pairs` 組の `1+` の式。
+/// 「前」に続く、`pairs` 組の `1+` の式。行を分けられない式にする。
 fn sum(pairs: usize) -> String {
     format!(
         "前<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{}</math>",
-        "<mn>1</mn><mo>+</mo>".repeat(pairs)
+        "<mn>1</mn><mo linebreak=\"nobreak\">+</mo>".repeat(pairs)
     )
 }
 
@@ -476,7 +482,7 @@ fn sum(pairs: usize) -> String {
 fn assert_formula_fits(name: &str, body: &str, pairs: usize, fits: impl Fn(f32, f32) -> bool) {
     let pages = lay_narrow(body);
     let mut ones = Vec::new();
-    for g in pages.iter().flat_map(|p| glyphs(p)) {
+    for g in pages.iter().flat_map(glyphs) {
         let cell = g.cell();
         if matches!(g.source_char(), '1' | '+') {
             assert!(fits(cell.x, cell.x + cell.width), "{name}: {cell:?}");
@@ -629,7 +635,7 @@ fn a_formula_too_long_for_the_line_is_set_as_text() {
         let ones = text.matches('1').count();
         assert!(ones == 30 || ones == 200, "{ones}");
         assert_eq!(text.matches('+').count(), ones);
-        for g in pages.iter().flat_map(|p| glyphs(p)) {
+        for g in pages.iter().flat_map(glyphs) {
             let cell = g.cell();
             assert!(cell.x + cell.width <= 570.5, "{cell:?}");
             assert!(g.font_size() > 12.0, "{}", g.font_size());
@@ -739,7 +745,7 @@ fn hiding_a_formula_hides_its_colored_glyphs_and_lines() {
     // `opacity` は継がないので、式を直に囲む要素に指定する。
     let faded = lay_with(
         &format!(
-            "<div><span style=\"opacity:0\">{}</span></div><p>次</p>",
+            "<p><span style=\"opacity:0\">{}</span></p><p>次</p>",
             math(inner)
                 .trim_start_matches("<p>")
                 .trim_end_matches("</p>")
@@ -780,4 +786,795 @@ fn menclose_lines_do_not_depend_on_css_border_style() {
     .remove(0);
     assert_eq!(rects(&styled), rects(&lay(inner)));
     assert_eq!(rects(&styled).len(), 4);
+}
+
+fn table(attrs: &str, rows: &[&[&str]]) -> String {
+    let rows: String = rows
+        .iter()
+        .map(|row| {
+            let cells: String = row.iter().map(|c| format!("<mtd>{c}</mtd>")).collect();
+            format!("<mtr>{cells}</mtr>")
+        })
+        .collect();
+    format!("<mtable {attrs}>{rows}</mtable>")
+}
+
+#[test]
+fn table_cells_keep_the_size_and_share_a_baseline() {
+    let page = lay(&table(
+        "",
+        &[&["<msup><mn>1</mn><mn>2</mn></msup>", "<mn>3</mn>"]],
+    ));
+    close(size(&page, '3'), em(&page));
+    close(y(&page, '1'), y(&page, '3'));
+}
+
+#[test]
+fn column_align_and_spacing_line_up_equations() {
+    let page = lay(&table(
+        "columnalign=\"right left\" columnspacing=\"0em\"",
+        &[
+            &["<mn>1</mn>", "<mo>=</mo><mn>2</mn>"],
+            &["<mn>333</mn>", "<mo>=</mo><mn>4</mn>"],
+        ],
+    ));
+    let equals: Vec<f32> = glyphs(&page)
+        .iter()
+        .filter(|g| g.source_char() == '=')
+        .map(|g| g.cell().x)
+        .collect();
+    close(equals[0], equals[1]);
+    let one = glyph(&page, '1').cell();
+    assert!(
+        equals[0] - (one.x + one.width) < em(&page) * 0.5,
+        "{equals:?}"
+    );
+}
+
+#[test]
+fn row_align_moves_a_short_cell_in_its_row() {
+    let tall = "<mfrac><mn>1</mn><mn>2</mn></mfrac>";
+    let top = lay(&table("rowalign=\"top\"", &[&[tall, "<mn>3</mn>"]]));
+    let bottom = lay(&table("rowalign=\"bottom\"", &[&[tall, "<mn>3</mn>"]]));
+    assert!(y(&top, '3') + 3.0 < y(&bottom, '3'));
+}
+
+#[test]
+fn table_lines_and_frame_are_drawn() {
+    let cells: &[&[&str]] = &[&["<mn>1</mn>", "<mn>2</mn>"], &["<mn>3</mn>", "<mn>4</mn>"]];
+    assert_eq!(rects(&lay(&table("", cells))).len(), 0);
+    let lined = lay(&table(
+        "frame=\"solid\" columnlines=\"solid\" rowlines=\"solid\"",
+        cells,
+    ));
+    assert_eq!(rects(&lined).len(), 6, "{:?}", rects(&lined));
+    let dashed = lay(&table("columnlines=\"dashed\"", cells));
+    assert!(rects(&dashed).len() > 2, "{:?}", rects(&dashed));
+}
+
+#[test]
+fn equal_columns_and_column_spacing_set_the_column_positions() {
+    let cells: &[&[&str]] = &[&["<mn>1</mn>", "<mn>22222</mn>", "<mn>3</mn>"]];
+    let equal = lay(&table("equalcolumns=\"true\" columnalign=\"left\"", cells));
+    close(
+        x(&equal, '2') - x(&equal, '1'),
+        x(&equal, '3') - x(&equal, '2'),
+    );
+    let pair: &[&[&str]] = &[&["<mn>1</mn>", "<mn>2</mn>"]];
+    let close_by = lay(&table("columnspacing=\"0.8em\"", pair));
+    let apart = lay(&table("columnspacing=\"2em\"", pair));
+    close(x(&apart, '2') - x(&close_by, '2'), 1.2 * em(&close_by));
+}
+
+#[test]
+fn table_cells_are_inline_style_unless_asked() {
+    let cells: &[&[&str]] = &[&["<mo>∑</mo><mn>1</mn>"]];
+    let small = lay(&table("", cells));
+    let large = lay(&table("displaystyle=\"true\"", cells));
+    assert!(size(&large, '∑') > size(&small, '∑') + 1.0);
+}
+
+/// 行より背の高い表は、行の中に収める（次の行やページの外にはみ出さない）。
+#[test]
+fn a_tall_table_stays_inside_its_line() {
+    let rows = "<mtr><mtd><mn>1</mn></mtd></mtr>".repeat(8);
+    let body = format!(
+        "<p>前<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtable>{rows}</mtable></math>後</p><p>次</p>"
+    );
+    let page = lay_with(&body, false, false).remove(0);
+    let next = glyph(&page, '次').cell().y;
+    for g in glyphs(&page).iter().filter(|g| g.source_char() == '1') {
+        let cell = g.cell();
+        assert!(cell.y + cell.height <= next, "{cell:?} {next}");
+    }
+}
+
+#[test]
+fn numalign_and_denomalign_move_the_shorter_part() {
+    let frac = |attrs: &str| lay(&format!("<mfrac {attrs}><mn>1</mn><mn>222222</mn></mfrac>"));
+    let (centre, left, right) = (
+        frac(""),
+        frac("numalign=\"left\""),
+        frac("numalign=\"right\""),
+    );
+    assert!(x(&left, '1') < x(&centre, '1') && x(&centre, '1') < x(&right, '1'));
+    close(x(&left, '1'), x(&left, '2'));
+    let under = lay("<mfrac denomalign=\"right\"><mn>111111</mn><mn>2</mn></mfrac>");
+    assert!(x(&under, '2') > x(&under, '1') + em(&under));
+}
+
+#[test]
+fn ms_shows_the_quotes_it_names_and_none_by_default() {
+    assert_eq!(drawn(&lay("<ms>ab</ms>")), "前ab後");
+    assert_eq!(
+        drawn(&lay("<ms lquote=\"[\" rquote=\"]\">ab</ms>")),
+        "前[ab]後"
+    );
+}
+
+/// 行より背の高い式は、行ごと置き場所を動かして、前後の行の字に重ねない。行の中の字と式の軸の
+/// 位置の差は、式の高さで変わらない。
+#[test]
+fn a_formula_taller_than_the_text_does_not_overlap_the_neighbouring_lines() {
+    let table = |rows: usize| {
+        format!(
+            "<mtable>{}</mtable>",
+            "<mtr><mtd><mn>1</mn></mtd></mtr>".repeat(rows)
+        )
+    };
+    let fraction =
+        "<mfrac><mfrac><mn>1</mn><mn>1</mn></mfrac><mfrac><mn>1</mn><mn>1</mn></mfrac></mfrac>";
+    let formulas = [2, 3, 4, 5]
+        .map(table)
+        .into_iter()
+        .chain([fraction.to_string()]);
+    let mut report = String::new();
+    let mut axis = None;
+    for (at, inner) in formulas.enumerate() {
+        let body = format!(
+            "<p>上</p><p>前<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{inner}</math>後</p><p>次</p>"
+        );
+        let page = lay_with(&body, false, false).remove(0);
+        let bottom = |ch: char| {
+            let cell = glyph(&page, ch).cell();
+            cell.y + cell.height
+        };
+        let ink: Vec<(f32, f32)> = glyphs(&page)
+            .iter()
+            .filter(|g| g.source_char() == '1')
+            .map(|g| (g.cell().y, g.cell().y + g.cell().height))
+            .chain(rects(&page).iter().map(|(r, _)| (r.y, r.y + r.height)))
+            .collect();
+        let top = ink.iter().map(|i| i.0).fold(f32::MAX, f32::min);
+        let low = ink.iter().map(|i| i.1).fold(f32::MIN, f32::max);
+        let above = bottom('上') - top;
+        let below = low - glyph(&page, '次').cell().y;
+        if above > 0.01 || below > 0.01 {
+            report.push_str(&format!("#{at}: above {above} below {below}\n"));
+        }
+        if at < 4 {
+            // 表は軸を中心に置くので、墨の中央と字の位置の差は行の数で変わらない。
+            let offset = (top + low) / 2.0 - glyph(&page, '前').cell().y;
+            let first = *axis.get_or_insert(offset);
+            if (offset - first).abs() > 0.5 {
+                report.push_str(&format!("#{at}: axis {offset} {first}\n"));
+            }
+        }
+    }
+    // 縦書きは、行の幅の中央に式を置くので、隣の行に掛からない。
+    let body = format!(
+        "<p>上</p><p>前<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{}</math>後</p><p>次</p>",
+        table(4)
+    );
+    let page = lay_with(&body, true, false).remove(0);
+    let (before, after) = (glyph(&page, '上').cell().x, glyph(&page, '次').cell());
+    for g in glyphs(&page).iter().filter(|g| g.source_char() == '1') {
+        let cell = g.cell();
+        if cell.x + cell.width > before + 0.01 || cell.x < after.x + after.width - 0.01 {
+            report.push_str(&format!("vertical: {cell:?} {before} {after:?}\n"));
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
+
+/// 式を 1 つ持つ本の、章の本文の字と、描いた字。
+fn body_and_drawn(inner: &str) -> (String, String) {
+    let book = OpenOptions::default()
+        .open_bytes(&single_chapter_epub("t", "", &math(inner)), Format::Epub)
+        .unwrap();
+    let plain = book.chapter(0).unwrap().plain_text().unwrap();
+    let drawn = drawn(&lay(inner));
+    (plain.trim().to_string(), drawn)
+}
+
+fn same_body_and_drawn(inner: &str, expected: &str) {
+    let (body, drawn) = body_and_drawn(inner);
+    let expected = format!("前{expected}後");
+    assert_eq!((body, drawn), (expected.clone(), expected), "{inner}");
+}
+
+#[test]
+fn maction_takes_the_selected_child_in_the_text_and_on_the_page() {
+    let action = |attrs: &str, children: &str| format!("<maction {attrs}>{children}</maction>");
+    let three = "<mn>1</mn><mn>2</mn><mn>3</mn>";
+    for (attrs, expected) in [
+        ("", "1"),
+        ("selection=\"2\"", "2"),
+        ("selection=\"9\"", "1"),
+        ("selection=\"0\"", "1"),
+        ("selection=\"x\"", "1"),
+    ] {
+        same_body_and_drawn(&action(attrs, three), expected);
+    }
+    let nested = action(
+        "selection=\"2\"",
+        &format!("<mn>1</mn>{}", action("selection=\"3\"", three)),
+    );
+    same_body_and_drawn(&nested, "3");
+    same_body_and_drawn(
+        &action(
+            "selection=\"2\"",
+            "<mphantom><mn>9</mn></mphantom><mn>2</mn><annotation>8</annotation>",
+        ),
+        "2",
+    );
+    same_body_and_drawn(
+        &action("selection=\"2\"", "<mn>1</mn><mn>2</mn><mspace/>"),
+        "2",
+    );
+    // 子が自己終了の要素でも、後ろの子の番号はずれない。
+    same_body_and_drawn(&action("selection=\"2\"", "<mspace/><mn>2</mn>"), "2");
+}
+
+#[test]
+fn a_position_after_an_maction_comes_back_from_its_cfi() {
+    let book = OpenOptions::default()
+        .open_bytes(
+            &single_chapter_epub(
+                "t",
+                "",
+                &math("<maction selection=\"2\"><mn>11</mn><mn>2</mn></maction>"),
+            ),
+            Format::Epub,
+        )
+        .unwrap();
+    let plain = book.chapter(0).unwrap().plain_text().unwrap();
+    let at = plain.chars().position(|c| c == '後').unwrap();
+    let position = hayate_kumihan::BookPosition::new(0, hayate_kumihan::CharOffset::new(at));
+    let cfi = book.cfi_for_position(position).unwrap().unwrap();
+    assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{cfi}");
+}
+
+#[test]
+fn mglyph_and_ms_quotes_read_the_same_in_the_text_and_on_the_page() {
+    same_body_and_drawn("<mi><mglyph alt=\"A\"/>b</mi>", "Ab");
+    same_body_and_drawn("<mi> a <mglyph alt=\"A\"></mglyph> b </mi>", "aAb");
+    same_body_and_drawn("<mi><mglyph/>b</mi>", "b");
+    same_body_and_drawn("<mrow><mglyph alt=\"A\"/><mn>1</mn></mrow>", "1");
+    same_body_and_drawn(
+        "<mphantom><mi><mglyph alt=\"A\"/></mi></mphantom><mn>1</mn>",
+        "1",
+    );
+    same_body_and_drawn("<ms lquote=\"[\" rquote=\"]\">ab</ms>", "[ab]");
+    same_body_and_drawn("<ms lquote=\"[\" rquote=\"]\"/>", "[]");
+    same_body_and_drawn("<ms lquote=\"[\" rquote=\"]\"><mi>a</mi></ms>", "[a]");
+    same_body_and_drawn("<ms>ab</ms>", "ab");
+}
+
+/// `of` の墨の右端から `to` の左端までの空き。
+fn gap(page: &Page, of: char, to: char) -> f32 {
+    let cell = glyph(page, of).cell();
+    glyph(page, to).cell().x - (cell.x + cell.width)
+}
+
+#[test]
+fn the_place_in_the_row_decides_the_operator_form() {
+    let infix = lay("<mn>1</mn><mo>-</mo><mn>2</mn>");
+    let prefix = lay("<mo>-</mo><mn>2</mn>");
+    assert!(gap(&infix, '-', '2') > 1.0);
+    close(gap(&prefix, '-', '2'), 0.0);
+    close(
+        gap(
+            &lay("<mn>1</mn><mo form=\"prefix\">-</mo><mn>2</mn>"),
+            '-',
+            '2',
+        ),
+        0.0,
+    );
+    // 空白の類いは位置に数えない。
+    close(
+        gap(&lay("<mtext>t</mtext><mo>-</mo><mn>2</mn>"), '-', '2'),
+        0.0,
+    );
+    // 添字の付いた演算子の空きは、外の行が添字ごとに足す。
+    let scripted = lay("<mn>1</mn><msup><mo>+</mo><mn>3</mn></msup><mn>2</mn>");
+    assert!(gap(&scripted, '1', '+') > 1.0 && gap(&scripted, '3', '2') > 1.0);
+    // 添字の中の演算子は後置で、空きを持たない。
+    let script = lay("<msup><mn>1</mn><mo>+</mo></msup><mn>2</mn>");
+    close(gap(&script, '1', '+'), 0.0);
+    // 式全体が演算子 1 つのときも、空きを持つ。
+    let alone = lay("<mo lspace=\"2em\" rspace=\"0\">+</mo>");
+    close(gap(&alone, '前', '+'), em(&alone) * 2.0);
+}
+
+#[test]
+fn operator_attributes_win_over_the_dictionary() {
+    let tall = "<mfrac><mn>1</mn><mn>2</mn></mfrac>";
+    let fence = |attrs: &str| lay(&format!("<mrow><mo {attrs}>(</mo>{tall}<mo>)</mo></mrow>"));
+    let height = |page: &Page| {
+        flat(page)
+            .into_iter()
+            .filter_map(|i| match i {
+                Flat::Glyph(g) if matches!(g.source_char(), '(' | '\u{239b}'..='\u{239d}') => {
+                    Some((g.cell().y, g.cell().y + g.cell().height))
+                }
+                _ => None,
+            })
+            .fold((f32::MAX, f32::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)))
+    };
+    let reach = |page: &Page| {
+        let (top, bottom) = height(page);
+        bottom - top
+    };
+    assert!(reach(&fence("")) > reach(&fence("stretchy=\"false\"")) + 1.0);
+    assert!(reach(&fence("")) > reach(&fence("maxsize=\"1em\"")) + 1.0);
+    assert!(reach(&fence("minsize=\"8em\"")) > reach(&fence("")) + 1.0);
+    // 左右対称でない伸びは、中身の上下に合わせる。
+    let lopsided = |symmetric: &str| {
+        height(&lay(&format!(
+            "<mrow><mo {symmetric}>(</mo><msup><mn>1</mn><mfrac><mn>2</mn><mn>3</mn></mfrac></msup></mrow>"
+        )))
+    };
+    assert_ne!(lopsided(""), lopsided("symmetric=\"false\""));
+    // `lspace` の割合は、辞書の値に掛ける。
+    let plain = lay("<mn>1</mn><mo>+</mo><mn>2</mn>");
+    let doubled = lay("<mn>1</mn><mo lspace=\"200%\">+</mo><mn>2</mn>");
+    close(gap(&doubled, '1', '+'), gap(&plain, '1', '+') * 2.0);
+}
+
+/// 行の中の式（`display="block"` でない）は `displaystyle` が偽で、大型の演算子は大きくせず、
+/// 添え物は右に置く。
+#[test]
+fn a_formula_is_inline_style_unless_it_is_a_block() {
+    let sum = "<munder><mo>∑</mo><mn>1</mn></munder><mn>2</mn>";
+    let inline = lay(sum);
+    let displayed = lay_with(
+        &format!("<math display=\"block\">{sum}</math>"),
+        false,
+        false,
+    )
+    .remove(0);
+    close(size(&inline, '∑'), size(&inline, '2'));
+    assert!(x(&inline, '1') > x(&inline, '∑') + 1.0);
+    assert!(size(&displayed, '∑') > size(&displayed, '2') * 1.2);
+    assert!(y(&displayed, '1') > y(&displayed, '∑') + size(&displayed, '2') * 0.5);
+    let large = |attrs: &str| {
+        lay(&format!(
+            "<mstyle displaystyle=\"true\"><mo {attrs}>∑</mo><mn>2</mn></mstyle>"
+        ))
+    };
+    assert!(size(&large(""), '∑') > size(&large("largeop=\"false\""), '∑') * 1.2);
+}
+
+#[test]
+fn accents_keep_the_size_of_the_script() {
+    let over = |attr: &str| lay(&format!("<mover {attr}><mn>1</mn><mn>2</mn></mover>"));
+    assert!(size(&over("accent=\"true\""), '2') > size(&over(""), '2'));
+    let under = |attr: &str| lay(&format!("<munder {attr}><mn>1</mn><mn>2</mn></munder>"));
+    assert!(size(&under("accentunder=\"true\""), '2') > size(&under(""), '2'));
+}
+
+#[test]
+fn negative_room_pulls_back_but_stays_near_the_formula() {
+    let plain = lay("<mn>1</mn><mn>2</mn>");
+    let back = lay("<mn>1</mn><mspace width=\"-0.2em\"/><mn>2</mn>");
+    assert!(x(&back, '2') < x(&plain, '2') && x(&back, '後') < x(&plain, '後'));
+    let pulled = lay("<mn>1</mn><mo lspace=\"-0.2em\" rspace=\"0\">+</mo>");
+    assert!(gap(&pulled, '1', '+') < -1.0);
+    // 式の頭より 1em より左へは出さない。
+    let far = lay("<mn>1111111111</mn><mspace width=\"-100em\"/><mn>2</mn>");
+    assert!(x(&far, '2') >= x(&far, '1') - em(&far) - 0.01);
+    // 幅が無くなる式は、本文の字になる。
+    let none = lay("<mn>1</mn><mspace width=\"-100em\"/>");
+    // 本文の形は `mspace` の分の空白を持つ。
+    assert_eq!(drawn(&none), "前1 後");
+    assert!(x(&none, '後') >= x(&none, '1'));
+}
+
+#[test]
+fn table_spacing_and_alignment_attributes_take_effect() {
+    let table = |attrs: &str, rows: &str| lay(&format!("<mtable {attrs}>{rows}</mtable>"));
+    let two = "<mtr><mtd><mn>1</mn></mtd></mtr><mtr><mtd><mn>2</mn></mtd></mtr>";
+    let framed = table("frame=\"solid\"", two);
+    let wide = table("frame=\"solid\" framespacing=\"2em 1em\"", two);
+    assert!(x(&wide, '1') > x(&framed, '1') + em(&framed));
+    let uneven = "<mtr><mtd><mfrac><mn>8</mn><mn>9</mn></mfrac></mtd></mtr>\
+                  <mtr><mtd><mn>1</mn></mtd></mtr><mtr><mtd><mn>2</mn></mtd></mtr>";
+    let pitch = |page: &Page| y(page, '2') - y(page, '1');
+    assert!(pitch(&table("equalrows=\"true\"", uneven)) > pitch(&table("", uneven)) + 1.0);
+    // 欄、行、表の順で指定が勝つ。
+    let rows = |row: &str, cell: &str| {
+        format!(
+            "<mtr {row}><mtd {cell}><mn>1</mn></mtd></mtr><mtr><mtd><mn>222222</mn></mtd></mtr>"
+        )
+    };
+    let left = table("columnalign=\"left\"", &rows("", ""));
+    let by_row = table("columnalign=\"left\"", &rows("columnalign=\"right\"", ""));
+    let by_cell = table("", &rows("columnalign=\"right\"", "columnalign=\"left\""));
+    assert!(x(&by_row, '1') > x(&left, '1') + em(&left));
+    close(x(&by_cell, '1'), x(&left, '1'));
+    let beside = "<mtr><mtd><mn>1</mn></mtd><mtd><mfrac><mn>8</mn><mn>9</mn></mfrac></mtd></mtr>";
+    let tall = |row: &str, cell: &str| {
+        y(
+            &table(
+                "",
+                &beside
+                    .replacen("<mtr>", &format!("<mtr {row}>"), 1)
+                    .replacen("<mtd>", &format!("<mtd {cell}>"), 1),
+            ),
+            '1',
+        )
+    };
+    assert!(tall("rowalign=\"top\"", "") < tall("rowalign=\"bottom\"", ""));
+    close(
+        tall("rowalign=\"top\"", "rowalign=\"bottom\""),
+        tall("rowalign=\"bottom\"", ""),
+    );
+    let spanned = table(
+        "",
+        "<mtr><mtd rowspan=\"2\"><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr>\
+         <mtr><mtd><mn>3</mn></mtd></mtr>",
+    );
+    assert!(x(&spanned, '3') > x(&spanned, '1'));
+    assert!(y(&spanned, '2') < y(&spanned, '1') && y(&spanned, '1') < y(&spanned, '3'));
+    // 縦書きでも、欄は式の向きに並ぶ。
+    let vertical = lay_with(&math(&format!("<mtable>{two}</mtable>")), true, false).remove(0);
+    assert_eq!(drawn(&vertical), "前12後");
+}
+
+/// 破線の点が上限を使い切った後の線は、実線にする。
+#[test]
+fn dashed_lines_past_the_dot_allowance_are_drawn_solid() {
+    let row = format!("<mtr>{}</mtr>", "<mtd><mn>1</mn></mtd>".repeat(30));
+    let page = lay(&format!(
+        "<mtable rowlines=\"dashed\" columnlines=\"dashed\">{}</mtable>",
+        row.repeat(30)
+    ));
+    let lengths: Vec<f32> = rects(&page)
+        .iter()
+        .map(|(r, _)| r.width.max(r.height))
+        .collect();
+    let dash = em(&page) * 0.31;
+    let dashed = lengths.iter().filter(|&&l| l <= dash).count();
+    let solid = lengths.iter().filter(|&&l| l > em(&page) * 10.0).count();
+    assert!(
+        dashed > 1000 && dashed <= 4096 && solid > 0,
+        "{dashed} {solid}"
+    );
+}
+
+/// `alttext` が組める長さの上限ちょうどでも超えても、本文の字と後ろの位置は同じ決まりになる。
+#[test]
+fn alttext_at_the_length_limit_keeps_the_positions_after_it() {
+    for length in [4096, 4097] {
+        let alt = "1".repeat(length);
+        let body = format!("<p>前<math alttext=\"{alt}\"><mn>9</mn></math>後</p>");
+        let pages = lay_with(&body, false, false);
+        let after = pages
+            .iter()
+            .flat_map(glyphs)
+            .find(|g| g.source_char() == '後')
+            .unwrap();
+        assert_eq!(after.text_range().start().get(), 1 + length);
+        let typeset = pages
+            .iter()
+            .flat_map(glyphs)
+            .any(|g| g.source_char() == '9');
+        assert_eq!(typeset, length == 4096);
+    }
+}
+
+/// 右から左の段落の中でも、式の中は左から右に並ぶ。
+#[test]
+fn a_formula_in_a_right_to_left_paragraph_keeps_its_own_order() {
+    for alttext in ["", " alttext=\"one plus two\""] {
+        let body = format!(
+            "<p dir=\"rtl\">\u{5d0}\u{5d1} <math{alttext}><mn>1</mn><mo>+</mo><mn>2</mn></math> \u{5d2}\u{5d3}</p>"
+        );
+        let page = lay_with(&body, false, false).remove(0);
+        assert!(x(&page, '1') < x(&page, '+') && x(&page, '+') < x(&page, '2'));
+    }
+}
+
+/// 段組の中の式は、1 つの式の字形が同じ段に入る。
+#[test]
+fn a_described_formula_stays_in_one_column() {
+    let formula = "<math alttext=\"sum\"><mn>1</mn><mo>+</mo><mn>2</mn></math>";
+    let body = format!(
+        "<div style=\"column-count:2\">{}</div>",
+        format!("<p>x{formula}</p>").repeat(150)
+    );
+    let pages = lay_with(&body, false, false);
+    let mut formulas = 0;
+    for page in &pages {
+        let drawn: Vec<Glyph<'_>> = glyphs(page)
+            .into_iter()
+            .filter(|g| matches!(g.source_char(), '1' | '+' | '2'))
+            .collect();
+        for one in drawn.chunks(3) {
+            assert_eq!(one.len(), 3);
+            assert!(one.iter().all(|g| g.text_range() == one[0].text_range()));
+            assert!(one[2].cell().x - one[0].cell().x < 100.0, "{one:?}");
+            assert!((one[2].cell().y - one[0].cell().y).abs() < 1.0, "{one:?}");
+            formulas += 1;
+        }
+    }
+    assert_eq!(formulas, 150);
+}
+
+/// `alttext` の空白が本文で畳まれても、式の字形の範囲は、後ろの字の始まりで終わる。
+#[test]
+fn the_range_of_a_described_formula_ends_where_the_next_character_starts() {
+    for alt in [
+        "a b", "a\n b", "a\t\tb", "  a  b  ", "a   b\n", "\n\ta", "あ\nい",
+    ] {
+        let body = format!("<p>前<math alttext=\"{alt}\"><mn>9</mn></math>後</p>");
+        let page = lay_with(&body, false, false).remove(0);
+        let formula = glyph(&page, '9').text_range();
+        assert_eq!(formula.start().get(), 1, "{alt:?}");
+        assert_eq!(
+            formula.end(),
+            glyph(&page, '後').text_range().start(),
+            "{alt:?}"
+        );
+    }
+}
+
+/// 背の高い式の、描いた字と線の上の端と下の端。式の字は `1` だけにする。
+fn formula_ink(page: &Page) -> (f32, f32) {
+    let ink: Vec<(f32, f32)> = glyphs(page)
+        .iter()
+        .filter(|g| g.source_char() == '1')
+        .map(|g| (g.cell().y, g.cell().y + g.cell().height))
+        .chain(
+            rects(page)
+                .iter()
+                // 赤は箱の枠、青は次の行の式。
+                .filter(|(r, c)| r.width < 100.0 && c[..3] != [255, 0, 0] && c[..3] != [0, 0, 255])
+                .map(|(r, _)| (r.y, r.y + r.height)),
+        )
+        .collect();
+    (
+        ink.iter().map(|i| i.0).fold(f32::MAX, f32::min),
+        ink.iter().map(|i| i.1).fold(f32::MIN, f32::max),
+    )
+}
+
+const TALL: [&str; 2] = [
+    "<mtable><mtr><mtd><mn>1</mn></mtd></mtr><mtr><mtd><mn>1</mn></mtd></mtr><mtr><mtd><mn>1</mn></mtd></mtr></mtable>",
+    "<mfrac><mfrac><mn>1</mn><mn>1</mn></mfrac><mfrac><mn>1</mn><mn>1</mn></mfrac></mfrac>",
+];
+
+/// 式の行の次の行に何があっても、行送りが狭くても、式は上下の行の字に掛からない。
+#[test]
+fn a_tall_formula_stays_clear_of_what_the_next_line_holds() {
+    let pitch = |line_height| {
+        let page = lay_spaced("<p>上<br/>次</p>", false, false, Some(line_height)).remove(0);
+        glyph(&page, '次').cell().y - glyph(&page, '上').cell().y
+    };
+    assert!(pitch(1.2) < pitch(1.5) && pitch(1.5) < pitch(1.8));
+    let nexts = [
+        "次次次",
+        "<ruby>次<rt>つぎ</rt></ruby>次",
+        "<span style=\"text-emphasis: filled\">次次</span>",
+        "次<sup>2</sup>次",
+        "<span style=\"font-size:0.7em\">次次次次</span>",
+        "<span style=\"font-size:1.5em\">次次</span>",
+        "次<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><msup><mn>2</mn><mn>2</mn></msup></math>",
+        // 上へは出ず、下に深い式だけの行。行ごと上がる。
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" mathcolor=\"#00f\"><munder><mn>2</mn><mfrac><mn>2</mn><mn>2</mn></mfrac></munder></math>",
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" mathcolor=\"#00f\"><mi>次</mi></math>",
+        "次<math xmlns=\"http://www.w3.org/1998/Math/MathML\" mathcolor=\"#00f\"><mfrac><mn>2</mn><mn>2</mn></mfrac></math>次",
+    ];
+    let mut report = String::new();
+    for line_height in [1.2, 1.5, 1.8] {
+        for inner in TALL {
+            for next in nexts
+                .iter()
+                .map(|n| format!("<br/>{n}"))
+                .chain(["</p><p>次".to_string(), String::new()])
+            {
+                let body = format!(
+                    "<p>上上<br/>前<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{inner}</math>後{next}</p>"
+                );
+                let page = lay_spaced(&body, false, false, Some(line_height)).remove(0);
+                let (top, low) = formula_ink(&page);
+                let above = glyph(&page, '上').cell();
+                if above.y + above.height > top + 0.01 {
+                    report.push_str(&format!("{line_height} {next}: above {top}\n"));
+                }
+                let below = glyphs(&page)
+                    .iter()
+                    .filter(|g| !"上前後1".contains(g.source_char()))
+                    .map(|g| g.cell().y)
+                    .chain(
+                        rects(&page)
+                            .iter()
+                            .filter(|(_, c)| c[..3] == [0, 0, 255])
+                            .map(|(r, _)| r.y),
+                    )
+                    .fold(f32::MAX, f32::min);
+                if low > below + 0.01 {
+                    report.push_str(&format!("{line_height} {next}: below {low} {below}\n"));
+                }
+            }
+        }
+    }
+    assert!(report.is_empty(), "{report}");
+}
+
+/// 箱の最後の行とページの最後の行の式は、箱とページの本文の中に収まる。
+#[test]
+fn a_tall_formula_on_the_last_line_stays_in_the_box_and_the_page() {
+    for line_height in [1.2, 1.5, 1.8] {
+        for inner in TALL {
+            let formula =
+                format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{inner}</math>");
+            let body = format!("<div style=\"border:1px solid #f00\"><p>前{formula}後</p></div>");
+            let page = lay_spaced(&body, false, false, Some(line_height)).remove(0);
+            let (_, low) = formula_ink(&page);
+            let bottom = rects(&page)
+                .iter()
+                .filter(|(_, c)| c[0] == 255 && c[1] == 0)
+                .map(|(r, _)| r.y + r.height)
+                .fold(f32::MIN, f32::max);
+            assert!(low <= bottom - 1.0 + 0.01, "{line_height}: {low} {bottom}");
+
+            // ページの終わりに来る高さを総当たりで含める。
+            for spacer in 0..30 {
+                let body = format!(
+                    "<div style=\"height:{}px\"></div><p>{}</p>",
+                    1700 + spacer * 9,
+                    format!("前{formula}後<br/>").repeat(3)
+                );
+                let pages = lay_spaced(&body, false, false, Some(line_height));
+                for page in &pages {
+                    if glyphs(page).iter().any(|g| g.source_char() == '1') {
+                        let (_, low) = formula_ink(page);
+                        assert!(low <= 1970.0 + 0.01, "{line_height} {spacer}: {low}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 次の行が普通の字だけのとき、行送りの空きに収まる式は、行を広げず、後ろの行を動かさない。
+#[test]
+fn a_formula_that_fits_the_room_between_lines_moves_no_other_line() {
+    let next_top = |formula: &str| {
+        let body = format!(
+            "<p>前<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{formula}</math>後<br/>次</p>"
+        );
+        let page = lay_with(&body, false, false).remove(0);
+        (glyph(&page, '前').cell().y, glyph(&page, '次').cell().y)
+    };
+    let plain = next_top("<mn>1</mn>");
+    assert_eq!(next_top("<mfrac><mn>1</mn><mn>1</mn></mfrac>"), plain);
+}
+
+/// 次の行に式があっても、普通の式どうしの行は広がらない。
+#[test]
+fn lines_of_ordinary_formulas_keep_the_line_pitch() {
+    let pitch = |first: &str, second: &str| {
+        let body = format!("<p>前{first}後<br/>次{second}</p>");
+        let page = lay_with(&body, false, false).remove(0);
+        page.lines()[1].rect().y - page.lines()[0].rect().y
+    };
+    let plain = pitch("", "");
+    for inner in [
+        "<mi>x</mi>",
+        "<msup><mi>x</mi><mn>2</mn></msup>",
+        "<mfrac><mn>1</mn><mn>2</mn></mfrac>",
+    ] {
+        let formula = format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{inner}</math>");
+        close(pitch(&formula, &formula), plain);
+    }
+}
+
+/// 2 行以上にわたる欄の高い式も、欄の中に収まる。
+#[test]
+fn a_tall_formula_in_a_spanning_cell_stays_in_the_cell() {
+    for inner in TALL {
+        let formula = format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{inner}</math>");
+        let cell = "style=\"border:1px solid #f00\"";
+        let body = format!(
+            "<table><tr><td rowspan=\"2\" {cell}>甲<br/>前{formula}後<br/>前{formula}後<br/>前{formula}後</td>\
+             <td>乙</td></tr><tr><td>丙</td></tr></table>"
+        );
+        let page = lay_with(&body, false, false).remove(0);
+        let (_, low) = formula_ink(&page);
+        let bottom = rects(&page)
+            .iter()
+            .filter(|(_, c)| c[..3] == [255, 0, 0])
+            .map(|(r, _)| r.y + r.height)
+            .fold(f32::MIN, f32::max);
+        assert!(low <= bottom + 0.01, "{low} {bottom}");
+    }
+}
+
+/// 背の高い式で見出しが広がっても、後の本文は行送りの格子に残る。
+#[test]
+fn a_heading_widened_by_a_tall_formula_keeps_the_line_grid() {
+    let settings = LayoutSettings::default();
+    let after = |inner: &str| {
+        let body = format!(
+            "<h2 style=\"margin:0;font-size:1em\">前<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{inner}</math></h2>\
+             <p style=\"margin:0\">次</p>"
+        );
+        let page = lay_spaced(&body, false, false, Some(1.5)).remove(0);
+        glyph(&page, '次').cell().y
+    };
+    let pitch = 1.5 * settings.font_size;
+    let plain = after("<mn>1</mn>");
+    for inner in TALL {
+        let steps = (after(inner) - plain) / pitch;
+        assert!(steps > 0.5, "{steps}");
+        close(steps, steps.round());
+    }
+}
+
+/// `break-inside: avoid` の段落は、広がった行の分も数えて、次のページへ送る。
+#[test]
+fn a_block_that_avoids_breaks_counts_its_widened_lines() {
+    for inner in TALL {
+        let formula = format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{inner}</math>");
+        // ブロックの上の余白を変えて、ページの終わりに来る所を総当たりする。
+        for margin in 0..150 {
+            let body = format!(
+                "<p>{}</p><p style=\"break-inside:avoid;margin-top:{}px\">{}</p>",
+                "あ<br/>".repeat(50),
+                margin * 4,
+                format!("前{formula}後<br/>").repeat(6)
+            );
+            let pages = lay_spaced(&body, false, false, Some(1.2));
+            let holding = pages
+                .iter()
+                .filter(|page| glyphs(page).iter().any(|g| g.source_char() == '前'))
+                .count();
+            assert_eq!(holding, 1, "{margin}");
+        }
+    }
+}
+
+/// 帯のような長いページでも、式の数に対して、強調とキャレットの時間は 2 乗にならない。
+#[test]
+fn highlighting_many_described_formulas_takes_linear_time() {
+    let formula = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" alttext=\"a+b\">\
+                   <mi>a</mi><mo>+</mo><mi>b</mi></math>";
+    let run = |n: usize| {
+        let body = format!("<p>{}</p>", format!("前{formula}後<br/>").repeat(n));
+        let book = OpenOptions::default()
+            .open_bytes(&single_chapter_epub("t", "", &body), Format::Epub)
+            .unwrap();
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let font = engine.load_user_font_file(SERIF).unwrap();
+        let mut settings = LayoutSettings::default();
+        settings.font_family = font.families[0].clone();
+        settings.page_height = 30_000.0;
+        let mut session = engine.session(book).unwrap();
+        let pages = session.layout(&settings).unwrap().pages;
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        let start = Stopwatch::start();
+        for _ in 0..50 {
+            assert!(!page.rects_for_range(page.range()).is_empty());
+            assert!(page.caret_rect(page.range().start()).is_some());
+        }
+        start.elapsed()
+    };
+    scaling::assert_not_quadratic("式の数", 100, run);
 }

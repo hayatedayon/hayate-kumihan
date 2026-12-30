@@ -16,10 +16,11 @@
 use crate::book::Warnings;
 use crate::book::{BookParts, ChapterPart};
 use crate::book::{
-    BookWarningKind, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
+    BookWarningKind, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
 };
 use crate::formats::escape_html;
 use crate::location::CharOffset;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -33,6 +34,11 @@ const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 const MAX_CSS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDX_ENTRIES: usize = 100_000;
+/// The most rows of a tag table: a tag number is one byte.
+const MAX_TAGX_ROWS: usize = 256;
+/// The most tag values all the entries of an index hold together: 32 for each
+/// of [`MAX_INDX_ENTRIES`], where an entry of a book has a few.
+const MAX_INDX_VALUES: usize = 32 * MAX_INDX_ENTRIES;
 const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_FONT_BYTES: usize = 256 * 1024 * 1024;
 const NULL_INDEX: u32 = 0xFFFF_FFFF;
@@ -96,6 +102,11 @@ impl<'a> PalmDb<'a> {
     fn record(&self, index: usize) -> Option<&'a [u8]> {
         let &(start, end) = self.records.get(index)?;
         self.bytes.get(start..end)
+    }
+
+    /// [`parse_indx`] に渡す、レコードの引き方。
+    fn borrowed(&self) -> impl FnMut(usize) -> Option<Cow<'a, [u8]>> + '_ {
+        |index| self.record(index).map(Cow::Borrowed)
     }
 }
 
@@ -623,11 +634,29 @@ fn mask_shift(mask: u8) -> u32 {
     }
 }
 
+/// 索引の項目と、項目の名前の字の列のレコード。
+type Index = (Vec<IndxEntry>, Vec<Vec<u8>>);
+
 /// Parse an INDX index (primary record + data records).
 /// Returns entries and the CNCX records that follow the index
 /// (label strings), when the header declares any.
-fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8>>)> {
-    let head = db.record(primary).ok_or(Error::missing("INDX record"))?;
+fn parse_indx<'r>(
+    records: impl FnMut(usize) -> Option<Cow<'r, [u8]>>,
+    primary: usize,
+) -> Result<Index> {
+    // 上限が無いので、超えることは無い。
+    parse_indx_within(records, primary, usize::MAX)?.ok_or(Error::limit_exceeded("CNCX size"))
+}
+
+/// [`parse_indx`] の、CNCX のレコードの合計を `max_cncx` バイトまで持つ形。超える
+/// 索引は `None`。
+fn parse_indx_within<'r>(
+    mut records: impl FnMut(usize) -> Option<Cow<'r, [u8]>>,
+    primary: usize,
+    max_cncx: usize,
+) -> Result<Option<Index>> {
+    let head = records(primary).ok_or(Error::missing("INDX record"))?;
+    let head: &[u8] = &head;
     if head.len() < 192 || &head[0..4] != b"INDX" {
         return Err(Error::missing("INDX record"));
     }
@@ -648,6 +677,9 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
         return Err(Error::missing("INDX TAGX section"));
     }
     // (tag number, values per entry, mask) grouped by control byte.
+    if (tagx_len - 12) / 4 > MAX_TAGX_ROWS {
+        return Err(Error::limit_exceeded("INDX tag table"));
+    }
     let mut groups: Vec<Vec<(u8, u8, u8)>> = vec![Vec::new()];
     let mut pos = tagx_at + 12;
     while pos + 4 <= tagx_at + tagx_len {
@@ -667,11 +699,11 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
         }
     }
     let mut entries = Vec::with_capacity(total_entries.min(MAX_INDX_ENTRIES));
+    let mut held = 0usize;
     for r in 0..data_records {
         crate::cancel::check()?;
-        let record = db
-            .record(primary + 1 + r)
-            .ok_or(Error::missing("INDX data record"))?;
+        let record = records(primary + 1 + r).ok_or(Error::missing("INDX data record"))?;
+        let record: &[u8] = &record;
         if record.len() < 192 || &record[0..4] != b"INDX" {
             return Err(Error::missing("INDX data record"));
         }
@@ -681,7 +713,10 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
         {
             return Err(Error::missing("INDX IDXT section"));
         }
+        // 項目が読んだバイトの和。普通の索引は項目が重ならないので、レコードに収まる。
+        let mut read = 0usize;
         for i in 0..count {
+            crate::cancel::check()?;
             let offset = be_u16(record, idxt_at + 4 + i * 2)
                 .ok_or(Error::missing("INDX entry offset"))? as usize;
             let label_len = *record.get(offset).ok_or(Error::missing("INDX entry"))? as usize;
@@ -709,8 +744,13 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
                     if n > 10_000 {
                         return Err(Error::limit_exceeded("INDX tag values"));
                     }
-                    let mut values = Vec::with_capacity(n * vpe as usize);
-                    for _ in 0..n * vpe as usize {
+                    let size = n * vpe as usize;
+                    held = held.saturating_add(size);
+                    if held > MAX_INDX_VALUES {
+                        return Err(Error::limit_exceeded("INDX tag values"));
+                    }
+                    let mut values = Vec::with_capacity(size);
+                    for _ in 0..size {
                         values.push(
                             read_vwi_inv(record, &mut pos)
                                 .ok_or(Error::missing("INDX tag value"))?,
@@ -721,6 +761,10 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
                     }
                 }
             }
+            read = read.saturating_add(pos - offset);
+            if read > record.len() {
+                return Err(Error::limit_exceeded("INDX entry bytes"));
+            }
             entries.push(IndxEntry { label, tags });
             if entries.len() > MAX_INDX_ENTRIES {
                 return Err(Error::limit_exceeded("INDX entries"));
@@ -728,13 +772,29 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
         }
     }
     let mut cncx = Vec::with_capacity(cncx_count);
+    let mut cncx_bytes = 0usize;
     for i in 0..cncx_count {
-        let record = db
-            .record(primary + 1 + data_records + i)
-            .ok_or(Error::missing("CNCX record"))?;
-        cncx.push(record.to_vec());
+        let record =
+            records(primary + 1 + data_records + i).ok_or(Error::missing("CNCX record"))?;
+        cncx_bytes = cncx_bytes.saturating_add(record.len());
+        if cncx_bytes > max_cncx {
+            return Ok(None);
+        }
+        cncx.push(record.into_owned());
     }
-    Ok((entries, cncx))
+    Ok(Some((entries, cncx)))
+}
+
+/// 一部読みが持つ CNCX のレコードの合計の上限。超える本は全部開く道に任せる。
+const MAX_PARTIAL_CNCX_BYTES: usize = 16 * 1024 * 1024;
+
+/// 一部読みが索引から目次を引けなかった理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unlisted {
+    /// 項目の名前が [`MAX_PARTIAL_CNCX_BYTES`] を超える。
+    LabelsTooLarge,
+    /// 索引を読めない。
+    Unreadable,
 }
 
 /// Resolve a CNCX string offset (record * 0x10000 + byte).
@@ -843,7 +903,7 @@ fn font_ext(font: &[u8]) -> &'static str {
 /// 1-based recindex / kindle:embed index to the archive
 /// path (image or font).
 type ResourceMaps = (
-    HashMap<String, Vec<u8>>,
+    HashMap<String, Arc<[u8]>>,
     HashMap<String, Arc<Vec<u8>>>,
     Vec<Option<String>>,
 );
@@ -939,22 +999,28 @@ fn collect_resources(
             }
             // recindex / kindle:embed indices are 1-based.
             let href = resource_image_href(index, ext);
-            images.insert(href.clone(), record.to_vec());
+            images.insert(href.clone(), record.into());
             by_index.push(Some(href));
             Resource::Image(ext)
         } else if let Some(font) = font {
             total_fonts += font.len();
+            // 超えた字体は持たない。後ろの画像は、表紙を読むだけの道と同じに数える。
             if total_fonts > MAX_TOTAL_FONT_BYTES {
                 warnings.push(BookWarningKind::LimitReached(crate::Limit::FontBytes), None);
-                break;
+                by_index.push(None);
+            } else {
+                let href = format!("fonts/font{:05}.{}", index + 1, font_ext(&font));
+                fonts.insert(href.clone(), Arc::new(font));
+                by_index.push(Some(href));
             }
-            let href = format!("fonts/font{:05}.{}", index + 1, font_ext(&font));
-            fonts.insert(href.clone(), Arc::new(font));
-            by_index.push(Some(href));
             Resource::Font
         } else {
             by_index.push(None);
-            other_record(record)
+            // 解けない字体も、資源の並びは続いている。
+            match record.starts_with(b"FONT") {
+                true => Resource::Font,
+                false => other_record(record),
+            }
         };
         if !run.next(&resource) {
             break;
@@ -1130,73 +1196,142 @@ fn wrap_chapter(title: &str, body_html: &str) -> String {
     }
 }
 
-fn make_chapter(index: usize, xhtml: String) -> Chapter {
+fn make_chapter(index: usize, xhtml: String) -> ChapterPart {
     ChapterPart {
         href: format!("chapter{index}.xhtml"),
-        xhtml,
+        xhtml: xhtml.into(),
         linear: true,
         spine_index: index,
         idref: None,
         semantic_types: Vec::new(),
         continued: false,
         itemref_id: None,
+        marks: Default::default(),
     }
 }
 
-/// TOC entries from an NCX INDX. `chapter_for_offset` maps a
-/// flow byte offset to (chapter index, skeleton start offset).
-fn ncx_toc(
-    db: &PalmDb,
-    primary: usize,
-    chapters: &[Chapter],
+/// TOC entries from an NCX INDX, with no character offsets. `chapter_for_offset`
+/// maps a flow byte offset to the index of its chapter.
+fn ncx_entries(
+    entries: &[IndxEntry],
+    cncx: &[Vec<u8>],
     chapter_for_offset: &dyn Fn(usize) -> Option<usize>,
 ) -> Vec<TocEntry> {
-    let Ok((entries, cncx)) = parse_indx(db, primary) else {
-        return Vec::new();
-    };
     let mut toc = Vec::new();
-    for entry in &entries {
+    for entry in entries {
         let Some(&offset) = entry.tag(1).and_then(|v| v.first()) else {
             continue;
         };
         let label = entry
             .tag(3)
             .and_then(|v| v.first())
-            .and_then(|&o| cncx_string(&cncx, o))
+            .and_then(|&o| cncx_string(cncx, o))
             .unwrap_or_default();
         if label.trim().is_empty() {
             continue;
         }
         let depth = entry.tag(4).and_then(|v| v.first()).copied().unwrap_or(0) as usize;
         let chapter_index = chapter_for_offset(offset as usize);
-        // Resolve the label inside the chapter plain text for
-        // a character offset, when it appears verbatim.
-        let char_offset = chapter_index.and_then(|ci| {
+        toc.push(TocEntry {
+            label: label.trim().to_string(),
+            href: chapter_index.map(chapter_href).unwrap_or_default(),
+            fragment: None,
+            level: depth,
+            chapter_index,
+            at: None,
+            epub_type: None,
+        });
+        // 上限より 1 件多く持つ。切ったことは、本を作る所が知らせる。
+        if toc.len() > crate::book::MAX_TOC_ENTRIES {
+            break;
+        }
+    }
+    toc
+}
+
+/// [`ncx_entries`] of an open book: each label is looked up in the text of its
+/// chapter for a character offset.
+fn ncx_toc(
+    db: &PalmDb,
+    primary: usize,
+    chapters: &[ChapterPart],
+    chapter_for_offset: &dyn Fn(usize) -> Option<usize>,
+) -> Vec<TocEntry> {
+    let Ok((entries, cncx)) = parse_indx(db.borrowed(), primary) else {
+        return Vec::new();
+    };
+    let mut toc = ncx_entries(&entries, &cncx, chapter_for_offset);
+    for entry in &mut toc {
+        entry.at = entry.chapter_index.and_then(|ci| {
             let plain = crate::book::chapter_plain_text(chapters.get(ci)?);
-            let label_chars: Vec<char> = label.trim().chars().collect();
+            let label_chars: Vec<char> = entry.label.chars().collect();
             let plain_chars: Vec<char> = plain.chars().collect();
             if label_chars.is_empty() || label_chars.len() > plain_chars.len() {
                 return None;
             }
             (0..=plain_chars.len() - label_chars.len())
                 .find(|&i| plain_chars[i..i + label_chars.len()] == label_chars[..])
+                .map(CharOffset::new)
         });
-        toc.push(TocEntry {
-            label: label.trim().to_string(),
-            href: chapter_index
-                .map(|ci| format!("chapter{ci}.xhtml"))
-                .unwrap_or_default(),
-            fragment: None,
-            level: depth.min(10),
-            chapter_index,
-            char_offset: char_offset.map(CharOffset::new),
-            epub_type: None,
-        });
-        if toc.len() >= 10_000 {
-            break;
-        }
     }
     toc
+}
+
+/// 章の番号から作る、章の名前。
+pub(crate) fn chapter_href(index: usize) -> String {
+    format!("chapter{index}.xhtml")
+}
+
+/// KF8 の章の区切りの索引にある、各章の頭の位置。
+fn skeleton_starts(entries: &[IndxEntry]) -> Vec<usize> {
+    entries
+        .iter()
+        .take(MAX_CHAPTERS)
+        .map(|entry| entry.tag(6).and_then(|v| v.first()).copied().unwrap_or(0) as usize)
+        .collect()
+}
+
+/// 頭の位置が `starts` の章のうち、位置を含む章を引く関数。頭の位置が小さい順なら
+/// 二分して探す。そうでない索引は、後ろから探す。答えは同じになる。
+fn chapter_finder(starts: &[usize]) -> impl Fn(usize) -> Option<usize> + '_ {
+    let sorted = starts.is_sorted();
+    move |offset| {
+        let found = match sorted {
+            true => starts.partition_point(|&s| s <= offset).checked_sub(1),
+            false => starts.iter().rposition(|&s| s <= offset),
+        };
+        found.or(Some(0))
+    }
+}
+
+/// What a KF8 book's indexes say of its contents: the number of chapters and
+/// the table of contents, without the text. `Err` when an index cannot be read
+/// or its labels are over [`MAX_PARTIAL_CNCX_BYTES`].
+fn contents_from_indexes<'r>(
+    header: &Header,
+    base: usize,
+    mut records: impl FnMut(usize) -> Option<Cow<'r, [u8]>>,
+) -> std::result::Result<(usize, Vec<TocEntry>), Unlisted> {
+    let mut index = |at: usize| {
+        parse_indx_within(&mut records, base + at, MAX_PARTIAL_CNCX_BYTES)
+            .map_err(|_| Unlisted::Unreadable)?
+            .ok_or(Unlisted::LabelsTooLarge)
+    };
+    let mut starts = match header.skeleton_index {
+        Some(at) => skeleton_starts(&index(at)?.0),
+        None => Vec::new(),
+    };
+    if starts.is_empty() {
+        starts.push(0);
+    }
+    let toc = match header.ncx_index {
+        Some(at) => {
+            let (entries, cncx) = index(at)?;
+            ncx_entries(&entries, &cncx, &chapter_finder(&starts))
+        }
+        None => Vec::new(),
+    };
+    Ok((starts.len(), toc))
 }
 
 fn metadata_from(header: &Header, fallback: Option<&Header>) -> Metadata {
@@ -1301,6 +1436,9 @@ struct Facts {
     fixed_layout: bool,
     /// The declared page progression (`rtl`).
     progression: Option<String>,
+    /// The declared writing mode: `horizontal-lr`, `horizontal-rl`,
+    /// `vertical-lr` or `vertical-rl`, in lower case.
+    writing_mode: String,
 }
 
 impl Facts {
@@ -1327,15 +1465,33 @@ impl Facts {
             first_image: fallback.and_then(|f| f.first_image).or(header.first_image),
             fixed_layout: text(122).is_some_and(|v| v.eq_ignore_ascii_case("true")),
             progression: text(527),
+            writing_mode: text(525).unwrap_or_default().to_ascii_lowercase(),
+        }
+    }
+
+    /// Whether the header says the lines run downward. A book it says nothing
+    /// of may still be vertical by its stylesheets.
+    fn vertical(&self) -> bool {
+        self.writing_mode.starts_with("vertical")
+    }
+
+    /// Which way the header says the pages are turned: its page progression,
+    /// or else the end of its writing mode.
+    fn declared_progression(&self) -> Option<PageProgressionDirection> {
+        let (rtl, ltr) = (PageProgressionDirection::Rtl, PageProgressionDirection::Ltr);
+        match self.progression.as_deref() {
+            Some("rtl") => Some(rtl),
+            Some("ltr") => Some(ltr),
+            // 知らない値は、何も言っていないと扱う。
+            _ if self.writing_mode.ends_with("-rl") => Some(rtl),
+            _ if self.writing_mode.ends_with("-lr") => Some(ltr),
+            _ => None,
         }
     }
 
     fn page_progression(&self) -> PageProgressionDirection {
-        if self.progression.as_deref() == Some("rtl") {
-            PageProgressionDirection::Rtl
-        } else {
-            PageProgressionDirection::Ltr
-        }
+        self.declared_progression()
+            .unwrap_or(PageProgressionDirection::Ltr)
     }
 }
 
@@ -1343,14 +1499,24 @@ impl Facts {
 /// of 64 KiB.
 const MAX_HEADER_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Path and media type of a cover, and its bytes when within the limit.
+pub(crate) type MobiCover = (String, String, Option<Arc<[u8]>>);
+
 /// What [`read_bibliography`] reads of a MOBI book.
 pub(crate) struct MobiBibliography {
+    /// The number of chapters and the table of contents, when they were asked
+    /// for and could be told without the text.
+    pub(crate) contents: Option<(usize, Vec<TocEntry>)>,
+    /// The contents were asked for and are too large to read, so there are none.
+    pub(crate) contents_over_budget: bool,
     pub(crate) title: String,
     pub(crate) metadata: Metadata,
     /// Path and media type of the cover, and its bytes when within the limit.
-    pub(crate) cover: Option<(String, String, Option<Vec<u8>>)>,
+    pub(crate) cover: Option<MobiCover>,
     /// `None` when the header gives none: the stylesheets then decide.
     pub(crate) page_progression: Option<PageProgressionDirection>,
+    /// The header says the book is vertical.
+    pub(crate) vertical: bool,
     pub(crate) fixed_layout: bool,
     /// The text is encrypted. Headers and images are not.
     pub(crate) drm: bool,
@@ -1363,6 +1529,7 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
     mut source: R,
     title_hint: &str,
     max_cover_bytes: u64,
+    navigation: bool,
 ) -> Result<MobiBibliography> {
     let len = source.seek(SeekFrom::End(0))?;
     if len > MAX_FILE_BYTES {
@@ -1400,10 +1567,24 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
     };
     let drm = header.encryption != 0 || fallback.as_ref().is_some_and(|f| f.encryption != 0);
     let facts = Facts::of(&header, fallback.as_ref(), title_hint);
-    let page_progression = facts
-        .progression
-        .is_some()
-        .then(|| facts.page_progression());
+    let page_progression = facts.declared_progression();
+    let vertical = facts.vertical();
+
+    // MOBI6 の章の区切りは本文の中にあるので、ここでは KF8 だけを読む。
+    let kf8 = header.version >= 8 || header.skeleton_index.is_some();
+    let contents = (navigation && kf8 && !drm).then(|| {
+        contents_from_indexes(&header, boundary.unwrap_or(0), |index| {
+            let bytes = record(index, MAX_HEADER_RECORD_BYTES + 1).ok()?;
+            (bytes.len() <= MAX_HEADER_RECORD_BYTES).then_some(Cow::Owned(bytes))
+        })
+    });
+    let contents_over_budget = matches!(contents, Some(Err(Unlisted::LabelsTooLarge)));
+    let contents = contents.and_then(std::result::Result::ok);
+    // 目次を引けなければ本を開くので、ここで表紙の画像は読まない。
+    let max_cover_bytes = match navigation && contents.is_none() && !contents_over_budget {
+        true => 0,
+        false => max_cover_bytes,
+    };
 
     // Walk the resource records up to the cover's, reading their first bytes.
     let mut cover = None;
@@ -1427,15 +1608,11 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
                     break;
                 }
                 if index == offset {
-                    let bytes = if max_cover_bytes > 0 && size as u64 <= max_cover_bytes {
-                        Some(record(first + index, size)?)
-                    } else {
-                        None
-                    };
+                    let wanted = max_cover_bytes > 0 && size as u64 <= max_cover_bytes;
                     cover = Some((
                         resource_image_href(index, ext),
                         format!("image/{ext}"),
-                        bytes,
+                        wanted.then_some((start, size)),
                     ));
                 }
             }
@@ -1444,11 +1621,27 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
             }
         }
     }
+    // 表紙の大きさの確保は 1 回で、写しを作らない。
+    let cover = match cover {
+        Some((href, media_type, Some((start, size)))) => {
+            let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, size).collect();
+            if let Some(buffer) = Arc::get_mut(&mut bytes) {
+                source.seek(SeekFrom::Start(start as u64))?;
+                source.read_exact(buffer)?;
+            }
+            Some((href, media_type, Some(bytes)))
+        }
+        Some((href, media_type, None)) => Some((href, media_type, None)),
+        None => None,
+    };
     Ok(MobiBibliography {
+        contents,
+        contents_over_budget,
         title: facts.title,
         metadata: facts.metadata,
         cover,
         page_progression,
+        vertical,
         fixed_layout: facts.fixed_layout,
         drm,
     })
@@ -1517,7 +1710,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<BookParts
     let mut book = BookParts {
         title: facts.title.clone(),
         metadata: facts.metadata.clone(),
-        images: crate::book::shared_images(images),
+        images,
         fonts,
         page_progression: facts.page_progression(),
         fixed_layout: facts.fixed_layout,
@@ -1527,6 +1720,10 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<BookParts
     if let Some(Some(href)) = facts
         .cover_offset
         .and_then(|offset| images_by_index.get(offset))
+        .filter(|href| {
+            href.as_ref()
+                .is_some_and(|href| book.images.contains_key(href))
+        })
     {
         let ext = href.rsplit('.').next().unwrap_or("jpg");
         book.cover = Some(Cover::new(href.clone(), format!("image/{ext}")));
@@ -1541,11 +1738,12 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<BookParts
         return Err(Error::missing("mobi chapters"));
     }
     crate::html::warn_pictures_not_in_book(&mut book);
-    if book.css.to_ascii_lowercase().contains("vertical-rl")
+    if facts.vertical()
+        || book.css.to_ascii_lowercase().contains("vertical-rl")
         || book.css.to_ascii_lowercase().contains("vertical-lr")
     {
         book.vertical = true;
-        if facts.progression.is_none() {
+        if facts.declared_progression().is_none() {
             book.page_progression = PageProgressionDirection::Rtl;
         }
     }
@@ -1573,6 +1771,7 @@ fn build_mobi6(
             .find('>')
             .map(|e| at + e + 1)
             .unwrap_or(html.len());
+        // 上限を超える改ページは、最後の章の中に残る。本文は落ちないので知らせない。
         if end < html.len() && starts.len() < MAX_CHAPTERS {
             starts.push(end);
         }
@@ -1603,7 +1802,7 @@ fn build_mobi6(
         book.chapters.push(chapter);
     }
     if let Some(ncx) = header.ncx_index {
-        if parse_indx(db, base + ncx).is_err() {
+        if parse_indx(db.borrowed(), base + ncx).is_err() {
             book.warn(BookWarningKind::TocUnreadable, None);
         }
         book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);
@@ -1622,6 +1821,7 @@ fn build_kf8(
     // FDST splits the flow into HTML (flow 0) and CSS flows.
     let mut html_end = flow.len();
     let mut css = String::new();
+    let mut css_left_out = false;
     if let Some(flows) = fdst_flows(db, base, header) {
         let ranges: Vec<(usize, usize)> = flows
             .iter()
@@ -1633,11 +1833,16 @@ fn build_kf8(
         // 2 つ目以降の流れは CSS として読む。SVG のページの流れ（`kindle:flow:` の参照）は
         // まだ描かない。
         for &(start, end) in &ranges[1..] {
-            if end > start && css.len() < MAX_CSS_BYTES {
+            if end > start && css.len() >= MAX_CSS_BYTES {
+                css_left_out = true;
+            } else if end > start {
                 css.push_str(&decode_text(&flow[start..end], header.encoding));
                 css.push('\n');
             }
         }
+    }
+    if css_left_out || css.len() > MAX_CSS_BYTES {
+        book.warn(BookWarningKind::LimitReached(crate::Limit::CssBytes), None);
     }
     crate::book::truncate_to_char_boundary(&mut css, MAX_CSS_BYTES);
     // @font-face sources reference FONT records through
@@ -1652,11 +1857,11 @@ fn build_kf8(
     // follow their skeleton in the flow in sequence order;
     // each fragment's label is the absolute insert position.
     let skeletons = match header.skeleton_index {
-        Some(at) => parse_indx(db, base + at)?.0,
+        Some(at) => parse_indx(db.borrowed(), base + at)?.0,
         None => Vec::new(),
     };
     let fragments = match header.fragment_index {
-        Some(at) => parse_indx(db, base + at)?.0,
+        Some(at) => parse_indx(db.borrowed(), base + at)?.0,
         None => Vec::new(),
     };
     struct Frag {
@@ -1700,6 +1905,9 @@ fn build_kf8(
             .push(make_chapter(0, wrap_chapter(&book.title, &rewritten)));
         skeleton_starts.push(0);
     } else {
+        if skeletons.len() > MAX_CHAPTERS {
+            book.warn(BookWarningKind::LimitReached(crate::Limit::Chapters), None);
+        }
         for (skel_index, entry) in skeletons.iter().enumerate().take(MAX_CHAPTERS) {
             crate::cancel::check()?;
             let geom = entry.tag(6).unwrap_or(&[]);
@@ -1749,11 +1957,8 @@ fn build_kf8(
         }
     }
     if let Some(ncx) = header.ncx_index {
-        let starts = skeleton_starts.clone();
-        let chapter_for_offset = move |offset: usize| -> Option<usize> {
-            starts.iter().rposition(|&s| s <= offset).or(Some(0))
-        };
-        if parse_indx(db, base + ncx).is_err() {
+        let chapter_for_offset = chapter_finder(&skeleton_starts);
+        if parse_indx(db.borrowed(), base + ncx).is_err() {
             book.warn(BookWarningKind::TocUnreadable, None);
         }
         book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);
@@ -2048,6 +2253,317 @@ mod tests {
             out.extend_from_slice(record);
         }
         out
+    }
+
+    /// 索引の頭のレコードと、データのレコード 1 つ。`rows` は
+    /// （タグ、値の組の大きさ、ビット）の表で、`entries` は項目の中身、
+    /// `offsets` は位置の表に書く、項目の番号の並び。
+    fn index_with(rows: &[(u8, u8, u8)], entries: &[Vec<u8>], offsets: &[usize]) -> Vec<u8> {
+        let (primary, data) = index_parts(rows, entries, offsets, 1);
+        palmdb_with(&[&primary, &data])
+    }
+
+    /// [`index_with`] の 2 つのレコード。頭はデータのレコードを `records` 個と言う。
+    fn index_parts(
+        rows: &[(u8, u8, u8)],
+        entries: &[Vec<u8>],
+        offsets: &[usize],
+        records: u32,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut primary = vec![0u8; 192];
+        primary[..4].copy_from_slice(b"INDX");
+        primary[24..28].copy_from_slice(&records.to_be_bytes());
+        primary[36..40].copy_from_slice(&(offsets.len() as u32).to_be_bytes());
+        primary[180..184].copy_from_slice(&192u32.to_be_bytes());
+        primary.extend_from_slice(b"TAGX");
+        primary.extend_from_slice(&(12 + 4 * rows.len() as u32).to_be_bytes());
+        primary.extend_from_slice(&1u32.to_be_bytes());
+        for &(number, size, mask) in rows {
+            primary.extend_from_slice(&[number, size, mask, 0]);
+        }
+        let mut data = vec![0u8; 192];
+        data[..4].copy_from_slice(b"INDX");
+        let at: Vec<usize> = entries
+            .iter()
+            .map(|entry| {
+                let at = data.len();
+                data.extend_from_slice(entry);
+                at
+            })
+            .collect();
+        let idxt = data.len() as u32;
+        data[20..24].copy_from_slice(&idxt.to_be_bytes());
+        data[24..28].copy_from_slice(&(offsets.len() as u32).to_be_bytes());
+        data.extend_from_slice(b"IDXT");
+        for &entry in offsets {
+            data.extend_from_slice(&(at[entry] as u16).to_be_bytes());
+        }
+        (primary, data)
+    }
+
+    /// 見本の本に、目次の索引を足した本。索引のデータのレコードを `records` 回並べ、
+    /// 1 つのレコードには、段が `depths` の項目を入れる。
+    fn with_contents(depths: &[u8], records: usize) -> Vec<u8> {
+        let entries: Vec<Vec<u8>> = depths
+            .iter()
+            // 名前、持つタグの印、本文の位置、題の位置、段。
+            .map(|&depth| vec![1, b'a', 7, 0x80, 0x80, 0x80 | depth])
+            .collect();
+        let offsets: Vec<usize> = (0..entries.len()).collect();
+        let rows = [(1, 1, 1), (3, 1, 2), (4, 1, 4)];
+        let (mut primary, data) = index_parts(&rows, &entries, &offsets, records as u32);
+        primary[52..56].copy_from_slice(&1u32.to_be_bytes());
+        let db = PalmDb::parse(include_bytes!("../tests/fixtures/sample.mobi")).unwrap();
+        let mut all: Vec<Vec<u8>> = (0..db.records.len())
+            .map(|index| db.record(index).unwrap().to_vec())
+            .collect();
+        let at = all.len() as u32;
+        all[0][16 + 228..16 + 232].copy_from_slice(&at.to_be_bytes());
+        all.push(primary);
+        all.extend(std::iter::repeat_n(data, records));
+        all.push(vec![0x81, b'e']);
+        let all: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+        palmdb_with(&all)
+    }
+
+    #[test]
+    fn contents_past_their_limits_are_told() {
+        use crate::{BookWarningKind, Limit};
+        let limit = BookWarningKind::LimitReached(Limit::TocEntries);
+        let open = |bytes: &[u8]| parse_mobi_book(bytes, "x").unwrap().into_book();
+        let told = |book: &crate::Book| book.warnings().iter().any(|w| w.kind == limit);
+        let deepest = crate::book::MAX_TOC_LEVEL as u8;
+        for (depth, past) in [(deepest, false), (deepest + 1, true)] {
+            let book = open(&with_contents(&[0, depth], 1));
+            let levels: Vec<usize> = book.toc.iter().map(|e| e.level).collect();
+            assert_eq!(levels, [0, usize::from(deepest)]);
+            assert_eq!(told(&book), past, "{depth}");
+        }
+        for (records, past) in [(5, false), (6, true)] {
+            let book = open(&with_contents(&[0; 2000], records));
+            assert_eq!(book.toc.len(), crate::book::MAX_TOC_ENTRIES);
+            assert_eq!(told(&book), past, "{records}");
+        }
+    }
+
+    /// 名前が "a" で、値が `count` 個の項目。
+    fn entry_with(count: u32) -> Vec<u8> {
+        let mut entry = vec![1, b'a', 3];
+        let mut digits = vec![(count & 0x7f) as u8 | 0x80];
+        let mut rest = count >> 7;
+        while rest > 0 {
+            digits.push((rest & 0x7f) as u8);
+            rest >>= 7;
+        }
+        digits.reverse();
+        entry.extend(digits);
+        entry.extend(std::iter::repeat_n(0x81, count as usize));
+        entry
+    }
+
+    fn indexed(bytes: &[u8]) -> Result<usize> {
+        let db = PalmDb::parse(bytes)?;
+        parse_indx(db.borrowed(), 0).map(|(entries, _)| entries.len())
+    }
+
+    #[test]
+    fn an_index_is_read_within_its_limits() {
+        let entries = [entry_with(4), entry_with(4)];
+        let plain = index_with(&[(1, 1, 3)], &entries, &[0, 1]);
+        assert_eq!(indexed(&plain).unwrap(), 2);
+
+        let over = |bytes: &[u8]| indexed(bytes).map_err(|error| error.kind());
+        // 項目が読む量の和は、レコードの長さまで。
+        let shared = index_with(&[(1, 1, 3)], &[entry_with(100)], &[0; 50]);
+        assert_eq!(over(&shared), Err(crate::ErrorKind::LimitExceeded));
+        // タグの表の行。
+        let rows = vec![(1, 1, 0); MAX_TAGX_ROWS + 1];
+        let rows = index_with(&rows, &[vec![1, b'a', 0]], &[0]);
+        assert_eq!(over(&rows), Err(crate::ErrorKind::LimitExceeded));
+        // 値の数の和。どのレコードも、項目の読む量はレコードに収まる。
+        let mut entry = entry_with(10_000);
+        entry.extend(std::iter::repeat_n(0x81, 10_000 * 199));
+        let (primary, data) = index_parts(&[(1, 200, 3)], &[entry], &[0], 2);
+        let many = palmdb_with(&[&primary, &data, &data]);
+        assert_eq!(over(&many), Err(crate::ErrorKind::LimitExceeded));
+    }
+
+    #[test]
+    fn reading_an_index_stops_between_its_entries_when_cancelled() {
+        let entries = vec![entry_with(1); 500];
+        let offsets: Vec<usize> = (0..entries.len()).collect();
+        let bytes = index_with(&[(1, 1, 3)], &entries, &offsets);
+        let token = crate::CancelToken::new();
+        let (found, looks) = crate::cancel::tests::cancelling_at(100, || {
+            crate::cancel::scope(Some(&token), || indexed(&bytes))
+        });
+        assert_eq!(
+            found.map_err(|e| e.kind()),
+            Err(crate::ErrorKind::Cancelled)
+        );
+        // 100 回目で取り消し、その次は呼び元が終わりに見る 1 回だけである。
+        assert_eq!(looks, 101);
+    }
+
+    /// `bytes` の見出しから欄 `without` を除き、書字方向の欄（525）を `value` にした本。
+    fn with_writing_mode(bytes: &[u8], without: u32, value: &str) -> Vec<u8> {
+        with_exth(bytes, without, 525, value)
+    }
+
+    /// `bytes` の見出しから欄 `without` を除き、欄 `kind` に `value` を足した本。
+    fn with_exth(bytes: &[u8], without: u32, kind: u32, value: &str) -> Vec<u8> {
+        let db = PalmDb::parse(bytes).unwrap();
+        let records: Vec<Vec<u8>> = (0..db.records.len())
+            .map(|index| {
+                let mut record = db.record(index).unwrap().to_vec();
+                if record.get(16..20) != Some(b"MOBI".as_slice()) {
+                    return record;
+                }
+                let at = record.windows(4).position(|w| w == b"EXTH").unwrap();
+                let (length, count) = (
+                    be_u32(&record, at + 4).unwrap(),
+                    be_u32(&record, at + 8).unwrap(),
+                );
+                let mut next = at + 12;
+                for _ in 0..count {
+                    if be_u32(&record, next).unwrap() == without {
+                        record[next..next + 4].copy_from_slice(&999u32.to_be_bytes());
+                    }
+                    next += be_u32(&record, next + 4).unwrap() as usize;
+                }
+                let mut added = kind.to_be_bytes().to_vec();
+                added.extend_from_slice(&(8 + value.len() as u32).to_be_bytes());
+                added.extend_from_slice(value.as_bytes());
+                // 書名は見出しの欄より後ろにあるので、位置もずらす。
+                let name = be_u32(&record, 84).unwrap();
+                record[84..88].copy_from_slice(&(name + added.len() as u32).to_be_bytes());
+                record[at + 4..at + 8]
+                    .copy_from_slice(&(length + added.len() as u32).to_be_bytes());
+                record[at + 8..at + 12].copy_from_slice(&(count + 1).to_be_bytes());
+                record.splice(at + 12..at + 12, added);
+                record
+            })
+            .collect();
+        let records: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        palmdb_with(&records)
+    }
+
+    #[test]
+    fn the_writing_mode_of_the_header_decides_before_the_stylesheets() {
+        use crate::WritingMode::Vertical;
+        use PageProgressionDirection::{Ltr, Rtl};
+        let across = include_bytes!("../tests/fixtures/sample.mobi");
+        let down = include_bytes!("../tests/fixtures/sample.azw3");
+        // （本、除く欄、書字方向の欄、開いた本の向き、頁の送り、開かずに分かる向き）
+        type Case = (
+            &'static [u8],
+            u32,
+            &'static str,
+            bool,
+            PageProgressionDirection,
+            bool,
+        );
+        let cases: [Case; 5] = [
+            (across, 0, "vertical-rl", true, Rtl, true),
+            (across, 0, "Vertical-LR", true, Ltr, true),
+            (across, 0, "horizontal-rl", false, Rtl, false),
+            (down, 527, "horizontal-lr", true, Ltr, false),
+            (down, 0, "horizontal-lr", true, Rtl, false),
+        ];
+        for (bytes, without, value, vertical, progression, told) in cases {
+            let bytes = with_writing_mode(bytes, without, value);
+            let book = parse_mobi_book(&bytes, "x").unwrap();
+            let what = format!("{value}, without {without}");
+            assert_eq!(book.vertical, vertical, "{what}");
+            assert_eq!(book.page_progression, progression, "{what}");
+            let info = crate::OpenOptions::default()
+                .open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Mobi)
+                .unwrap();
+            assert_eq!(info.writing_mode(), told.then_some(Vertical), "{what}");
+            assert_eq!(info.page_progression(), Some(progression), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_page_progression_leaves_it_to_the_writing_mode() {
+        let down = include_bytes!("../tests/fixtures/sample.azw3");
+        let bytes = with_writing_mode(down, 527, "vertical-rl");
+        for value in ["default", ""] {
+            let bytes = with_exth(&bytes, 0, 527, value);
+            let book = parse_mobi_book(&bytes, "x").unwrap();
+            assert_eq!(
+                book.page_progression,
+                PageProgressionDirection::Rtl,
+                "{value:?}"
+            );
+            let info =
+                crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Mobi).unwrap();
+            assert_eq!(
+                info.page_progression(),
+                Some(PageProgressionDirection::Rtl),
+                "{value:?}"
+            );
+        }
+    }
+
+    /// 表紙の欄が画像でない記録を指す本は、どちらの道でも表紙が無い。
+    #[test]
+    fn a_cover_record_that_is_not_an_image_is_no_cover_either_way() {
+        let bytes = include_bytes!("../tests/fixtures/sample.azw3");
+        let db = PalmDb::parse(bytes).unwrap();
+        let header = Header::parse(db.record(0).unwrap()).unwrap();
+        let cover = header.first_image.unwrap() + header.exth_u32(201).unwrap() as usize;
+        let mut font = b"FONT".to_vec();
+        for value in [4u32, 0, 24, 0, 0] {
+            font.extend_from_slice(&value.to_be_bytes());
+        }
+        font.extend_from_slice(b"OTTO");
+        let records: Vec<&[u8]> = (0..db.records.len())
+            .map(|index| match index == cover {
+                true => font.as_slice(),
+                false => db.record(index).unwrap(),
+            })
+            .collect();
+        let bytes = palmdb_with(&records);
+        let book = parse_mobi_book(&bytes, "x").unwrap();
+        assert!(book.cover.is_none(), "{:?}", book.cover);
+        let info =
+            crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Mobi).unwrap();
+        assert!(info.cover().is_none() && info.is_cover_known());
+    }
+
+    #[test]
+    fn labels_over_the_limit_of_a_partial_reading_are_left_to_the_full_one() {
+        let (primary, data) = index_parts(&[(1, 1, 3)], &[entry_with(1)], &[0], 1);
+        let header = Header {
+            ncx_index: Some(0),
+            ..Default::default()
+        };
+        // 題の字のレコードは 1 つ 1 MiB。
+        let read = |count: u32| {
+            let mut primary = primary.clone();
+            primary[52..56].copy_from_slice(&count.to_be_bytes());
+            contents_from_indexes(&header, 0, |index| {
+                Some(match index {
+                    0 => primary.clone().into(),
+                    1 => data.clone().into(),
+                    _ => vec![0u8; 1 << 20].into(),
+                })
+            })
+        };
+        assert!(read(16).is_ok());
+        assert_eq!(read(17), Err(super::Unlisted::LabelsTooLarge));
+    }
+
+    #[test]
+    fn chapters_are_found_the_same_whether_their_starts_are_in_order() {
+        for starts in [vec![0, 10, 10, 30], vec![5, 30, 10, 0], vec![7, 9], vec![]] {
+            let find = chapter_finder(&starts);
+            for offset in 0..40 {
+                let expected = starts.iter().rposition(|&s| s <= offset).or(Some(0));
+                assert_eq!(find(offset), expected, "{starts:?} {offset}");
+            }
+        }
     }
 
     fn fdst_record(flows: usize, declared: u32) -> Vec<u8> {

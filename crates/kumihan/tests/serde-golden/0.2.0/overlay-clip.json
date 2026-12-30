@@ -1,0 +1,21 @@
+{
+  "fragment": "p1",
+  "audio_href": "c2.mp3",
+  "clip_begin_ms": 1000,
+  "clip_end_ms": null,
+  "chapter_index": 1,
+  "overlay_index": 0,
+  "clip_index": 0,
+  "structures": [
+    {
+      "epub_type": "table",
+      "element": 1
+    }
+  ],
+  "range": {
+    "chapter": 1,
+    "start": 0,
+    "end": 4
+  },
+  "anchor": "matched"
+}

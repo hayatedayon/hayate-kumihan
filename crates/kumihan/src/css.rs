@@ -17,14 +17,23 @@
 use crate::color::Color;
 use crate::display::{ClipCoord, ClipPath, FilterFn, Gradient, GradientKind, Shadow};
 use crate::html::ElemRef;
+use crate::layout::hyphenate::WordLang;
 use crate::PageSide;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub(crate) mod explain;
+mod image_set;
+mod read;
+mod rotate;
+mod table_hints;
 mod valid;
 mod wide;
+
+pub(crate) use image_set::{image_url, supported_image_type};
 
 /// スタイルシートのセレクタが要求する要素間の関係（兄弟・子孫）。
 /// 組版前の XHTML 解析で不要な関係リスト構築を省くために使う。
@@ -35,6 +44,10 @@ pub(crate) struct SelectorRelations {
     pub has_tree: bool,
     /// `<br>` に当たりうる指定が、兄弟の並びで相手を選ぶ。`<br>` の行を使い回せない。
     pub br_order: bool,
+    /// 兄弟の中の位置（`:first-child`・`:nth-*()` など）で相手を選ぶ指定がある。
+    pub positional: bool,
+    /// 表の役を作りうる `display` の宣言がある。
+    pub table_display: bool,
 }
 
 impl SelectorRelations {
@@ -48,7 +61,14 @@ impl SelectorRelations {
             next_siblings: true,
             has_tree: true,
             br_order: true,
+            positional: true,
+            table_display: true,
         }
+    }
+
+    /// 兄弟の中の位置が違うだけの要素が、同じスタイルになると言えるか。
+    pub(crate) const fn position_free(self) -> bool {
+        !(self.prev_siblings || self.next_siblings || self.has_tree || self.positional)
     }
 
     /// 規則のセレクタ 1 つが要る関係を足す。`sets_display` は、その規則が `display` を
@@ -65,11 +85,15 @@ impl SelectorRelations {
             next_siblings,
             has_tree,
             br_order,
+            positional,
+            table_display,
         } = other;
         self.prev_siblings |= prev_siblings;
         self.next_siblings |= next_siblings;
         self.has_tree |= has_tree;
         self.br_order |= br_order;
+        self.positional |= positional;
+        self.table_display |= table_display;
     }
 }
 
@@ -83,6 +107,8 @@ pub struct StyleSheet {
     rules_universal: Vec<usize>,
     /// 擬似要素名（`before`・`after`・`marker`・`first-line`・`first-letter` 等）ごとのルール索引。
     rules_by_pseudo: HashMap<String, Vec<usize>>,
+    /// どれかの宣言の値に `lh`（`rlh`）があるか。無いシートでは、行の高さの先読みを飛ばす。
+    uses_lh: bool,
     /// セレクタが参照する兄弟・子孫関係の種別。
     relations: SelectorRelations,
     pub font_faces: Vec<FontFace>,
@@ -103,8 +129,28 @@ pub struct StyleSheet {
     anon_layer_count: usize,
     /// 規則の値で名前に置き換えた `data:` の URL。
     pub(crate) data_urls: HashMap<String, Arc<str>>,
+    /// 既定のスタイルシート。解析は 1 回で、本の CSS の結果はどれも同じものを指す。
+    ua: Option<std::sync::Arc<StyleSheet>>,
     /// 利用者のスタイルシート。本の CSS と別に 1 回だけ解析し、照合で両方を引く。
     user: Option<std::sync::Arc<StyleSheet>>,
+    /// 読みの覚え。`interned` と同じく、解析の間だけ持つ。
+    read_memo: read::Memo,
+    /// 解析の間だけ使う、宣言の文字列の控え。
+    interned: std::collections::HashSet<std::sync::Arc<str>>,
+    /// 解析の間だけ使う、入れ子の規則が使える残りの枠（バイト）。入れ子は親のセレクタを 1 つだけ
+    /// 持って分け合うが、照合は子の規則ごとに親をたどるので、親を子に書き写したときの字の長さを
+    /// 元の CSS の長さに比例する量までにする。
+    nesting_left: usize,
+    /// 規則が持つセレクタの合計（[`MAX_SELECTORS_PER_SHEET`] まで）。
+    selectors_held: usize,
+    /// `@font-face` だけを読んでいる（[`StyleSheet::font_faces_of`]）。
+    faces_only: bool,
+    /// `@font-face` の数か、`unicode-range` の範囲の数の上限で、落とした物がある。
+    faces_cut: bool,
+    /// 字体を読むときに、拾った `@font-face` の規則の文を控える先。
+    face_rules: Option<String>,
+    /// CSS を読む上限（規則の数、入れ子の枠、問い合わせの長さ）で、当たらなくした規則がある。
+    left_out: bool,
     /// 本か利用者の CSS に `light-dark(` か `color-scheme` がある。無ければ、カスケードは
     /// 宣言をその 2 つのためになめない。
     scheme_words: bool,
@@ -162,12 +208,14 @@ pub enum TransformFn {
     Matrix([f32; 6]),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FontFace {
     pub family: String,
     /// Raw `src` URL (first `url(...)`), unresolved.
     pub src: String,
+    /// `src` の 2 つ目からの URL。前の物が読めないときに、書かれた順に試す。
+    pub(crate) other_srcs: Vec<String>,
     /// `font-weight` descriptor: single weight, or the low end of a
     /// variable-font range (`font-weight: 100 900`).
     pub weight: Option<u16>,
@@ -202,6 +250,12 @@ pub struct FontFace {
         )
     )]
     pub stretch: Option<(f32, f32)>,
+    /// `unicode-range` の範囲を、数の上限で落とした。
+    pub(crate) ranges_cut: bool,
+    /// `size-adjust`、`ascent-override`、`descent-override`、`line-gap-override` の順の
+    /// 割合（100% が 1）。書かれていない物と `normal` は `None`。
+    /// 組版はまだ使わない。
+    pub(crate) metrics: [Option<f32>; 4],
 }
 
 /// 規則の出どころ。
@@ -225,27 +279,32 @@ mod tier {
 
 #[derive(Debug, Clone)]
 struct Rule {
-    selectors: Vec<Selector>,
-    decls: Vec<(String, String, bool)>, // (property, value, important)
+    /// 入れ子の子の規則と `@scope` は、親のセレクタをこれと分け合う。
+    selectors: Arc<[Selector]>,
+    decls: Box<[Declaration]>,
     /// `decls` のどれかの値に `light-dark(` がある。
     light_dark: bool,
     order: usize,
     origin: Origin,
     /// Enclosing `@media` / `@supports` conditions (all must hold).
-    conditions: Vec<Condition>,
+    /// 同じ `@media` などの中の規則は、1 つを分け合う。
+    conditions: Arc<[Condition]>,
     /// Cascade layer rank (index into the sheet's layer order);
     /// `None` = unlayered, which wins over layered for normal
     /// declarations and loses for `!important` ones.
     layer: Option<usize>,
     /// Enclosing `@scope`, when any.
-    scope: Option<ScopeCond>,
+    scope: Option<Arc<ScopeCond>>,
 }
+
+/// 規則の宣言（プロパティ、値、`!important`、値を読んだ結果）。同じ文字列は、シートの中で 1 つを分け合う。
+type Declaration = (std::sync::Arc<str>, std::sync::Arc<str>, bool, read::Read);
 
 /// One `@scope` condition: a scoping-root selector list and an
 /// optional scope-limit selector list.
 #[derive(Debug, Clone)]
 struct ScopeCond {
-    root: Vec<Selector>,
+    root: Arc<[Selector]>,
     limit: Vec<Selector>,
 }
 
@@ -255,18 +314,110 @@ struct ScopeCond {
 /// property set at parse time.
 #[derive(Debug, Clone)]
 enum Condition {
-    Media(String),
+    Media(Arc<MediaQuery>),
     Supports(bool),
     /// `@container style(--name: value)`: evaluated against
     /// the inherited custom properties at resolve time.
-    ContainerStyle(String, String),
+    ContainerStyle(Arc<str>, Arc<str>),
+}
+
+impl Condition {
+    /// 画面の大きさや配色が分からなくても、合わないと決まる条件でないか。
+    fn may_hold(&self) -> bool {
+        match self {
+            Self::Media(query) => media_may_match(&query.text),
+            Self::Supports(holds) => *holds,
+            Self::ContainerStyle(..) => true,
+        }
+    }
+}
+
+/// `query`（`@media` の問い合わせの並び）に合う画面がありうるか。媒体の種類だけで決め、
+/// 大きさや配色の条件は合いうるとする。
+pub(crate) fn media_may_match(query: &str) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    query.is_empty()
+        || query.split(',').any(|single| {
+            let single = single.trim();
+            if let Some(rest) = single.strip_prefix("not ") {
+                return !matches!(rest.trim(), "screen" | "all");
+            }
+            let rest = single.strip_prefix("only ").unwrap_or(single).trim();
+            let first = rest.split(" and ").next().unwrap_or("").trim();
+            first.is_empty() || first.starts_with('(') || matches!(first, "screen" | "all")
+        })
+}
+
+/// 小文字にした `@media` の問い合わせ。`id` は組版の中で答えを覚える鍵。
+#[derive(Debug)]
+struct MediaQuery {
+    id: u64,
+    text: Box<str>,
+}
+
+/// 問い合わせの `id` と、答えが依る値（画面の幅と高さと根の字の大きさ、暗い配色か）。
+type MediaKey = (u64, [u32; 3], bool);
+
+/// 組版 1 回の間の `@media` の答え。
+#[derive(Debug, Default)]
+pub(crate) struct MediaAnswers(RefCell<HashMap<MediaKey, bool>>);
+
+impl MediaAnswers {
+    fn answer(&self, query: &MediaQuery, ctx: &ResolveContext) -> bool {
+        let key = (
+            query.id,
+            [ctx.page_width, ctx.page_height, ctx.root_font_size].map(f32::to_bits),
+            matches!(ctx.color_scheme, crate::ColorScheme::Dark),
+        );
+        *self
+            .0
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| eval_lowercase_media(&query.text, ctx))
+    }
+}
+
+/// 入れ子の子の規則の `&` が指す、親の規則のセレクタ。子は写さずに分け合い、`:is()` と同じく照らす。
+#[derive(Debug)]
+struct NestParent {
+    selectors: Arc<[Selector]>,
+    /// 並びの中でいちばん強い詳細度。
+    specificity: (u32, u32, u32),
+    /// 子ごとに親をたどり直さないように、1 度だけ調べて控える。
+    relations: SelectorRelations,
+    br_order: bool,
+    /// 親を子に書き写したときの字の長さ（上からの見積もり）。枠に数える。
+    len: usize,
+    /// 親を子に書き写したときの括弧の入れ子の深さ。
+    depth: usize,
+}
+
+impl NestParent {
+    fn new(selectors: Arc<[Selector]>, len: usize, depth: usize) -> Arc<Self> {
+        let mut relations = SelectorRelations::default();
+        for selector in selectors.iter() {
+            record_selector_relations(selector, &mut relations);
+        }
+        Arc::new(Self {
+            specificity: selectors
+                .iter()
+                .map(|s| s.specificity)
+                .max()
+                .unwrap_or_default(),
+            br_order: selectors.iter().any(br_by_order),
+            relations,
+            selectors,
+            len,
+            depth,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Selector {
     /// Compounds left to right; each carries the combinator joining it
     /// to the previous compound (`None` for the first).
-    parts: Vec<(Option<Combinator>, Compound)>,
+    parts: Box<[(Option<Combinator>, Compound)]>,
     specificity: (u32, u32, u32),
 }
 
@@ -280,15 +431,39 @@ enum Combinator {
 
 #[derive(Debug, Clone, Default)]
 struct Compound {
+    tag: Option<Box<str>>,
+    id: Option<Box<str>>,
+    classes: Box<[Box<str>]>,
+    /// まれにしか書かれない指定。無ければ場所を取らない。
+    rare: Option<Box<RareCompound>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RareCompound {
     /// Namespace selector (`ns|tag`, `*|tag`, `|tag`);
     /// `None` = no prefix written.
     namespace: Option<NsSel>,
-    tag: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
     attrs: Vec<AttrSelector>,
     pseudos: Vec<Pseudo>,
     pseudo_element: Option<String>,
+}
+
+impl Compound {
+    fn namespace(&self) -> Option<&NsSel> {
+        self.rare.as_ref()?.namespace.as_ref()
+    }
+
+    fn attrs(&self) -> &[AttrSelector] {
+        self.rare.as_ref().map_or(&[], |rare| &rare.attrs)
+    }
+
+    fn pseudos(&self) -> &[Pseudo] {
+        self.rare.as_ref().map_or(&[], |rare| &rare.pseudos)
+    }
+
+    fn pseudo_element(&self) -> Option<&str> {
+        self.rare.as_ref()?.pseudo_element.as_deref()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +492,8 @@ enum NsSel {
 struct MatchCtx<'a> {
     namespaces: &'a [(String, String)],
     scope_index: Option<usize>,
+    /// 既定のシートの規則を照らしている。
+    ua: bool,
     /// [`ResolveContext::match_work`]。
     work: Option<&'a Cell<u64>>,
 }
@@ -361,6 +538,11 @@ enum Pseudo {
     /// `:scope` (and the nesting selector `&`): the scoping
     /// root element; outside `@scope`, the document root.
     Scope,
+    /// 入れ子の規則の `&`。`times` は 1 つの複合セレクタに書いた回数で、詳細度に掛ける。
+    Nest {
+        parent: Arc<NestParent>,
+        times: u32,
+    },
     /// Attribute-driven state: checked/disabled/enabled/
     /// required/optional/read-only/read-write/placeholder-shown/
     /// default/indeterminate/valid/invalid/in-range/out-of-range.
@@ -452,10 +634,10 @@ fn read_ident(s: &str) -> Option<(String, &str)> {
 }
 
 fn parse_nth(arg: &str) -> Option<(i32, i32, Option<String>)> {
-    let lower = arg.trim().to_ascii_lowercase();
+    let lower = ascii_lower(arg.trim());
     let (expr, of) = match lower.split_once(" of ") {
         Some((e, o)) => (e.trim().to_string(), Some(o.trim().to_string())),
-        None => (lower.clone(), None),
+        None => (lower.to_string(), None),
     };
     let expr = expr.replace(' ', "");
     let (a, b) = match expr.as_str() {
@@ -566,6 +748,33 @@ pub enum Display {
     /// `display: contents`: 箱を作らず、中身だけを残す。
     Contents,
     None,
+    InlineTable,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableRow,
+    TableCell,
+    TableColumnGroup,
+    TableColumn,
+    TableCaption,
+}
+
+impl Display {
+    /// 箱の作り方が塊と同じ値。表の中の値は、組版がまだ読み分けず、塊として組む。
+    pub(crate) fn is_block_like(self) -> bool {
+        matches!(
+            self,
+            Display::Block
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableColumnGroup
+                | Display::TableColumn
+                | Display::TableCaption
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -644,15 +853,50 @@ macro_rules! css_keywords {
     };
 }
 
-css_keywords! {
-    /// `background-repeat`。
-    BackgroundRepeat {
-        Repeat => "repeat",
-        NoRepeat => "no-repeat",
-        RepeatX => "repeat-x",
-        RepeatY => "repeat-y",
-        Space => "space",
-        Round => "round",
+/// `background-repeat` の 1 つの向き。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepeatStyle {
+    Repeat,
+    NoRepeat,
+    Space,
+    Round,
+}
+
+/// `background-repeat`。横と縦の向き。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BackgroundRepeat {
+    pub(crate) x: RepeatStyle,
+    pub(crate) y: RepeatStyle,
+}
+
+impl BackgroundRepeat {
+    pub(crate) const BOTH: Self = Self {
+        x: RepeatStyle::Repeat,
+        y: RepeatStyle::Repeat,
+    };
+
+    /// 小文字の 1 語か 2 語を読む。`repeat-x` と `repeat-y` は 1 語だけで書く。
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let axis = |word: &str| match word {
+            "repeat" => Some(RepeatStyle::Repeat),
+            "no-repeat" => Some(RepeatStyle::NoRepeat),
+            "space" => Some(RepeatStyle::Space),
+            "round" => Some(RepeatStyle::Round),
+            _ => None,
+        };
+        let mut words = text.split_ascii_whitespace();
+        let first = words.next()?;
+        let second = words.next();
+        if words.next().is_some() {
+            return None;
+        }
+        let (x, y) = match (first, second) {
+            ("repeat-x", None) => (RepeatStyle::Repeat, RepeatStyle::NoRepeat),
+            ("repeat-y", None) => (RepeatStyle::NoRepeat, RepeatStyle::Repeat),
+            (one, None) => (axis(one)?, axis(one)?),
+            (x, Some(y)) => (axis(x)?, axis(y)?),
+        };
+        Some(Self { x, y })
     }
 }
 
@@ -793,6 +1037,15 @@ css_keywords! {
         Center => "center",
         SpaceBetween => "space-between",
         SpaceAround => "space-around",
+    }
+}
+
+css_keywords! {
+    /// `ruby-merge`。
+    RubyMerge {
+        Separate => "separate",
+        Merge => "merge",
+        Auto => "auto",
     }
 }
 
@@ -1087,6 +1340,176 @@ impl SizeValue {
     }
 }
 
+/// 1 つの箱に重ねる背景の絵の上限。
+pub(crate) const MAX_BACKGROUND_LAYERS: usize = 16;
+
+/// 背景の 1 枚の絵。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BackgroundPicture {
+    /// 絵の無い層（`none`、読めない指定）。
+    None,
+    /// グラデーション。
+    Gradient(Box<Gradient>),
+    /// `url()` に書いた参照。
+    Url(String),
+}
+
+/// 重ねた背景。各欄はカンマで区切った順（先頭が一番上）で、絵の数より少ない欄は繰り返して使う。
+/// 空の欄は初期値。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Backgrounds {
+    pub(crate) pictures: Vec<BackgroundPicture>,
+    pub(crate) sizes: Vec<Option<BackgroundSize>>,
+    pub(crate) positions: Vec<BoxPosition>,
+    pub(crate) repeats: Vec<BackgroundRepeat>,
+    pub(crate) clips: Vec<BackgroundBox>,
+    pub(crate) origins: Vec<BackgroundBox>,
+    pub(crate) blends: Vec<Option<BlendKeyword>>,
+    /// 絵の並びが [`MAX_BACKGROUND_LAYERS`] より長く、後ろの層を捨てた。
+    pub(crate) over: bool,
+}
+
+/// 背景を置く箱と切る箱（`background-origin`・`background-clip`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundBox {
+    Border,
+    Padding,
+    Content,
+}
+
+impl BackgroundBox {
+    /// 小文字の語を読む。`text` は字の形に切らないので、`border-box` と同じ。
+    fn parse(word: &str) -> Self {
+        match word {
+            "padding-box" => Self::Padding,
+            "content-box" => Self::Content,
+            _ => Self::Border,
+        }
+    }
+}
+
+/// 重ねた背景の 1 層。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BackgroundLayer<'a> {
+    pub(crate) picture: &'a BackgroundPicture,
+    pub(crate) size: Option<BackgroundSize>,
+    pub(crate) position: BoxPosition,
+    pub(crate) repeat: BackgroundRepeat,
+    pub(crate) clip: BackgroundBox,
+    pub(crate) origin: BackgroundBox,
+    pub(crate) blend: Option<BlendKeyword>,
+}
+
+impl Backgrounds {
+    /// 上から `at` 番目の層。
+    pub(crate) fn layer(&self, at: usize) -> Option<BackgroundLayer<'_>> {
+        fn nth<T: Copy>(values: &[T], at: usize) -> Option<T> {
+            values.get(at % values.len().max(1)).copied()
+        }
+        Some(BackgroundLayer {
+            picture: self.pictures.get(at)?,
+            size: nth(&self.sizes, at).flatten(),
+            position: nth(&self.positions, at).unwrap_or(BoxPosition::TOP_LEFT),
+            repeat: nth(&self.repeats, at).unwrap_or(BackgroundRepeat::BOTH),
+            clip: nth(&self.clips, at).unwrap_or(BackgroundBox::Border),
+            origin: nth(&self.origins, at).unwrap_or(BackgroundBox::Padding),
+            blend: nth(&self.blends, at).flatten(),
+        })
+    }
+
+    /// 下に塗る色を切る箱（一番下の層の `background-clip`）。
+    pub(crate) fn color_clip(&self) -> BackgroundBox {
+        let lowest = self.pictures.len().max(1) - 1;
+        self.clips
+            .get(lowest % self.clips.len().max(1))
+            .copied()
+            .unwrap_or(BackgroundBox::Border)
+    }
+
+    /// `background` の 1 層を足す。
+    fn push_shorthand(&mut self, layer: &str, em: f32, ctx: &ResolveContext) {
+        let layer = layer.trim();
+        let picture = if let Some(gradient) = parse_gradient(layer, em, ctx) {
+            BackgroundPicture::Gradient(Box::new(gradient))
+        } else {
+            extract_url(layer).map_or(BackgroundPicture::None, BackgroundPicture::Url)
+        };
+        let mut repeats = Vec::new();
+        // 箱の語が 1 つなら置く箱と切る箱の両方、2 つなら順に置く箱と切る箱。
+        let mut boxes = Vec::new();
+        // `/` の前は位置、後ろは大きさ。
+        let mut position = Vec::new();
+        let mut size = Vec::new();
+        let mut after_slash = false;
+        let mut text = false;
+        for token in split_value_tokens(&spaced_slashes(layer)) {
+            let t = token.to_ascii_lowercase();
+            if t == "/" {
+                after_slash = true;
+            } else if matches!(
+                &*t,
+                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+            ) {
+                repeats.push(t);
+            } else if t == "text" {
+                // `text` は切る範囲だけの値で、置く箱には使わない。
+                text = true;
+            } else if matches!(&*t, "border-box" | "padding-box" | "content-box") {
+                boxes.push(BackgroundBox::parse(&t));
+            } else if matches!(&*t, "cover" | "contain" | "auto") {
+                size.push(t);
+            } else if matches!(&*t, "left" | "right" | "top" | "bottom" | "center")
+                || parse_percent_or_number(&t).is_some()
+                || parse_length(&t, em, ctx).is_some()
+            {
+                if after_slash {
+                    size.push(t);
+                } else {
+                    position.push(t);
+                }
+            }
+        }
+        self.pictures.push(picture);
+        self.positions.push(
+            parse_position(&position.join(" "), em, ctx, true).unwrap_or(BoxPosition::TOP_LEFT),
+        );
+        self.sizes
+            .push((!size.is_empty()).then(|| BackgroundSize::parse(&size.join(" "))));
+        self.repeats
+            .push(BackgroundRepeat::parse(&repeats.join(" ")).unwrap_or(BackgroundRepeat::BOTH));
+        let origin = boxes.first().copied();
+        self.origins.push(origin.unwrap_or(BackgroundBox::Padding));
+        let clip = boxes.get(1).copied();
+        self.clips.push(if text {
+            BackgroundBox::parse("text")
+        } else {
+            clip.or(origin).unwrap_or(BackgroundBox::Border)
+        });
+    }
+
+    /// 何か書いてあれば、持っておく形にする。全部が初期値なら持たない。描く層の数は絵の並びの長さで
+    /// 決まる。
+    fn kept(self) -> Option<Arc<Self>> {
+        let plain = self.pictures.iter().all(|p| *p == BackgroundPicture::None)
+            && self.sizes.iter().all(Option::is_none)
+            && self.positions.iter().all(|p| *p == BoxPosition::TOP_LEFT)
+            && self.repeats.iter().all(|r| *r == BackgroundRepeat::BOTH)
+            && self.clips.iter().all(|c| *c == BackgroundBox::Border)
+            && self.origins.iter().all(|o| *o == BackgroundBox::Padding)
+            && self.blends.iter().all(Option::is_none);
+        (!plain).then(|| Arc::new(self))
+    }
+}
+
+/// カンマで重ねた値を、層ごとに読む。
+fn background_values<T>(v: &str, read: impl Fn(&str) -> T) -> Vec<T> {
+    split_top_level(v, ',')
+        .iter()
+        .take(MAX_BACKGROUND_LAYERS)
+        .map(|part| read(part.trim()))
+        .collect()
+}
+
 /// `background-size`。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BackgroundSize {
@@ -1192,6 +1615,271 @@ pub enum Hyphens {
     Auto,
 }
 
+/// 画像の扱い（`image-orientation` と `image-rendering`）。[`ComputedStyle`] を大きくしない
+/// ように、1 バイトにまとめる。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageStyle(u8);
+
+impl ImageStyle {
+    const AS_STORED: u8 = 1;
+    const PIXELATED: u8 = 2;
+
+    /// `image-orientation: none`。画像を、ファイルの向きの情報を使わずに置く。
+    pub fn as_stored(self) -> bool {
+        self.0 & Self::AS_STORED != 0
+    }
+
+    pub(crate) fn set_as_stored(&mut self, on: bool) {
+        self.set(Self::AS_STORED, on);
+    }
+
+    /// `image-rendering`。
+    pub fn rendering(self) -> crate::display::ImageRendering {
+        if self.0 & Self::PIXELATED != 0 {
+            crate::display::ImageRendering::Pixelated
+        } else {
+            crate::display::ImageRendering::Auto
+        }
+    }
+
+    pub(crate) fn set_rendering(&mut self, rendering: crate::display::ImageRendering) {
+        self.set(
+            Self::PIXELATED,
+            rendering == crate::display::ImageRendering::Pixelated,
+        );
+    }
+
+    fn set(&mut self, bit: u8, on: bool) {
+        self.0 = (self.0 & !bit) | (u8::from(on) * bit);
+    }
+}
+
+/// The `vertical-align` keywords that place a box against its line rather than shift the
+/// text off the baseline. The layout uses them for the images that sit in a line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BoxAlign {
+    #[default]
+    Baseline,
+    Middle,
+    Top,
+    Bottom,
+}
+
+/// 字の塗りと縁の線（`-webkit-text-fill-color`・`-webkit-text-stroke`・`paint-order`）。どれも継ぐ。
+/// `None` の色は `currentColor`。全部が初期値なら持たない（[`ComputedStyle::text_paint`]）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct TextPaint {
+    pub fill: Option<[u8; 4]>,
+    /// 線の太さ（px）。0 は線なし。
+    pub width: f32,
+    pub color: Option<[u8; 4]>,
+    /// `paint-order` で線が塗りより先。
+    pub stroke_first: bool,
+    /// `::first-line` の指定のとき、ブロックが持つ指定。中の要素が自分で書いた指定と、継いだだけの
+    /// 指定を分ける。
+    pub base: Option<PaintBase>,
+}
+
+/// [`TextPaint::base`]。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PaintBase {
+    pub fill: Option<[u8; 4]>,
+    pub width: f32,
+    pub color: Option<[u8; 4]>,
+    pub stroke_first: bool,
+}
+
+/// Computed `line-height` other than `normal`. A number is inherited as the factor, so each
+/// element multiplies its own font size; a length or a percentage is turned into pixels on the
+/// element that declares it, and those pixels are inherited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum LineHeight {
+    /// A factor of the element's own font size.
+    Number(f32),
+    /// Pixels.
+    Px(f32),
+}
+
+impl LineHeight {
+    /// Factor applied to a font of `font_size` pixels.
+    pub(crate) fn ratio(self, font_size: f32) -> f32 {
+        match self {
+            Self::Number(n) => n,
+            Self::Px(px) => px / font_size.max(f32::MIN_POSITIVE),
+        }
+    }
+
+    /// 行の送りに使う倍率。0 や極端な値で、行が重なりきったりページに入らなくなったりしないように抑える。
+    pub(crate) fn used_ratio(self, font_size: f32) -> f32 {
+        self.ratio(font_size).clamp(0.5, 10.0)
+    }
+}
+
+/// `ComputedStyle::width_given` のビット。
+pub(crate) const BORDERS_GIVEN: u8 = 0b00_1111;
+pub(crate) const OUTLINE_GIVEN: u8 = 0b01_0000;
+pub(crate) const COLUMN_RULE_GIVEN: u8 = 0b10_0000;
+
+fn set_given(given: &mut u8, bit: u8, on: bool) {
+    if on {
+        *given |= bit;
+    } else {
+        *given &= !bit;
+    }
+}
+
+/// `font-size-adjust` が使う字体の量。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum AdjustMetric {
+    #[default]
+    ExHeight,
+    CapHeight,
+    ChWidth,
+    IcWidth,
+    IcHeight,
+}
+
+/// `font-size-adjust`: 字の大きさを掛け直して、選んだ字体の量（x の高さなど）を
+/// `値 × 指定の大きさ` にそろえる。値は 1000 分の 1 単位で持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SizeAdjust {
+    /// `u16` を 2 バイトで持ち、型を 3 バイトに収める（`ComputedStyle` を大きくしない）。
+    value: [u8; 2],
+    pub(crate) metric: AdjustMetric,
+}
+
+impl SizeAdjust {
+    const OFF: u16 = u16::MAX;
+    const FROM_FONT: u16 = u16::MAX - 1;
+    pub(crate) const NONE: Self = Self {
+        value: Self::OFF.to_ne_bytes(),
+        metric: AdjustMetric::ExHeight,
+    };
+
+    fn raw(self) -> u16 {
+        u16::from_ne_bytes(self.value)
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self.raw() == Self::OFF
+    }
+
+    pub(crate) fn is_from_font(self) -> bool {
+        self.raw() == Self::FROM_FONT
+    }
+
+    /// 数の値。`none` と `from-font` では `None`。
+    pub(crate) fn number(self) -> Option<f32> {
+        (self.raw() < Self::FROM_FONT).then(|| f32::from(self.raw()) * 1e-3)
+    }
+
+    /// 量が同じで、値が `number` のもの。
+    pub(crate) fn with_number(self, number: f32) -> Self {
+        Self {
+            // 65.533 で止まる（残りは印に使う）。
+            value: ((number * 1e3).round().min(f32::from(Self::FROM_FONT - 1)) as u16)
+                .to_ne_bytes(),
+            metric: self.metric,
+        }
+    }
+
+    /// `none | [ex-height | cap-height | ch-width | ic-width | ic-height]? [from-font | <number>]`。
+    pub(crate) fn parse(v: &str) -> Option<Self> {
+        let mut tokens = v.split_ascii_whitespace().map(ascii_lower);
+        let first = tokens.next()?;
+        let metric = match &*first {
+            "none" => return tokens.next().is_none().then_some(Self::NONE),
+            "ex-height" => Some(AdjustMetric::ExHeight),
+            "cap-height" => Some(AdjustMetric::CapHeight),
+            "ch-width" => Some(AdjustMetric::ChWidth),
+            "ic-width" => Some(AdjustMetric::IcWidth),
+            "ic-height" => Some(AdjustMetric::IcHeight),
+            _ => None,
+        };
+        let value = match metric {
+            Some(_) => tokens.next()?,
+            None => first,
+        };
+        if tokens.next().is_some() {
+            return None;
+        }
+        let adjust = Self {
+            value: Self::FROM_FONT.to_ne_bytes(),
+            metric: metric.unwrap_or_default(),
+        };
+        if &*value == "from-font" {
+            return Some(adjust);
+        }
+        let number: f32 = value.parse().ok()?;
+        (number.is_finite() && number >= 0.0).then(|| adjust.with_number(number))
+    }
+}
+
+/// 行の端の指定（`hanging-punctuation`、`text-indent` の `hanging`・`each-line`）と下線の置き方
+/// （`text-underline-position`）を 1 バイトにまとめる。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EdgeRules(u8);
+
+impl EdgeRules {
+    /// 行末の約物を行の外へ出す。
+    pub(crate) const HANG_END: u8 = 1;
+    /// 最初の行の頭の始め括弧・引用符を行の外へ出す。
+    pub(crate) const HANG_FIRST: u8 = 2;
+    /// `hanging-punctuation` が決めるビット。
+    pub(crate) const HANG: u8 = Self::HANG_END | Self::HANG_FIRST;
+    /// 字下げする行と、しない行を入れ替える。
+    pub(crate) const INDENT_HANGING: u8 = 4;
+    /// 強制改行の後の行も字下げする。
+    pub(crate) const INDENT_EACH_LINE: u8 = 8;
+    /// `text_indent` が行の長さの割合。行を組むときに解く。
+    pub(crate) const INDENT_PERCENT: u8 = 16;
+    /// `text-underline-position: under`。長さを字のベースラインでなく箱の下の端から測る。
+    pub(crate) const UNDER: u8 = 32;
+    /// 縦書きの側線を字の左に置く（`text-underline-position: left`）。
+    pub(crate) const UNDER_LEFT: u8 = 64;
+    /// `text-underline-position: right`・`under` と書いた。`auto` の言語ごとの側を使わない。
+    pub(crate) const UNDER_SET: u8 = 128;
+    /// `text-underline-position` が決めるビット。
+    pub(crate) const POSITION: u8 = Self::UNDER | Self::UNDER_LEFT | Self::UNDER_SET;
+
+    /// `text-indent` が決めるビット。
+    pub(crate) const INDENT: u8 =
+        Self::INDENT_HANGING | Self::INDENT_EACH_LINE | Self::INDENT_PERCENT;
+
+    pub(crate) fn has(self, rule: u8) -> bool {
+        self.0 & rule != 0
+    }
+
+    pub(crate) fn set(&mut self, rule: u8, on: bool) {
+        self.0 = if on { self.0 | rule } else { self.0 & !rule };
+    }
+
+    /// 下線の置き方のビット。
+    pub(crate) fn position(self) -> u8 {
+        self.0 & Self::POSITION
+    }
+
+    /// `rules` のビットだけを `from` から写す。
+    pub(crate) fn copy_from(&mut self, from: Self, rules: u8) {
+        self.0 = (self.0 & !rules) | (from.0 & rules);
+    }
+}
+
+/// 表のセルの中身の、行を積む向きの寄せ。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CellVAlign {
+    /// 指定が無い。表を組むときに、行、行の集まりの順で決め、どれにも無ければ中央。
+    #[default]
+    Unset,
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+}
+
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1202,7 +1890,10 @@ pub struct ComputedStyle {
     /// 親から引き継ぎ、字形の地域を決めない言語（`en` など）や空の `lang` は外側の値のままにする。
     /// `all` でも消えない。`None` は、本の言語・設定の既定・OS の順に決める。
     pub(crate) han: Option<crate::font_order::HanForm>,
-    /// 言語と配色の指定の印。
+    /// 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。継ぐ。`None` は、本の言語と
+    /// 設定の既定で決める。
+    pub(crate) word_lang: Option<WordLang>,
+    /// 言語・配色の指定と、画像の寸法の出どころの印。
     pub(crate) flags: CascadeFlags,
     /// First family from `font-family`, if set (generic names kept).
     pub font_family: Option<String>,
@@ -1219,36 +1910,52 @@ pub struct ComputedStyle {
     pub color_set: bool,
     /// `background-color`, when set (not inherited).
     pub background_color: Option<[u8; 4]>,
-    /// First-line indent in px.
+    /// First-line indent in px, or as a fraction of the line length when
+    /// [`EdgeRules::INDENT_PERCENT`] is set.
     /// `None` when no rule sets it (layout applies its default);
     /// explicit `text-indent: 0` is `Some(0.0)`.
     pub text_indent: Option<f32>,
-    /// Block margins in px. Layout picks the block-direction
-    /// pair for the writing mode (top/bottom horizontal,
-    /// right/left vertical-rl) as cross-axis space between
-    /// blocks; the inline pair is not applied (except
-    /// `margin-inline-start`, see `inline_start_indent`).
+    /// Margins in px, by physical side (logical properties are mapped to
+    /// these by the writing mode and direction). Layout takes the block-direction
+    /// pair (top/bottom horizontal, right/left vertical-rl) as space between
+    /// blocks, and sums the line-direction pair over the elements around a block
+    /// as its indent from both ends of the line.
     pub margin_top: f32,
     pub margin_bottom: f32,
     pub margin_left: f32,
     pub margin_right: f32,
     /// 辺ごと（上・右・下・左）の、`margin` が `%` で書かれていたときの値（`1.5%` なら 1.5）。
+    /// `%` でない値は `NOT_PERCENT`（負の無限大）、`auto` は `AUTO_MARGIN`（正の無限大）の印。
     /// `margin_*` の px は `%` を字の大きさに対して解くので、行の長さに対する割合が要る
     /// 文字のブロックの float の余白は、ここから決める。公開しない。
-    pub(crate) margin_pct: [Option<f32>; 4],
+    pub(crate) margin_pct: [f32; 4],
     /// 辺ごとに、`margin` が書かれていたか（`0` と書かれたのと、書かれていないのを分ける）。公開しない。
     pub(crate) margin_set: [bool; 4],
-    /// `margin-inline-start` / `padding-inline-start` in px:
-    /// every line of the block starts this far from the inline
-    /// start edge (hanging indent when combined with a smaller
-    /// or negative `text-indent`).
-    pub inline_start_indent: f32,
+    /// 辺ごとに `margin` が `auto` か（1・2・4・8 が上・右・下・左）。塊の画像の寄せに使う。公開しない。
+    pub(crate) margin_auto: u8,
+    /// 余白（`padding`）を書いた辺のビット（上・右・下・左の順）。表のセルの、書いていない辺の余白は
+    /// 字の大きさから決める。
+    pub(crate) padding_set: u8,
+    /// 辺ごとの、`padding` が `%` で書かれていたときの値の 100 倍（`%` でなければ 0）。`padding_sides`
+    /// の px は `%` を字の大きさに対して解くので、組版が包む箱の長さに対する割合に置き換える。
+    /// 655.35% で切る。公開しない。
+    pub(crate) padding_pct: [u16; 4],
+    /// `flex-basis` と列の間の `gap` が `%` だけで書かれていたときの値の 100 倍（ほかは 0）。
+    /// px の値は `%` を紙の幅か字の大きさに対して解いているので、組版が入れ物の長さに対する
+    /// 割合に置き換える。公開しない。
+    pub(crate) basis_pct: u16,
+    pub(crate) gap_pct: u16,
+    /// `row-gap` の割合。値の形は `gap_pct` と同じ。
+    pub(crate) row_gap_pct: u16,
     /// `ruby-position: under`: reading on the left in vertical
     /// writing, below the base in horizontal (Aozora left ruby).
     pub ruby_under: bool,
-    /// Line pitch multiplier, if set.
-    pub line_height: Option<f32>,
+    /// `line-height`. `None` is `normal` or unset.
+    pub line_height: Option<LineHeight>,
     pub text_align: TextAlign,
+    /// `text-align` が初期値でない（`start` でない値を書いた所がある）。`th` の既定の中央寄せは、
+    /// 親が初期値のときだけ（HTML の決まり）。
+    pub(crate) text_align_set: bool,
     pub text_combine_upright: bool,
     /// `text-combine-upright: digits N` の N（2〜4）。`Some` のときは、半角の数字だけで
     /// N 桁以下の文字列だけを縦中横にする。`all`・`horizontal` では `None`（全部を組む）。
@@ -1259,6 +1966,15 @@ pub struct ComputedStyle {
     pub clear: Clear,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    /// `width`・`height` が割合の指定か。紙のページの `auto`・`scroll` の箱は、割合の大きさを使わない。
+    pub(crate) width_is_percent: bool,
+    pub(crate) height_is_percent: bool,
+    /// `width`・`height`・`max-width`・`max-height`・`min-width`・`min-height` を `%` で書いた値の
+    /// 100 倍（書いていなければ 0）。上の px は `%` をページに対して解くので、表は使う所で解ける
+    /// ようにこちらを読む。型を小さく保つための詰め方で、655.35% で切る。
+    /// 論理の名前（`inline-size` など）は、px と同じく、宣言を読んだ時点の `writing-mode` で
+    /// 向きを決める。
+    pub(crate) size_pct: [u16; 6],
     /// `min-width` / `max-width` in px (table cell sizing).
     pub min_width: Option<f32>,
     pub max_width: Option<f32>,
@@ -1269,9 +1985,6 @@ pub struct ComputedStyle {
     pub line_through: bool,
     /// Border width in px (0 = none) and colour (None = text colour).
     pub border_width: f32,
-    /// First `padding` value in px (table cells; other blocks
-    /// ignore it for now).
-    pub padding: f32,
     /// `column-count` (multi-column layout).
     pub column_count: Option<usize>,
     /// `column-width` in px.
@@ -1299,6 +2012,11 @@ pub struct ComputedStyle {
     /// `vertical-align: super/sub` as a baseline shift ratio
     /// of the font size (positive raises, horizontal writing).
     pub baseline_shift: f32,
+    /// この要素の `vertical-align` だけが決めたずれ（字の大きさに対する比）。継がない。`baseline_shift` は、
+    /// 行内の祖先のずれを足した後の値になる。
+    pub(crate) own_shift: f32,
+    /// 表のセルと行の `vertical-align`（`super`・`sub` は `baseline_shift`）。
+    pub(crate) cell_valign: CellVAlign,
     /// `list-style-type` value as written, lowercased.
     pub list_style_type: Option<String>,
     /// `page-break-before/after: always` / `break-*: page`.
@@ -1311,8 +2029,8 @@ pub struct ComputedStyle {
     pub break_inside_avoid: bool,
     /// `direction: rtl`.
     pub direction_rtl: bool,
-    /// `image-orientation: none`。画像を、ファイルの向きの情報を使わずに置く。
-    pub image_as_stored: bool,
+    /// `image-orientation` と `image-rendering`。
+    pub images: ImageStyle,
     /// `font-variant: small-caps` (approximated by uppercase).
     pub small_caps: bool,
     pub min_height: Option<f32>,
@@ -1350,11 +2068,15 @@ pub struct ComputedStyle {
     /// `visibility: collapse` (space removed, unlike `hidden`
     /// which keeps its box).
     pub visibility_collapse: bool,
+    /// `content-visibility: hidden`: the element's contents are not laid out, searched or spoken.
+    /// Always `false` on a box the property does not apply to (inline boxes, table rows).
+    /// Not inherited; the elements inside are `display_none`.
+    pub content_hidden: bool,
     /// `font-variant-caps: all-small-caps` (lowercase letters
     /// also become small capitals).
     pub all_small_caps: bool,
     /// `object-position` as (x%, y%) fractions 0..=1.
-    pub object_position: (f32, f32),
+    pub(crate) object_position: BoxPosition,
     /// `border-radius` per corner (TL, TR, BR, BL) in px.
     pub border_radii: [f32; 4],
     /// `text-decoration-color`, when set.
@@ -1369,35 +2091,42 @@ pub struct ComputedStyle {
     /// top/right/bottom/left offsets in px.
     pub inset: [Option<f32>; 4],
     pub z_index: i32,
+    /// `z-index` が `auto`（初期値）。位置指定の箱でも、重なりの文脈を作らない。
+    pub(crate) z_index_auto: bool,
     pub transform: Vec<TransformFn>,
     /// transform-origin as (x fraction, y fraction, x px, y px).
     pub transform_origin: (f32, f32, f32, f32),
     pub box_shadow: Vec<Shadow>,
     pub text_shadow: Vec<Shadow>,
-    pub background_gradient: Option<Gradient>,
-    /// `background-image: url(...)` raw reference (internal only).
-    pub background_image: Option<String>,
-    pub background_size: Option<BackgroundSize>,
-    pub background_position: (f32, f32),
-    pub background_repeat: BackgroundRepeat,
+    /// 字の塗りと線。[`ComputedStyle::text_paint`] で読む。
+    pub(crate) text_paint: Option<Arc<TextPaint>>,
+    /// 重ねた背景の絵と、その置き方。背景の絵を書かない要素は `None`。
+    pub(crate) backgrounds: Option<Arc<Backgrounds>>,
+    /// `clip-path` の円と楕円の中心が「割合 + 長さ」のときの長さ。箱の大きさが決まってから足す。
+    pub(crate) clip_center_px: (f32, f32),
     pub outline_width: f32,
     pub outline_color: Option<[u8; 4]>,
     pub outline_style: Option<LineStyle>,
     pub outline_offset: f32,
-    pub border_image_gradient: Option<Gradient>,
+    pub border_image_gradient: Option<Box<Gradient>>,
     pub border_image_source: Option<String>,
-    /// `border-image-slice` as fractions (top/right/bottom/left).
-    pub border_image_slice: [f32; 4],
+    /// `border-image-slice` (top/right/bottom/left).
+    pub(crate) border_image_slice: [BorderImageSlice; 4],
     /// `border-image-repeat` keyword.
     pub border_image_repeat: BorderImageRepeat,
+    /// `border-image-width`・`border-image-outset`。どちらも書かない要素は `None`。
+    pub(crate) border_image_box: Option<Box<BorderImageBox>>,
     pub filter: Vec<FilterFn>,
     pub backdrop_filter: Vec<FilterFn>,
     pub mix_blend_mode: Option<BlendKeyword>,
-    pub background_blend_mode: Option<BlendKeyword>,
     pub isolation: bool,
+    /// `box-decoration-break: clone`。切れた箱の背景を、片ごとに置く。
+    pub(crate) decoration_clone: bool,
     pub clip_path: Option<ClipPath>,
     pub mask_image: Option<String>,
-    pub mask_gradient: Option<Gradient>,
+    pub mask_gradient: Option<Box<Gradient>>,
+    /// `mask-mode: luminance`: hide by brightness times opacity, not by opacity.
+    pub mask_luminance: bool,
     /// padding-top/right/bottom/left in px.
     pub padding_sides: [f32; 4],
     /// border widths top/right/bottom/left in px.
@@ -1412,14 +2141,14 @@ pub struct ComputedStyle {
     pub line_break: LineBreak,
     pub text_justify: TextJustify,
     pub text_align_last: Option<TextAlign>,
-    pub hanging_punctuation: bool,
+    pub edges: EdgeRules,
     pub overflow_wrap: OverflowWrap,
     pub word_spacing: f32,
     pub font_variant_numeric: Vec<(&'static str, u32)>,
     pub font_variant_ligatures: Vec<(&'static str, u32)>,
     pub font_variant_position: FontVariantPosition,
     pub font_variant_east_asian: Vec<(&'static str, u32)>,
-    pub font_variant_alternates: String,
+    pub font_variant_alternates: Box<str>,
     pub font_feature_settings: Vec<(String, u32)>,
     pub font_kerning: FontKerning,
     /// `font-stretch` as a percentage (100 = normal).
@@ -1450,7 +2179,12 @@ pub struct ComputedStyle {
     pub list_style_position: ListStylePosition,
     pub list_style_image: Option<String>,
     pub ruby_align: RubyAlign,
-    pub text_underline_offset: Option<f32>,
+    /// `text-underline-offset` の px。`auto` は [`AUTO_UNDERLINE_OFFSET`]。
+    pub text_underline_offset: f32,
+    /// `font-size-adjust`。
+    pub font_size_adjust: SizeAdjust,
+    /// 継いだ `from-font` の数を量る字体（指定した要素のもの）。指定した要素自身では `None`。
+    pub(crate) from_font_face: Option<std::sync::Arc<FromFontFace>>,
     pub accent_color: Option<[u8; 4]>,
     pub caret_color: Option<[u8; 4]>,
     /// `text-emphasis-style` mark character (圏点の字形).
@@ -1462,8 +2196,8 @@ pub struct ComputedStyle {
     pub emphasis_under: bool,
     /// `orphans` / `widows` minimum lines kept with the
     /// previous/next page (inherited, default 2).
-    pub orphans: usize,
-    pub widows: usize,
+    pub orphans: u8,
+    pub widows: u8,
     /// `tab-size` in spaces (inherited, default 8).
     pub tab_size: f32,
     /// `text-spacing-trim`: normal/trim-start/space-all/
@@ -1472,6 +2206,9 @@ pub struct ComputedStyle {
     /// `text-autospace`: normal/no-autospace/ideograph-alpha/
     /// ideograph-numeric (inherited).
     pub text_autospace: TextAutospace,
+    /// `ruby-merge`: whether the readings of one `ruby` are set pair by
+    /// pair or as one (inherited).
+    pub ruby_merge: RubyMerge,
     /// `ruby-overhang`: auto/none (inherited).
     pub ruby_overhang: RubyOverhang,
     /// `initial-letter` size in lines, when set.
@@ -1483,13 +2220,14 @@ pub struct ComputedStyle {
     /// `column-rule-style`。`None` は指定が無いことで、実線で引く。公開しない。
     pub(crate) column_rule_style: Option<LineStyle>,
     /// 線の幅を書いたか（書いていなければ、線を引く時に `medium` にする）。
-    pub(crate) border_width_given: [bool; 4],
-    pub(crate) outline_width_given: bool,
-    pub(crate) column_rule_width_given: bool,
+    /// 辺 4 つ（ビット 0〜3）、`outline`、`column-rule` の順に 1 ビットずつ。
+    pub(crate) width_given: u8,
     /// `hyphenate-character` string, when set.
     pub hyphenate_character: Option<String>,
     /// `hyphenate-limit-chars`: (word, before, after).
-    pub hyphenate_limit_chars: (usize, usize, usize),
+    pub hyphenate_limit_chars: (u8, u8, u8),
+    /// `hyphenate-limit-lines`。ハイフンで終わる行が続いてよい数。
+    pub hyphenate_limit_lines: u8,
     /// `text-wrap-mode` / `text-wrap-style` / `text-wrap`
     /// keywords (inherited): nowrap/balance/pretty/stable.
     pub text_wrap: TextWrap,
@@ -1503,11 +2241,18 @@ pub struct ComputedStyle {
     pub page_name: Option<String>,
 }
 
+/// 流し込みの途中の状態をスレッドの間で渡せるように、指定した値は `Send + Sync` に保つ。
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<ComputedStyle>();
+};
+
 impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             font_size: 16.0,
             han: None,
+            word_lang: None,
             flags: CascadeFlags::default(),
             font_family: None,
             user_font_family: None,
@@ -1521,12 +2266,19 @@ impl Default for ComputedStyle {
             margin_bottom: 0.0,
             margin_left: 0.0,
             margin_right: 0.0,
-            margin_pct: [None; 4],
+            margin_pct: [NOT_PERCENT; 4],
+            size_pct: [0; 6],
             margin_set: [false; 4],
-            inline_start_indent: 0.0,
+            margin_auto: 0,
+            padding_set: 0,
+            padding_pct: [0; 4],
+            basis_pct: 0,
+            gap_pct: 0,
+            row_gap_pct: 0,
             ruby_under: false,
             line_height: None,
             text_align: TextAlign::Justify,
+            text_align_set: false,
             text_combine_upright: false,
             text_combine_max_digits: None,
             text_emphasis: false,
@@ -1534,13 +2286,14 @@ impl Default for ComputedStyle {
             clear: Clear::None,
             width: None,
             height: None,
+            width_is_percent: false,
+            height_is_percent: false,
             min_width: None,
             max_width: None,
             underline: false,
             overline: false,
             line_through: false,
             border_width: 0.0,
-            padding: 0.0,
             column_count: None,
             column_width: None,
             column_gap: None,
@@ -1554,13 +2307,15 @@ impl Default for ComputedStyle {
             break_all: false,
             keep_all: false,
             baseline_shift: 0.0,
+            own_shift: 0.0,
+            cell_valign: CellVAlign::Unset,
             list_style_type: None,
             page_break_before: false,
             page_break_after: false,
             break_after_avoid: false,
             break_inside_avoid: false,
             direction_rtl: false,
-            image_as_stored: false,
+            images: ImageStyle::default(),
             small_caps: false,
             min_height: None,
             max_height: None,
@@ -1585,8 +2340,9 @@ impl Default for ComputedStyle {
             grid_column_span: 1,
             grid_row_span: 1,
             visibility_collapse: false,
+            content_hidden: false,
             all_small_caps: false,
-            object_position: (0.5, 0.5),
+            object_position: BoxPosition::CENTER,
             border_radii: [0.0; 4],
             decoration_color: None,
             decoration_thickness: None,
@@ -1595,31 +2351,33 @@ impl Default for ComputedStyle {
             position: Position::Static,
             inset: [None; 4],
             z_index: 0,
+            z_index_auto: true,
             transform: Vec::new(),
             transform_origin: (0.5, 0.5, 0.0, 0.0),
             box_shadow: Vec::new(),
             text_shadow: Vec::new(),
-            background_gradient: None,
-            background_image: None,
-            background_size: None,
-            background_position: (0.0, 0.0),
-            background_repeat: BackgroundRepeat::Repeat,
+            text_paint: None,
+            backgrounds: None,
+            clip_center_px: (0.0, 0.0),
             outline_width: 0.0,
             outline_color: None,
             outline_style: None,
             outline_offset: 0.0,
             border_image_gradient: None,
             border_image_source: None,
-            border_image_slice: [0.333, 0.333, 0.333, 0.333],
+            border_image_slice: INITIAL_BORDER_IMAGE_SLICE,
             border_image_repeat: BorderImageRepeat::Stretch,
+            border_image_box: None,
             filter: Vec::new(),
             backdrop_filter: Vec::new(),
             mix_blend_mode: None,
-            background_blend_mode: None,
             isolation: false,
+            decoration_clone: false,
             clip_path: None,
             mask_image: None,
             mask_gradient: None,
+            mask_luminance: false,
+            // 宣言の無い辺は負の 0（値は 0 と同じ）。表のセルは、この辺に既定の余白を取る。
             padding_sides: [0.0; 4],
             border_widths: [0.0; 4],
             border_colors: [None; 4],
@@ -1632,14 +2390,14 @@ impl Default for ComputedStyle {
             line_break: LineBreak::Auto,
             text_justify: TextJustify::Auto,
             text_align_last: None,
-            hanging_punctuation: false,
+            edges: EdgeRules::default(),
             overflow_wrap: OverflowWrap::Normal,
             word_spacing: 0.0,
             font_variant_numeric: Vec::new(),
             font_variant_ligatures: Vec::new(),
             font_variant_position: FontVariantPosition::Normal,
             font_variant_east_asian: Vec::new(),
-            font_variant_alternates: String::new(),
+            font_variant_alternates: Box::default(),
             font_feature_settings: Vec::new(),
             font_kerning: FontKerning::Auto,
             font_stretch: 100.0,
@@ -1669,7 +2427,9 @@ impl Default for ComputedStyle {
             list_style_position: ListStylePosition::Outside,
             list_style_image: None,
             ruby_align: RubyAlign::SpaceAround,
-            text_underline_offset: None,
+            text_underline_offset: AUTO_UNDERLINE_OFFSET,
+            font_size_adjust: SizeAdjust::NONE,
+            from_font_face: None,
             accent_color: None,
             caret_color: None,
             emphasis_mark: None,
@@ -1680,16 +2440,16 @@ impl Default for ComputedStyle {
             tab_size: 8.0,
             text_spacing_trim: TextSpacingTrim::Normal,
             text_autospace: TextAutospace::Normal,
+            ruby_merge: RubyMerge::Separate,
             ruby_overhang: RubyOverhang::Auto,
             initial_letter: None,
             column_span_all: false,
             column_rule: None,
             column_rule_style: None,
-            border_width_given: [false; 4],
-            outline_width_given: false,
-            column_rule_width_given: false,
+            width_given: 0,
             hyphenate_character: None,
             hyphenate_limit_chars: (5, 2, 2),
+            hyphenate_limit_lines: NO_HYPHEN_LIMIT,
             text_wrap: TextWrap::Wrap,
             break_before_parity: None,
             break_after_parity: None,
@@ -1730,8 +2490,28 @@ pub struct ResolveContext<'w> {
     /// セレクタの照合に使える残りの仕事量（[`MAX_MATCH_WORK_PER_CHAPTER`]）。組版の 1 回ごとに
     /// 持つ。`None` は上限なし。
     pub match_work: Option<&'w Cell<u64>>,
+    /// 組版 1 回の間の `@media` の答えの控え。`None` は毎回評価する。
+    pub(crate) media_answers: Option<&'w MediaAnswers>,
+    /// 設定が本の向きを上書きして組むときの、組む向き（縦書きなら `true`）。本の向きで組むときは
+    /// `None` で、何も読み替えない。
+    pub(crate) forced_vertical: Option<bool>,
+    /// 設定が指定した向き（縦書きなら `true`）。本の向きと同じでも入る。`Some` の間は、利用者の
+    /// `writing-mode` を読まない。
+    pub(crate) setting_vertical: Option<bool>,
+    /// 根も要素も向きを書いていない指定を、縦書きとして読むか。本の向きで組むときは本の向き。
+    /// 上書きして組むときは、本が縦書きなのを CSS の字面でなく本の情報（ページの進む向きなど）で
+    /// 決めたときだけ `true`。
+    pub(crate) unmarked_vertical: bool,
+    /// 回す要素の長さを解いている。`page_width` と `page_height` は入れ替えてある。
+    pub(crate) turned: bool,
 }
 
+/// 行の始まりの側の余白（引用は行の頭と終わり）は、論理の名前で書いて、縦組みは上と下、右から左の
+/// 横組みは右と左に入れる。
+///
+/// リストの余白は 1em。行頭の印は、項目の行の先頭の字（1em ほど）として置くので、項目の本文は
+/// 行の始まりから 2em の所で始まる。印を余白の中に出すようにするときに 2em にすると、本文の始まりは
+/// 同じ所のままになる。
 const UA_CSS: &str = "
 h1, h2, h3, h4, h5, h6, doctitle, covertitle, bridgehead { break-after: avoid; }
 h1, doctitle, covertitle { font-size: 1.5em; font-weight: bold; }
@@ -1742,10 +2522,24 @@ h4, h5, h6 { font-size: 1.05em; font-weight: bold; }
 b, strong { font-weight: bold; }
 i, em { font-style: italic; }
 a { color: #0645ad; }
+ruby rt { font-size: 50%; }
+table { border-spacing: 2px; box-sizing: border-box; }
 u, ins { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
-th { font-weight: bold; }
+table { display: table; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; }
+caption { display: table-caption; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
+th { font-weight: bold; text-align: -internal-center; }
+td, th { padding: 0.22em; }
 small { font-size: 0.8em; }
+center { text-align: center; }
+img { display: inline; }
 big { font-size: larger; }
 font[size=\"0\"], font[size=\"1\"], font[size=\"-2\"], font[size=\"-3\"], font[size=\"-4\"], font[size=\"-5\"], font[size=\"-6\"], font[size=\"-7\"] { font-size: x-small; }
 font[size=\"2\"], font[size=\"-1\"] { font-size: small; }
@@ -1762,7 +2556,9 @@ figcaption, caption { font-size: 0.9em; text-align: center; }
 summary { font-weight: bold; }
 pre { white-space: pre-wrap; font-family: monospace; text-align: start; }
 hr { border-top: 1px solid; }
-blockquote { margin-left: 1em; margin-right: 1em; }
+blockquote { margin-inline: 1em; }
+ul, ol, menu, dir { padding-inline-start: 1em; }
+dd { margin-inline-start: 2em; }
 sub { font-size: 0.7em; vertical-align: sub; }
 sup { font-size: 0.7em; vertical-align: super; }
 [hidden] { display: none; }
@@ -1773,36 +2569,90 @@ bdi, bdo { unicode-bidi: isolate; }
 bdo[dir=\"rtl\" i] { unicode-bidi: bidi-override; }
 ";
 
+/// 紙の版面（固定レイアウトの字のページ）で足す、ブラウザの既定の余白と見出しの大きさ。
+/// 流し込みの本は、読むための組み方を持つので足さない。
+const PAPER_UA_CSS: &str = "
+body { margin: 8px; }
+p, pre { margin-top: 1em; margin-bottom: 1em; }
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; }
+h4 { font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em; }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; }
+";
+
 /// Stylesheet resource caps (untrusted input): rule/selector/
 /// declaration counts bound cascade cost, which is paid per
 /// distinct element context. Legitimate book CSS is orders of
 /// magnitude below these.
-const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RULES: usize = 10_000;
-const MAX_SELECTORS_PER_RULE: usize = 64;
+const MAX_SELECTORS_PER_RULE: usize = 4096;
+/// 1 枚のシートの規則が持つセレクタの合計の上限。入れ子で分け合う並びは、規則ごとに数える。
+const MAX_SELECTORS_PER_SHEET: usize = MAX_RULES * 64;
 const MAX_SELECTOR_PARTS: usize = 32;
 /// `:not(:is(:has(…)))` のように括弧でくるむ入れ子の深さの上限。
 /// 解析も照合も入れ子の深さだけ再帰するので、上限が無いと
 /// 数 KB の CSS でスタックがあふれて落ちる（`catch_unwind` では受けられない）。
 const MAX_SELECTOR_NESTING: usize = 16;
-const MAX_DECLS_PER_RULE: usize = 256;
-const MAX_FONT_FACES: usize = 128;
+/// 入れ子で親を書き写したときの字の合計の上限。元の CSS の 1 バイトに当てる量と、短い CSS の分。
+/// 80〜150 バイトの親の下に 20 バイトほどの子の規則が並ぶ CSS は、字が 4〜8 倍になる。
+/// その倍を当てて、手で書く CSS の規則は落とさない。
+const NESTING_PER_SOURCE_BYTE: usize = 16;
+const NESTING_FLOOR: usize = 64 * 1024;
+const MAX_DECLS_PER_RULE: usize = 4096;
+const MAX_FONT_FACES: usize = 1024;
 
 /// Parser context carried into nested rules / at-rules.
 #[derive(Debug, Clone, Default)]
 struct ParseCtx {
-    conditions: Vec<Condition>,
+    conditions: Arc<[Condition]>,
     layer: Option<usize>,
-    layer_name: Option<String>,
-    scope: Option<ScopeCond>,
-    /// Enclosing style rule's selector text (CSS nesting).
-    parent_selector: Option<String>,
+    layer_name: Option<Arc<str>>,
+    scope: Option<Arc<ScopeCond>>,
+    /// Enclosing style rule's selectors (CSS nesting).
+    parent: Option<Arc<NestParent>>,
+    /// 規則の文を集める読み直しだけが持つ。
+    collect: Option<Arc<explain::Collecting>>,
+}
+
+impl ParseCtx {
+    /// `condition` を足した、中の規則の文脈。
+    fn under(&self, condition: Condition) -> Self {
+        let mut inner = self.clone();
+        inner.conditions = self.conditions.iter().cloned().chain([condition]).collect();
+        inner
+    }
+}
+
+/// `@media`・`@container` の問い合わせの字の長さの上限。答えの控えが組版ごとに
+/// 読み直すので、手で書く長さを大きく超える物は読まない。
+const MAX_QUERY_BYTES: usize = 4 * 1024;
+
+/// `@layer` の名前（親の名前を足した全体）の長さの上限。超える層は、名前の無い層にする。
+const MAX_LAYER_NAME_BYTES: usize = 1024;
+
+/// CSS 1 本の `@layer` の数の上限。
+const MAX_LAYERS: usize = 256;
+
+/// 上限を超える問い合わせは読まず、当てはまらない条件にする。
+fn media_condition(query: &str) -> Condition {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    if query.len() > MAX_QUERY_BYTES {
+        Condition::Supports(false)
+    } else {
+        Condition::Media(Arc::new(MediaQuery {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            text: query.trim().to_ascii_lowercase().into(),
+        }))
+    }
 }
 
 /// Split a rule body into bare declarations and nested rule
 /// chunks (prelude, body). Declaration values containing
 /// braces inside strings/parens/brackets are kept whole.
-fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
+fn split_nested_body(body: &str) -> (String, Vec<(&str, &str)>) {
     let mut decls = String::new();
     let mut chunks = Vec::new();
     let mut rest = body;
@@ -1841,10 +2691,10 @@ fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
                 rest = &rest[i + 1..];
             }
             Some((i, _)) => {
-                let prelude = rest[..i].trim().to_string();
+                let prelude = rest[..i].trim();
                 match take_balanced(&rest[i + 1..]) {
                     Some((inner, after)) => {
-                        if !prelude.is_empty() && chunks.len() < 256 {
+                        if !prelude.is_empty() && chunks.len() < MAX_RULES {
                             chunks.push((prelude, inner));
                         }
                         rest = after;
@@ -1857,24 +2707,131 @@ fn split_nested_body(body: &str) -> (String, Vec<(String, String)>) {
     (decls, chunks)
 }
 
-/// Combine a nested selector with its parent (CSS nesting):
-/// `&` stands for the parent (as `:is(parent)` so selector
-/// lists keep their specificity); a selector without `&` is a
-/// descendant (or combinator continuation) of the parent.
-fn combine_nested_selector(parent: &str, nested: &str) -> String {
-    split_top_level(nested, ',')
+thread_local! {
+    /// 規則ごとのセレクタの上限で、何かを落としたか。規則を読む所が、読む前に戻して読んだ後に見る。
+    static SELECTOR_PAST_LIMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn note_selector_past_limit() {
+    SELECTOR_PAST_LIMIT.set(true);
+}
+
+/// 規則の前書きを、セレクタの並びにする。
+fn parse_rule_selectors(prelude: &str) -> Arc<[Selector]> {
+    let parts = split_top_level(prelude, ',');
+    if parts.len() > MAX_SELECTORS_PER_RULE {
+        note_selector_past_limit();
+    }
+    // 残す列は、初めから要る大きさで確保する（あとで縮めると、規則ごとに確保し直す）。
+    let mut selectors = Vec::with_capacity(parts.len().min(MAX_SELECTORS_PER_RULE));
+    selectors.extend(
+        parts
+            .iter()
+            .take(MAX_SELECTORS_PER_RULE)
+            .filter_map(|s| parse_selector(s.trim(), None)),
+    );
+    selectors.into()
+}
+
+/// 入れ子の規則の前書きを読む。`&` は親のセレクタを指し、`&` の無いセレクタは親の子孫
+/// （`>` などで始まるものは、その結合子の相手）になる。返す深さは、親を書き写したときの括弧の深さ。
+fn parse_nested_selectors(parent: &Arc<NestParent>, prelude: &str) -> (Arc<[Selector]>, usize) {
+    let mut selectors = Vec::new();
+    let mut deepest = 0;
+    let parts = split_top_level(prelude, ',');
+    if parts.len() > MAX_SELECTORS_PER_RULE {
+        note_selector_past_limit();
+    }
+    for part in parts.iter().take(MAX_SELECTORS_PER_RULE) {
+        let part = part.trim();
+        let depth = parent.depth + 1 + paren_depth(part);
+        if depth > MAX_SELECTOR_NESTING {
+            note_selector_past_limit();
+            continue;
+        }
+        let selector = if has_nesting_selector(part) {
+            parse_selector(part, Some(parent))
+        } else {
+            parse_relative_selector(parent, part)
+        };
+        if let Some(selector) = selector {
+            selectors.push(selector);
+            deepest = deepest.max(depth);
+        }
+    }
+    (selectors.into(), deepest)
+}
+
+/// `&` の無い入れ子のセレクタ。親を指す複合セレクタを前に置く。
+fn parse_relative_selector(parent: &Arc<NestParent>, part: &str) -> Option<Selector> {
+    let (combinator, rest) = split_leading_combinator(part);
+    let inner = parse_selector(rest, Some(parent))?;
+    if inner.parts.len() >= MAX_SELECTOR_PARTS {
+        note_selector_past_limit();
+        return None;
+    }
+    let mut pseudos = Vec::with_capacity(1);
+    push_nesting_selector(&mut pseudos, Some(parent));
+    let first = Compound {
+        rare: Some(Box::new(RareCompound {
+            pseudos,
+            ..RareCompound::default()
+        })),
+        ..Compound::default()
+    };
+    let mut parts = Vec::with_capacity(inner.parts.len() + 1);
+    parts.push((None, first));
+    parts.extend(inner.parts.into_vec());
+    parts[1].0 = Some(combinator.unwrap_or(Combinator::Descendant));
+    let (a, b, c) = inner.specificity;
+    let (x, y, z) = parent.specificity;
+    Some(Selector {
+        parts: parts.into_boxed_slice(),
+        specificity: (
+            a.saturating_add(x),
+            b.saturating_add(y),
+            c.saturating_add(z),
+        ),
+    })
+}
+
+/// 先頭の結合子と、その後ろ。
+fn split_leading_combinator(part: &str) -> (Option<Combinator>, &str) {
+    let combinator = match part.as_bytes().first() {
+        Some(b'>') => Combinator::Child,
+        Some(b'+') => Combinator::Adjacent,
+        Some(b'~') => Combinator::Sibling,
+        _ => return (None, part),
+    };
+    (Some(combinator), part[1..].trim())
+}
+
+/// 引用符の外に `&` があるか。
+fn has_nesting_selector(s: &str) -> bool {
+    let mut quote = None;
+    let mut prev = '\0';
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q && prev != '\\' => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '&' => return true,
+            None => {}
+        }
+        prev = c;
+    }
+    false
+}
+
+/// 親のセレクタを子に書き写したときの字の長さ（バイト）の上からの見積もり。`,` で区切った
+/// それぞれに、`&` の数（無ければ 1）だけ親が入る。
+fn nested_selector_len(parent_len: usize, nested: &str) -> usize {
+    let each = parent_len.saturating_add(":is() , ".len());
+    let places = split_top_level(nested, ',')
         .iter()
-        .map(|part| {
-            let part = part.trim();
-            if part.contains('&') {
-                part.replace('&', &format!(":is({parent})"))
-            } else {
-                // Descendant or combinator continuation.
-                format!(":is({parent}) {part}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .map(|part| part.matches('&').count().max(1))
+        .sum::<usize>();
+    nested.len().saturating_add(places.saturating_mul(each))
 }
 
 /// Parse an `@scope` prelude: `(<root>) to (<limit>)`, either
@@ -1888,7 +2845,7 @@ fn parse_scope_prelude(prelude: &str) -> (Vec<Selector>, Vec<Selector>) {
     // up to ` to `.
     if let Some(stripped) = rest.strip_prefix('(') {
         if let Some(end) = matching_paren(stripped) {
-            root = parse_selector_list(&stripped[..end]);
+            root = parse_selector_list(&stripped[..end], None);
             rest = stripped[end + 1..].trim();
         }
     } else if !rest.is_empty() {
@@ -1896,7 +2853,7 @@ fn parse_scope_prelude(prelude: &str) -> (Vec<Selector>, Vec<Selector>) {
             Some((sel, tail)) => (sel, Some(tail)),
             None => (rest, None),
         };
-        root = parse_selector_list(sel.trim());
+        root = parse_selector_list(sel.trim(), None);
         rest = tail.map(|t| t.trim()).unwrap_or("");
         if tail.is_some() {
             // rest is the limit part, handled below.
@@ -1904,7 +2861,7 @@ fn parse_scope_prelude(prelude: &str) -> (Vec<Selector>, Vec<Selector>) {
                 .strip_prefix('(')
                 .and_then(|t| matching_paren(t).map(|end| &t[..end]))
                 .unwrap_or(rest);
-            limit = parse_selector_list(limit_text.trim());
+            limit = parse_selector_list(limit_text.trim(), None);
             return (root, limit);
         }
         return (root, limit);
@@ -1915,7 +2872,7 @@ fn parse_scope_prelude(prelude: &str) -> (Vec<Selector>, Vec<Selector>) {
             .strip_prefix('(')
             .and_then(|t| matching_paren(t).map(|end| &t[..end]))
             .unwrap_or(tail);
-        limit = parse_selector_list(limit_text.trim());
+        limit = parse_selector_list(limit_text.trim(), None);
     }
     (root, limit)
 }
@@ -1948,21 +2905,65 @@ fn matching_paren(s: &str) -> Option<usize> {
 pub(crate) static PARSED_USER_SHEETS: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
-impl StyleSheet {
-    pub fn parse(css: &str) -> Self {
+/// `@font-face` の字があるか（大文字でもよい）。規則の名前に読むのはこの字だけ。
+fn names_font_face(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| {
+        text.as_bytes()
+            .get(at + 1..at + "@font-face".len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"font-face"))
+    })
+}
+
+/// `css` の初めの [`MAX_CSS_BYTES`] まで（字の境目で切る）。
+fn within_css_limit(css: &str) -> &str {
+    let mut end = css.len().min(MAX_CSS_BYTES);
+    while !css.is_char_boundary(end) {
+        end -= 1;
+    }
+    &css[..end]
+}
+
+/// 既定のスタイルシートを解析した結果。
+fn ua_sheet() -> std::sync::Arc<StyleSheet> {
+    static SHEET: std::sync::OnceLock<std::sync::Arc<StyleSheet>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(SHEET.get_or_init(|| {
         let mut sheet = StyleSheet::default();
         sheet.parse_into(UA_CSS, Origin::Ua);
-        let css = if css.len() > MAX_CSS_BYTES {
-            let mut end = MAX_CSS_BYTES;
-            while !css.is_char_boundary(end) {
-                end -= 1;
-            }
-            &css[..end]
-        } else {
-            css
+        std::sync::Arc::new(sheet)
+    }))
+}
+
+impl StyleSheet {
+    pub fn parse(css: &str) -> Self {
+        Self::parse_with_ua(css, false)
+    }
+
+    /// 紙の版面のシート。UA の既定に [`PAPER_UA_CSS`] を足す。
+    pub(crate) fn parse_paper(css: &str) -> Self {
+        Self::parse_with_ua(css, true)
+    }
+
+    fn parse_with_ua(css: &str, paper: bool) -> Self {
+        #[cfg(test)]
+        SHEET_PARSES.with(|count| count.set(count.get() + 1));
+        let ua = ua_sheet();
+        let mut sheet = StyleSheet {
+            relations: ua.relations,
+            ua: Some(ua),
+            ..StyleSheet::default()
         };
-        sheet.parse_into(css, Origin::Book);
+        if paper {
+            sheet.parse_into(PAPER_UA_CSS, Origin::Ua);
+        }
+        sheet.parse_into(within_css_limit(css), Origin::Book);
         sheet
+    }
+
+    /// 解析済みの本の CSS の後ろに `css` を足す。`css` も [`StyleSheet::parse`] と同じ長さで切る。
+    /// どちらもその長さに収まれば、2 つをつないで解析した結果と同じになる。
+    pub(crate) fn appended(mut self, css: &str) -> Self {
+        self.parse_into(within_css_limit(css), Origin::Book);
+        self
     }
 
     /// 利用者のスタイルシートを解析する。読むのはスタイルの規則と、それを囲む `@media` などだけで、
@@ -1974,8 +2975,15 @@ impl StyleSheet {
         let mut sheet = StyleSheet::default();
         sheet.parse_into(css, Origin::User);
         for rule in &mut sheet.rules {
-            rule.decls
-                .retain(|(property, _, _)| !property.eq_ignore_ascii_case("page"));
+            if rule
+                .decls
+                .iter()
+                .any(|(property, ..)| property.eq_ignore_ascii_case("page"))
+            {
+                let mut decls = std::mem::take(&mut rule.decls).into_vec();
+                decls.retain(|(property, ..)| !property.eq_ignore_ascii_case("page"));
+                rule.decls = decls.into_boxed_slice();
+            }
         }
         sheet
     }
@@ -1986,35 +2994,160 @@ impl StyleSheet {
         self
     }
 
+    /// 本の CSS の `@font-face` だけを読む。返すのは [`StyleSheet::parse`] の
+    /// `font_faces` と同じ物で、ほかの規則は解析しない。
+    ///
+    /// 規則の本数と入れ子の書き写しの上限に当たる CSS では、`parse` が読むのをやめた後ろの
+    /// `@font-face` も返る。
+    pub(crate) fn font_faces_of(css: &str) -> Vec<FontFace> {
+        Self::read_faces(css, false).font_faces
+    }
+
+    /// [`StyleSheet::font_faces_of`] と、数の上限で落とした物があるか。
+    pub(crate) fn font_faces_and_cut(css: &str) -> (Vec<FontFace>, bool) {
+        let sheet = Self::read_faces(css, false);
+        (sheet.font_faces, sheet.faces_cut)
+    }
+
+    /// [`StyleSheet::font_faces_of`] と同じ物と、拾った規則だけをつないだ CSS。その CSS を
+    /// 読み直すと、同じ `font_faces` になる。
+    ///
+    /// 条件の中の規則は、囲みを外した形で控える。登録のときに条件を見直す作りにするなら、この
+    /// 控え方も変える。
+    ///
+    /// 閉じない引用符のある CSS では、規則だけを抜くとコメントや規則の区切りの読み方が変わることが
+    /// ある。そのときは CSS の全文を返す。
+    pub(crate) fn font_face_rules(css: &str) -> (Vec<FontFace>, String) {
+        let sheet = Self::read_faces(css, true);
+        let mut rules = sheet.face_rules.unwrap_or_default();
+        // 落とした物がある CSS は、登録のときにも分かるように全文を持つ。
+        if sheet.faces_cut || Self::font_faces_of(&rules) != sheet.font_faces {
+            rules = css.to_string();
+        }
+        (sheet.font_faces, rules)
+    }
+
+    fn read_faces(css: &str, keep_rules: bool) -> Self {
+        let css = within_css_limit(css);
+        let cleaned = if css.contains("/*") {
+            Cow::Owned(strip_comments(css))
+        } else {
+            Cow::Borrowed(css)
+        };
+        let mut sheet = StyleSheet {
+            faces_only: true,
+            face_rules: keep_rules.then(String::new),
+            nesting_left: cleaned
+                .len()
+                .saturating_mul(NESTING_PER_SOURCE_BYTE)
+                .saturating_add(NESTING_FLOOR),
+            ..StyleSheet::default()
+        };
+        sheet.parse_block(&cleaned, Origin::Book, 0, &ParseCtx::default());
+        sheet
+    }
+
     fn parse_into(&mut self, css: &str, origin: Origin) {
         let cleaned = strip_comments(css);
         self.scheme_words |= !matches!(origin, Origin::Ua) && mentions_scheme(&cleaned);
+        self.nesting_left = cleaned
+            .len()
+            .saturating_mul(NESTING_PER_SOURCE_BYTE)
+            .saturating_add(NESTING_FLOOR);
         self.parse_block(&cleaned, origin, 0, &ParseCtx::default());
+        self.release_spare_room();
+    }
+
+    /// 解析が済んだあとに、控えと余った容量を手放す。
+    fn release_spare_room(&mut self) {
+        self.interned = Default::default();
+        self.read_memo = Default::default();
+        self.rules.shrink_to_fit();
+        for index in [
+            &mut self.rules_by_id,
+            &mut self.rules_by_class,
+            &mut self.rules_by_tag,
+            &mut self.rules_by_pseudo,
+        ] {
+            index.shrink_to_fit();
+            index.values_mut().for_each(Vec::shrink_to_fit);
+        }
+        self.rules_universal.shrink_to_fit();
+    }
+
+    /// 同じ中身の文字列は、1 つを分け合う。
+    fn intern(&mut self, text: String) -> std::sync::Arc<str> {
+        if let Some(one) = self.interned.get(text.as_str()) {
+            return std::sync::Arc::clone(one);
+        }
+        let one = std::sync::Arc::<str>::from(text);
+        self.interned.insert(std::sync::Arc::clone(&one));
+        one
+    }
+
+    /// 本か利用者の CSS に、読む上限で当たらなくした規則がある。
+    pub(crate) fn left_out(&self) -> bool {
+        self.left_out || self.user.as_ref().is_some_and(|user| user.left_out)
+    }
+
+    /// 規則の上限に数える本数。既定の規則も数える。
+    fn rule_count(&self) -> usize {
+        self.rules.len() + self.ua.as_ref().map_or(0, |ua| ua.rules.len())
+    }
+
+    /// 入れ子で広げる（か使い回す）セレクタの字を、残りの枠から引く。枠が足りなければ `false`。
+    fn charge_nesting(&mut self, bytes: usize) -> bool {
+        match self.nesting_left.checked_sub(bytes) {
+            Some(left) => {
+                self.nesting_left = left;
+                true
+            }
+            None => {
+                self.left_out = true;
+                false
+            }
+        }
     }
 
     fn register_layer(&mut self, name: &str) -> usize {
         if let Some(pos) = self.layer_order.iter().position(|n| n == name) {
             return pos;
         }
-        if self.layer_order.len() < 256 {
+        if self.layer_order.len() < MAX_LAYERS {
             self.layer_order.push(name.to_string());
         }
         self.layer_order.len() - 1
     }
 
-    fn emit_rule(&mut self, selector_text: &str, decls_text: &str, origin: Origin, ctx: &ParseCtx) {
-        if self.rules.len() >= MAX_RULES {
+    /// 点で区切った名前の、親の層から順に登録する。初めて書かれた順が層の順になるので、名前だけを
+    /// 並べる `@layer a.b;` でも `a` を先に登録する。
+    fn register_layer_and_ancestors(&mut self, name: &str) -> usize {
+        if self.layer_order.len() < MAX_LAYERS && !self.layer_order.iter().any(|n| n == name) {
+            for (dot, _) in name.match_indices('.') {
+                self.register_layer(&name[..dot]);
+            }
+        }
+        self.register_layer(name)
+    }
+
+    fn emit_rule(
+        &mut self,
+        selectors: Arc<[Selector]>,
+        decls_text: &str,
+        origin: Origin,
+        ctx: &ParseCtx,
+    ) {
+        if selectors.is_empty() || self.faces_only {
             return;
         }
-        let selectors: Vec<Selector> = split_top_level(selector_text, ',')
-            .iter()
-            .take(MAX_SELECTORS_PER_RULE)
-            .filter_map(|s| parse_selector(s.trim()))
-            .collect();
-        if selectors.is_empty() {
+        if self.rule_count() >= MAX_RULES
+            || self.selectors_held + selectors.len() > MAX_SELECTORS_PER_SHEET
+        {
+            self.left_out = true;
             return;
         }
         let mut decls = parse_decls(decls_text);
+        self.left_out |= decls.len() > MAX_DECLS_PER_RULE;
         decls.truncate(MAX_DECLS_PER_RULE);
         for (_, value, _) in &mut decls {
             if let Some(short) = name_data_urls(value, &mut self.data_urls) {
@@ -2022,16 +3155,24 @@ impl StyleSheet {
             }
         }
         if origin == Origin::User {
-            decls.retain(|(_, value, _)| !value.to_ascii_lowercase().contains("url("));
+            decls.retain(|(_, value, _)| {
+                let value = value.to_ascii_lowercase();
+                !value.contains("url(") && !value.contains("image-set(")
+            });
         }
         if decls.is_empty() {
             return;
         }
+        self.uses_lh |= decls.iter().any(|(_, value, _)| value.contains("lh"));
         let order = self.rules.len();
         // 通常セレクタは末尾複合セレクタの id / class / tag で索引化し、
         // 擬似要素セレクタは擬似要素名ごとのバケットへ分ける。
         let push_unique = |bucket: &mut Vec<usize>, idx: usize| {
             if bucket.last() != Some(&idx) {
+                // 規則が 1 本だけの束が多い。
+                if bucket.capacity() == 0 {
+                    bucket.reserve_exact(1);
+                }
                 bucket.push(idx);
             }
         };
@@ -2039,7 +3180,12 @@ impl StyleSheet {
         let sets_display = decls
             .iter()
             .any(|(name, ..)| name == "display" || name == "all");
-        for sel in &selectors {
+        // UA の表の指定は、役の名前の要素にしか当たらないので数えない。
+        self.relations.table_display |= origin != Origin::Ua
+            && decls.iter().any(|(name, value, ..)| {
+                (name == "display" || name == "all") && crate::layout::may_name_table(value)
+            });
+        for sel in selectors.iter() {
             self.relations.record(sel, sets_display);
             if let Some(pseudo) = selector_pseudo_element(sel) {
                 push_unique(
@@ -2048,11 +3194,14 @@ impl StyleSheet {
                 );
             } else if let Some((_, compound)) = sel.parts.last() {
                 if let Some(id) = &compound.id {
-                    push_unique(self.rules_by_id.entry(id.clone()).or_default(), order);
+                    push_unique(self.rules_by_id.entry(id.to_string()).or_default(), order);
                 } else if let Some(cls) = compound.classes.first() {
-                    push_unique(self.rules_by_class.entry(cls.clone()).or_default(), order);
+                    push_unique(
+                        self.rules_by_class.entry(cls.to_string()).or_default(),
+                        order,
+                    );
                 } else if let Some(tag) = &compound.tag {
-                    push_unique(self.rules_by_tag.entry(tag.clone()).or_default(), order);
+                    push_unique(self.rules_by_tag.entry(tag.to_string()).or_default(), order);
                 } else {
                     push_unique(&mut self.rules_universal, order);
                 }
@@ -2060,22 +3209,28 @@ impl StyleSheet {
                 push_unique(&mut self.rules_universal, order);
             }
         }
-        if let Some(scope) = &ctx.scope {
-            for sel in scope.root.iter().chain(scope.limit.iter()) {
-                self.relations.record(sel, false);
-            }
-        }
         let light_dark = decls.iter().any(|(_, value, _)| has_light_dark(value));
+        let mut interned = Vec::with_capacity(decls.len());
+        interned.extend(decls.into_iter().map(|(property, value, important)| {
+            let (property, value) = (self.intern(property), self.intern(value));
+            let read = self.read_memo.read(&property, &value);
+            (property, value, important, read)
+        }));
+        let decls = interned.into_boxed_slice();
+        self.selectors_held += selectors.len();
         self.rules.push(Rule {
             selectors,
             light_dark,
             decls,
             order,
             origin,
-            conditions: ctx.conditions.clone(),
+            conditions: Arc::clone(&ctx.conditions),
             layer: ctx.layer,
             scope: ctx.scope.clone(),
         });
+        if let Some(collecting) = &ctx.collect {
+            collecting.rule(order, ctx, &self.rules[order]);
+        }
     }
 
     fn parse_block(&mut self, css: &str, origin: Origin, depth: usize, ctx: &ParseCtx) {
@@ -2087,17 +3242,20 @@ impl StyleSheet {
         // Inside a style rule (CSS nesting) or @scope, bare
         // declarations apply to the parent selector / scope
         // root, and nested rules combine with it.
-        if ctx.parent_selector.is_some() || ctx.scope.is_some() {
+        if ctx.parent.is_some() || ctx.scope.is_some() {
             let (decls, chunks) = split_nested_body(css);
             if !decls.trim().is_empty() {
-                let selector = ctx
-                    .parent_selector
-                    .clone()
-                    .unwrap_or_else(|| ":scope".to_string());
-                self.emit_rule(&selector, &decls, origin, ctx);
+                let len = ctx.parent.as_ref().map_or(":scope".len(), |p| p.len);
+                if self.charge_nesting(len) {
+                    let selectors = match &ctx.parent {
+                        Some(parent) => Arc::clone(&parent.selectors),
+                        None => parse_rule_selectors(":scope"),
+                    };
+                    self.emit_rule(selectors, &decls, origin, ctx);
+                }
             }
             for (prelude, body) in chunks {
-                self.parse_rule_chunk(&prelude, &body, origin, depth + 1, ctx);
+                self.parse_rule_chunk(prelude, body, origin, depth + 1, ctx);
             }
             return;
         }
@@ -2116,8 +3274,10 @@ impl StyleSheet {
                     .find([';', '{'])
                     .filter(|&at| rest.as_bytes()[at] == b';')
                 {
-                    let stmt = rest[..semi].trim().to_string();
-                    if let Some(ns) = stmt.strip_prefix("@namespace") {
+                    let stmt = rest[..semi].trim();
+                    if self.faces_only {
+                        // 字体の宣言は、波かっこの無い文には書けない。
+                    } else if let Some(ns) = stmt.strip_prefix("@namespace") {
                         let ns = ns.trim();
                         let (prefix, uri) = match ns.split_once(char::is_whitespace) {
                             Some((pre, uri)) => (pre.trim().to_string(), uri.trim()),
@@ -2133,8 +3293,8 @@ impl StyleSheet {
                         // mention fixes the cascade order.
                         for name in names.split(',') {
                             let name = name.trim();
-                            if !name.is_empty() {
-                                self.register_layer(name);
+                            if !name.is_empty() && name.len() <= MAX_LAYER_NAME_BYTES {
+                                self.register_layer_and_ancestors(name);
                             }
                         }
                     }
@@ -2143,13 +3303,14 @@ impl StyleSheet {
                 }
             }
             let Some(open) = rest.find('{') else { break };
-            let prelude = rest[..open].trim().to_string();
+            let prelude = rest[..open].trim();
             let Some((body, after)) = take_balanced(&rest[open + 1..]) else {
                 break;
             };
             rest = after;
-            self.parse_rule_chunk(&prelude, &body, origin, depth, ctx);
-            if self.rules.len() >= MAX_RULES {
+            self.parse_rule_chunk(prelude, body, origin, depth, ctx);
+            if self.rule_count() >= MAX_RULES {
+                self.left_out |= rest.contains('{');
                 break;
             }
         }
@@ -2164,6 +3325,10 @@ impl StyleSheet {
         ctx: &ParseCtx,
     ) {
         if depth > 16 {
+            return;
+        }
+        // 字体だけを読むときは、`@font-face` を中にも前にも持たない規則を読み飛ばす。
+        if self.faces_only && !names_font_face(prelude) && !names_font_face(body) {
             return;
         }
         if let Some(at) = prelude.strip_prefix('@') {
@@ -2183,67 +3348,70 @@ impl StyleSheet {
             }
             match name.as_str() {
                 "font-face" => {
-                    if self.font_faces.len() < MAX_FONT_FACES {
+                    // 画面に合わないと決まる条件の中の宣言は、字体の登録にも順にも入れない。
+                    if ctx.conditions.iter().all(Condition::may_hold) {
                         if let Some(face) = parse_font_face(body) {
+                            self.faces_cut |= face.ranges_cut;
+                            if self.font_faces.len() >= MAX_FONT_FACES {
+                                self.faces_cut = true;
+                                return;
+                            }
                             self.font_faces.push(face);
+                            if let Some(rules) = &mut self.face_rules {
+                                rules.extend(["@font-face {", body, "}\n"]);
+                            }
                         }
                     }
                 }
                 "media" => {
-                    let mut inner = ctx.clone();
-                    inner.conditions.push(Condition::Media(rest.to_string()));
+                    self.left_out |= rest.len() > MAX_QUERY_BYTES;
+                    let mut inner = ctx.under(media_condition(rest));
+                    explain::enter_at_rule(&mut inner.collect, "media", rest);
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "supports" => {
-                    let mut inner = ctx.clone();
-                    inner
-                        .conditions
-                        .push(Condition::Supports(eval_supports(rest)));
+                    let mut inner = ctx.under(Condition::Supports(eval_supports(rest)));
+                    explain::enter_at_rule(&mut inner.collect, "supports", rest);
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "layer" => {
                     // Named layers nest by dotted path; an
                     // anonymous layer is unique per occurrence
                     // and ordered where it appears.
-                    let layer_name = if rest.is_empty() {
+                    let name = rest.split(',').next().unwrap_or("").trim();
+                    let parent_len = ctx.layer_name.as_ref().map_or(0, |p| p.len() + 1);
+                    let full = if rest.is_empty() || parent_len + name.len() > MAX_LAYER_NAME_BYTES
+                    {
                         self.anon_layer_count += 1;
                         format!("\u{0}anon{}", self.anon_layer_count)
                     } else {
-                        rest.split(',').next().unwrap_or("").trim().to_string()
-                    };
-                    let full = match &ctx.layer_name {
-                        Some(parent) => format!("{parent}.{layer_name}"),
-                        None => layer_name,
-                    };
-                    // Register ancestors first so a nested
-                    // layer sorts after its parent's own rules
-                    // declared earlier.
-                    let mut prefix = String::new();
-                    for part in full.split('.') {
-                        if !prefix.is_empty() {
-                            prefix.push('.');
+                        match &ctx.layer_name {
+                            Some(parent) => format!("{parent}.{name}"),
+                            None => name.to_string(),
                         }
-                        prefix.push_str(part);
-                        self.register_layer(&prefix.clone());
-                    }
-                    let rank = self.register_layer(&full);
+                    };
+                    let rank = self.register_layer_and_ancestors(&full);
                     let mut inner = ctx.clone();
                     inner.layer = Some(rank);
-                    inner.layer_name = Some(full);
+                    inner.layer_name = Some(full.into());
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "scope" => {
                     let (root, limit) = parse_scope_prelude(rest);
-                    let root = if root.is_empty() {
-                        match &ctx.parent_selector {
-                            Some(parent) => parse_selector_list(parent),
-                            None => parse_selector_list(":root"),
+                    let root: Arc<[Selector]> = if root.is_empty() {
+                        match &ctx.parent {
+                            Some(parent) if !self.charge_nesting(parent.len) => return,
+                            Some(parent) => Arc::clone(&parent.selectors),
+                            None => parse_selector_list(":root", None).into(),
                         }
                     } else {
-                        root
+                        root.into()
                     };
+                    for sel in root.iter().chain(limit.iter()) {
+                        self.relations.record(sel, false);
+                    }
                     let mut inner = ctx.clone();
-                    inner.scope = Some(ScopeCond { root, limit });
+                    inner.scope = Some(Arc::new(ScopeCond { root, limit }));
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "container" => {
@@ -2253,31 +3421,41 @@ impl StyleSheet {
                     // element's own box is not known at style
                     // resolution); style queries evaluate
                     // against inherited custom properties.
-                    let mut inner = ctx.clone();
-                    if let Some(style_query) = rest
+                    self.left_out |= rest.len() > MAX_QUERY_BYTES;
+                    let condition = if let Some(style_query) = rest
                         .split_once("style(")
                         .and_then(|(_, tail)| tail.strip_suffix(')'))
                     {
-                        if let Some((prop, value)) = style_query.split_once(':') {
-                            inner.conditions.push(Condition::ContainerStyle(
-                                prop.trim().to_string(),
-                                value.trim().to_string(),
-                            ));
+                        match style_query.split_once(':') {
+                            Some(_) if style_query.len() > MAX_QUERY_BYTES => {
+                                Some(Condition::Supports(false))
+                            }
+                            Some((prop, value)) => Some(Condition::ContainerStyle(
+                                prop.trim().into(),
+                                value.trim().into(),
+                            )),
+                            None => None,
                         }
+                    } else if rest.len() > MAX_QUERY_BYTES {
+                        Some(Condition::Supports(false))
                     } else {
-                        let query = match rest.find('(') {
-                            Some(pos) => rest[pos..].to_string(),
-                            None => rest.to_string(),
-                        };
-                        inner.conditions.push(Condition::Media(query));
-                    }
+                        Some(media_condition(match rest.find('(') {
+                            Some(pos) => &rest[pos..],
+                            None => rest,
+                        }))
+                    };
+                    let mut inner = match condition {
+                        Some(condition) => ctx.under(condition),
+                        None => ctx.clone(),
+                    };
+                    explain::enter_at_rule(&mut inner.collect, "container", rest);
                     self.parse_block(body, origin, depth + 1, &inner);
                 }
                 "counter-style" => {
-                    let style_name = rest.to_ascii_lowercase();
+                    let style_name = ascii_lower(rest);
                     if !style_name.is_empty() && self.counter_styles.len() < 256 {
                         self.counter_styles
-                            .insert(style_name, parse_counter_style(body));
+                            .insert(style_name.into_owned(), parse_counter_style(body));
                     }
                 }
                 "page" => {
@@ -2316,7 +3494,7 @@ impl StyleSheet {
                             "historical-forms" => "hist",
                             _ => continue,
                         };
-                        for (decl_name, value, _) in parse_decls(&inner) {
+                        for (decl_name, value, _) in parse_decls(inner) {
                             if let Ok(n) = value.trim().parse::<u32>() {
                                 let tag = if feature == "ss" || feature == "cv" {
                                     format!("{feature}{n:02}")
@@ -2336,6 +3514,7 @@ impl StyleSheet {
                 "property" => {
                     for (k, v, _) in parse_decls(body) {
                         if k == "initial-value" && self.property_initials.len() < 256 {
+                            self.uses_lh |= v.contains("lh");
                             self.property_initials.insert(rest.to_string(), v);
                         }
                     }
@@ -2356,19 +3535,43 @@ impl StyleSheet {
             return;
         }
         // Style rule, possibly nested inside another style rule.
-        let selector_text = match &ctx.parent_selector {
-            Some(parent) => combine_nested_selector(parent, prelude),
-            None => prelude.to_string(),
+        // 上限に達した後の、中に規則の無い規則は読まない。
+        if self.rule_count() >= MAX_RULES && !body.contains('{') {
+            self.left_out = true;
+            return;
+        }
+        SELECTOR_PAST_LIMIT.set(false);
+        let (selectors, len, paren) = match &ctx.parent {
+            Some(parent) => {
+                let len = nested_selector_len(parent.len, prelude);
+                if !self.charge_nesting(len) {
+                    return;
+                }
+                let (selectors, paren) = parse_nested_selectors(parent, prelude);
+                (selectors, len, paren)
+            }
+            None => (
+                parse_rule_selectors(prelude),
+                prelude.len(),
+                paren_depth(prelude),
+            ),
         };
+        self.left_out |= SELECTOR_PAST_LIMIT.get();
         let (decls, chunks) = split_nested_body(body);
+        let entered = ctx.collect.is_some().then(|| {
+            let mut entered = ctx.clone();
+            explain::enter_style_rule(&mut entered.collect, prelude);
+            entered
+        });
+        let ctx = entered.as_ref().unwrap_or(ctx);
         if !decls.trim().is_empty() {
-            self.emit_rule(&selector_text, &decls, origin, ctx);
+            self.emit_rule(Arc::clone(&selectors), &decls, origin, ctx);
         }
         if !chunks.is_empty() {
             let mut inner = ctx.clone();
-            inner.parent_selector = Some(selector_text);
+            inner.parent = Some(NestParent::new(selectors, len, paren));
             for (chunk_prelude, chunk_body) in chunks {
-                self.parse_rule_chunk(&chunk_prelude, &chunk_body, origin, depth + 1, &inner);
+                self.parse_rule_chunk(chunk_prelude, chunk_body, origin, depth + 1, &inner);
             }
         }
     }
@@ -2408,34 +3611,40 @@ impl StyleSheet {
     /// 本か利用者の指定に、要素を見えなくできる宣言があるか。`false` なら、本文を隠すのは
     /// 要素の属性だけ（[`ElemTable::may_hide`](crate::html::ElemTable)）。
     pub(crate) fn may_hide(&self) -> bool {
-        let hides = |(property, value, _): &(String, String, bool)| {
-            let words: &[&str] = match property.as_str() {
+        let hides = |(property, value, ..): &Declaration| {
+            let words: &[&str] = match &**property {
                 "display" => &["none", "var(", "\\"],
                 "visibility" => &["hidden", "collapse", "var(", "\\"],
+                "content-visibility" => &["hidden", "var(", "\\"],
                 _ => return false,
             };
-            let value = value.to_ascii_lowercase();
+            let value = ascii_lower(value);
             words.iter().any(|word| value.contains(word))
-        };
-        // `content` は、擬似要素でない要素に書いたときだけ、その中身の代わりになる。
-        let replaces = |&index: &usize| {
-            self.rules.get(index).is_some_and(|rule| {
-                rule.origin != Origin::Ua
-                    && rule.decls.iter().any(|(property, value, _)| {
-                        property == "content" && value != "normal" && value != "none"
-                    })
-            })
         };
         self.rules
             .iter()
             .any(|rule| rule.origin != Origin::Ua && rule.decls.iter().any(hides))
-            || (self.rules_by_id.values())
-                .chain(self.rules_by_class.values())
-                .chain(self.rules_by_tag.values())
-                .flatten()
-                .chain(&self.rules_universal)
-                .any(replaces)
+            || self.replaces_content()
             || self.user.as_deref().is_some_and(StyleSheet::may_hide)
+    }
+
+    /// 擬似要素でない要素に `content` を書く指定があるか。
+    pub(crate) fn replaces_content(&self) -> bool {
+        // `content` は、擬似要素でない要素に書いたときだけ、その中身の代わりになる。
+        // 索引の束は 1 つの規則をキーの数だけ持つ。束をなめると、セレクタの数 × 宣言の数になる。
+        self.rules.iter().any(|rule| {
+            rule.origin != Origin::Ua
+                && rule.decls.iter().any(|(property, value, ..)| {
+                    &**property == "content" && &**value != "normal" && &**value != "none"
+                })
+                && rule
+                    .selectors
+                    .iter()
+                    .any(|sel| selector_pseudo_element(sel).is_none())
+        }) || self
+            .user
+            .as_deref()
+            .is_some_and(StyleSheet::replaces_content)
     }
 
     /// `root` が根の要素（`html`）のとき、その字の大きさを `rem` にした文脈を返す。
@@ -2455,6 +3664,9 @@ impl StyleSheet {
             };
             let style = self.resolve_element(&[root], &initial, &ctx, true);
             ctx.rem_font_size = style.font_size;
+            if let Some(lh) = style.line_height {
+                ctx.root_line_height = lh.ratio(style.font_size);
+            }
         }
         ctx
     }
@@ -2462,6 +3674,7 @@ impl StyleSheet {
     /// 指定した擬似要素を対象とするルールが 1 つでもあれば true。
     pub(crate) fn has_pseudo(&self, pseudo: &str) -> bool {
         self.rules_by_pseudo.contains_key(pseudo)
+            || self.ua.as_ref().is_some_and(|ua| ua.has_pseudo(pseudo))
             || self
                 .user
                 .as_ref()
@@ -2477,7 +3690,7 @@ impl StyleSheet {
         relations
     }
 
-    /// この擬似要素を対象にして `path` の末尾に当たる規則が、本か利用者のシートにあるか。
+    /// この擬似要素を対象にして `path` の末尾に当たる規則が、既定か本か利用者のシートにあるか。
     /// 規則の条件（`@media` など）は見ない。
     fn targets_pseudo(&self, path: &[&ElemRef], ctx: &ResolveContext, pseudo: &str) -> bool {
         let found = self.rules_by_pseudo.get(pseudo).is_some_and(|candidates| {
@@ -2491,6 +3704,7 @@ impl StyleSheet {
                             MatchCtx {
                                 namespaces: &self.namespaces,
                                 scope_index: self.scope_root_index(rule, path, ctx),
+                                ua: rule.origin == Origin::Ua,
                                 work: ctx.match_work,
                             },
                         )
@@ -2498,6 +3712,10 @@ impl StyleSheet {
             })
         });
         found
+            || self
+                .ua
+                .as_ref()
+                .is_some_and(|ua| ua.targets_pseudo(path, ctx, pseudo))
             || self
                 .user
                 .as_ref()
@@ -2518,7 +3736,7 @@ impl StyleSheet {
         if !self.targets_pseudo(path, ctx, pseudo) {
             return None;
         }
-        let mut probe = self.resolve_element_pseudo(path, parent, ctx, false, Some(pseudo));
+        let mut probe = self.resolve_element_pseudo(path, parent, ctx, false, Some(pseudo), None);
         // Generated content inherits the element's font size
         // unless the pseudo rule sets its own (resolve_element
         // already inherited from `parent`).
@@ -2562,7 +3780,7 @@ impl StyleSheet {
             return None;
         }
         let parent = self.resolve_path_refs(path, ctx);
-        let mut probe = self.resolve_element_pseudo(path, &parent, ctx, false, Some(pseudo));
+        let mut probe = self.resolve_element_pseudo(path, &parent, ctx, false, Some(pseudo), None);
         // Generated content inherits the element's font size
         // unless the pseudo rule sets its own (resolve_element
         // already inherited from `parent`).
@@ -2622,6 +3840,7 @@ impl StyleSheet {
         let mctx = MatchCtx {
             namespaces: &self.namespaces,
             scope_index: None,
+            ua: false,
             work: ctx.match_work,
         };
         let root_index = (0..path.len()).rev().find(|&i| {
@@ -2652,16 +3871,7 @@ impl StyleSheet {
         ctx: &ResolveContext,
         is_root: bool,
     ) -> ComputedStyle {
-        let mut style = self.resolve_element(path, parent, ctx, is_root);
-        // 箱を作らない要素は、子に継ぐ値だけを持つ。
-        if style.display == Display::Contents {
-            style = style.without_box();
-        }
-        // 塗りを消すのは組みが使うこの入り口だけで、カスケードの結果は指定のまま。
-        if style.visibility_hidden {
-            style.hide_box_paint();
-        }
-        style
+        finish_step(self.resolve_element(path, parent, ctx, is_root))
     }
 
     fn resolve_element(
@@ -2671,7 +3881,7 @@ impl StyleSheet {
         ctx: &ResolveContext,
         is_root: bool,
     ) -> ComputedStyle {
-        self.resolve_element_pseudo(path, parent, ctx, is_root, None)
+        self.resolve_element_pseudo(path, parent, ctx, is_root, None, None)
     }
 
     /// 要素（か擬似要素）に当てはまる宣言を、カスケードの順に並べて集める。
@@ -2682,6 +3892,18 @@ impl StyleSheet {
         ctx: &ResolveContext,
         pseudo: Option<&str>,
     ) -> Vec<MatchedDecl<'a>> {
+        self.matching_declarations_recorded(path, parent, ctx, pseudo, None)
+    }
+
+    /// [`StyleSheet::matching_declarations`] の、並べた宣言を `record` にも控える形。
+    fn matching_declarations_recorded<'a>(
+        &'a self,
+        path: &[&ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        pseudo: Option<&str>,
+        record: Option<&mut explain::ElementRecord>,
+    ) -> Vec<MatchedDecl<'a>> {
         // Collect matching declarations with cascade keys:
         // (tier, layer key, specificity, scope proximity,
         // order). See `tier`. Layers order by first
@@ -2691,13 +3913,49 @@ impl StyleSheet {
         // loses. Scope proximity (a nearer @scope root) wins
         // after specificity.
         let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
-        self.collect_rules(path, parent, ctx, pseudo, &mut matched);
-        if let Some(user) = &self.user {
-            user.collect_rules(path, parent, ctx, pseudo, &mut matched);
+        // 跡を取るときだけ、宣言がどのシートから来たかを控える。
+        let mut slots: Option<Vec<explain::Slot>> = record.is_some().then(Vec::new);
+        let mark = |slots: &mut Option<Vec<explain::Slot>>, len: usize, slot| {
+            if let Some(slots) = slots {
+                slots.resize(len, slot);
+            }
+        };
+        // 名前空間の宣言は、それを書いたシートだけに効く。
+        if let Some(ua) = &self.ua {
+            ua.collect_rules(path, parent, ctx, pseudo, &ua.namespaces, &mut matched);
         }
+        mark(&mut slots, matched.len(), explain::Slot::Ua);
+        self.collect_rules(path, parent, ctx, pseudo, &self.namespaces, &mut matched);
+        mark(&mut slots, matched.len(), explain::Slot::Main);
+        if let Some(user) = &self.user {
+            user.collect_rules(path, parent, ctx, pseudo, &user.namespaces, &mut matched);
+        }
+        mark(&mut slots, matched.len(), explain::Slot::User);
         if pseudo.is_none() {
+            // HTML の表の属性は、本の規則より弱い作者の宣言。
+            for (i, (prop, value)) in table_hints::table_hints(path).into_iter().enumerate() {
+                let light_dark = has_light_dark(&value);
+                matched.push((
+                    tier::BOOK,
+                    i64::MIN,
+                    (0, 0, 0),
+                    0,
+                    i,
+                    Cow::Borrowed(prop),
+                    Cow::Owned(value),
+                    light_dark,
+                    read::Read::Later,
+                ));
+            }
+            mark(&mut slots, matched.len(), explain::Slot::Attribute);
             if let Some(inline) = path.last().and_then(|e| e.style()) {
-                for (i, (prop, value, important)) in parse_decls(inline).into_iter().enumerate() {
+                // `style` 属性のコメントは、シートと違ってここで抜く。
+                let inline = if inline.contains("/*") {
+                    Cow::Owned(strip_comments(inline))
+                } else {
+                    Cow::Borrowed(inline)
+                };
+                for (i, (prop, value, important)) in parse_decls(&inline).into_iter().enumerate() {
                     let tier = if important {
                         tier::INLINE_IMPORTANT
                     } else {
@@ -2713,14 +3971,71 @@ impl StyleSheet {
                         Cow::Owned(prop),
                         Cow::Owned(value),
                         light_dark,
+                        read::Read::Later,
                     ));
                 }
+                mark(&mut slots, matched.len(), explain::Slot::Inline);
             }
         }
-        if matched.len() > 1 {
+        if pseudo.is_none() {
+            if let Some(elem) = path.last() {
+                // `inline-size`・`block-size` が幅と高さのどちらを指すかは、本の書いた向きで決まる。
+                let vertical = rotate::declared(&matched, parent)
+                    .0
+                    .map_or(ctx.unmarked_vertical, ElementWritingMode::is_vertical);
+                presentational_hints(elem, vertical, &mut matched);
+                mark(&mut slots, matched.len(), explain::Slot::Attribute);
+            }
+        }
+        if let (Some(record), Some(slots)) = (record, slots) {
+            let mut zipped: Vec<_> = matched.drain(..).zip(slots).collect();
+            zipped.sort_by_key(|(a, _)| (a.0, a.1, a.2, a.3, a.4));
+            // 控えの上限を超える時は、弱い方を控えない。
+            let weakest = zipped.len().saturating_sub(explain::MAX_CANDIDATES);
+            for (at, (decl, slot)) in zipped.into_iter().enumerate() {
+                record.candidate(&decl, slot, at >= weakest);
+                matched.push(decl);
+            }
+        } else if matched.len() > 1 {
             matched.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4));
         }
         matched
+    }
+
+    /// この要素そのものに当たる宣言が指定する性質。`properties`（8 個まで）の順のビットで返す。`font` の
+    /// まとめ書きは、字の大きさ・字体・太さ・斜体の指定に数える。
+    pub(crate) fn declared(
+        &self,
+        path: &[&ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        properties: &[&str],
+    ) -> u8 {
+        let matched = self.matching_declarations(path, parent, ctx, None);
+        properties
+            .iter()
+            .enumerate()
+            .filter(|(_, property)| {
+                matched.iter().any(|decl| {
+                    let name: &str = &decl.5;
+                    name == **property
+                        || (name == "font"
+                            && matches!(
+                                **property,
+                                "font-size" | "font-family" | "font-weight" | "font-style"
+                            ))
+                })
+            })
+            .fold(0, |bits, (i, _)| bits | (1 << i))
+    }
+
+    /// この要素の宣言の値に `lh` が現れうるか。宣言の出どころは、既定と本と利用者のシートと、
+    /// この要素と祖先の `style` 属性（変数を継ぐ）。
+    fn may_use_lh(&self, path: &[&ElemRef]) -> bool {
+        self.uses_lh
+            || self.ua.as_ref().is_some_and(|ua| ua.uses_lh)
+            || self.user.as_ref().is_some_and(|user| user.uses_lh)
+            || path.iter().any(|e| e.style_mentions_lh())
     }
 
     /// このシートの規則のうち、当たる宣言を `matched` に足す。
@@ -2730,8 +4045,13 @@ impl StyleSheet {
         parent: &ComputedStyle,
         ctx: &ResolveContext,
         pseudo: Option<&str>,
+        namespaces: &[(String, String)],
         matched: &mut Vec<MatchedDecl<'a>>,
     ) {
+        // 照合の仕事量を使い切った後は、どの規則も当たらない。
+        if ctx.match_work.map(Cell::get) == Some(MATCH_WORK_REFUSED) {
+            return;
+        }
         // 索引から候補ルールの添字だけを集めて照合する。
         let mut candidates: Vec<usize> = Vec::new();
         if let Some(p) = pseudo {
@@ -2761,15 +4081,26 @@ impl StyleSheet {
         }
         for &rule_idx in &candidates {
             let rule = &self.rules[rule_idx];
+            // 条件を調べる分も、照合の仕事量から引く。
             if !rule.conditions.iter().all(|c| match c {
-                Condition::Media(q) => eval_media(q, ctx),
+                Condition::Media(q) => {
+                    charge_match_work(ctx.match_work)
+                        && match ctx.media_answers {
+                            Some(answers) => answers.answer(q, ctx),
+                            None => eval_lowercase_media(&q.text, ctx),
+                        }
+                }
                 Condition::Supports(ok) => *ok,
-                Condition::ContainerStyle(prop, value) => parent
-                    .custom_properties
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == prop)
-                    .is_some_and(|(_, v)| v.trim() == value.trim()),
+                // 親で答えが変わるので覚えられない。
+                Condition::ContainerStyle(prop, value) => {
+                    charge_match_work(ctx.match_work)
+                        && parent
+                            .custom_properties
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k.as_str() == &**prop)
+                            .is_some_and(|(_, v)| v.trim() == value.trim())
+                }
             }) {
                 continue;
             }
@@ -2782,8 +4113,9 @@ impl StyleSheet {
                 None
             };
             let mctx = MatchCtx {
-                namespaces: &self.namespaces,
+                namespaces,
                 scope_index,
+                ua: rule.origin == Origin::Ua,
                 work: ctx.match_work,
             };
             let spec = rule
@@ -2794,7 +4126,7 @@ impl StyleSheet {
                 .map(|sel| sel.specificity)
                 .max();
             let Some(spec) = spec else { continue };
-            for (prop, value, important) in &rule.decls {
+            for (prop, value, important, read) in &rule.decls {
                 let tier = match (rule.origin, important) {
                     (Origin::Ua, _) => tier::UA,
                     (Origin::User, false) => tier::USER,
@@ -2815,9 +4147,10 @@ impl StyleSheet {
                     spec,
                     scope_index.unwrap_or(0),
                     rule.order,
-                    Cow::Borrowed(prop.as_str()),
-                    Cow::Borrowed(value.as_str()),
+                    Cow::Borrowed(&**prop),
+                    Cow::Borrowed(&**value),
                     rule.light_dark && has_light_dark(value),
+                    *read,
                 ));
             }
         }
@@ -2840,7 +4173,7 @@ impl StyleSheet {
                 }
             }
         }
-        for (_, _, _, _, _, prop, value, _) in matched.iter() {
+        for (_, _, _, _, _, prop, value, ..) in matched.iter() {
             if let Some(name) = prop.strip_prefix("--") {
                 let key = format!("--{name}");
                 if let Some(slot) = custom.iter_mut().find(|(k, _)| *k == key) {
@@ -2870,9 +4203,18 @@ impl StyleSheet {
         ctx: &ResolveContext,
         is_root: bool,
         pseudo: Option<&str>,
+        mut record: Option<&mut explain::ElementRecord>,
     ) -> ComputedStyle {
-        let mut matched = self.matching_declarations(path, parent, ctx, pseudo);
+        let mut matched =
+            self.matching_declarations_recorded(path, parent, ctx, pseudo, record.as_deref_mut());
         let custom = self.cascade_custom_properties(parent, &mut matched);
+        if ctx.setting_vertical.is_some() {
+            if let Some(record) = record.as_deref_mut() {
+                let keep: Vec<bool> = matched.iter().map(|d| !is_user_writing_mode(d)).collect();
+                record.drop_decls(&keep, &matched, explain::Outcome::SettingDecides);
+            }
+            drop_user_writing_modes(&mut matched);
+        }
         // `light-dark()` は、要素の `color-scheme`（無ければ配色の設定）の側の色に置き換えてから読む。
         // シートにも `style` 属性（祖先のものも）にも配色の語が無い要素では、宣言をなめない。
         let inline_mentions = pseudo.is_none()
@@ -2899,6 +4241,13 @@ impl StyleSheet {
             }
             let side = scheme.side(ctx);
             // 色を書けない性質の `light-dark()` は、読めない値として宣言ごと捨てる。
+            if let Some(record) = record.as_deref_mut() {
+                let keep: Vec<bool> = matched
+                    .iter()
+                    .map(|d| !d.7 || takes_a_colour(&d.5))
+                    .collect();
+                record.drop_decls(&keep, &matched, explain::Outcome::NotAColour);
+            }
             matched.retain(|decl| !decl.7 || takes_a_colour(&decl.5));
             for decl in matched.iter_mut().filter(|decl| decl.7) {
                 if let Some(value) = resolve_light_dark(&decl.6, side) {
@@ -2907,18 +4256,12 @@ impl StyleSheet {
             }
         }
 
-        // `lh` resolves against the element's own line-height:
-        // the cascaded declaration when present, else inherited.
+        // Until the element's font size is known, `lh` means the parent's line height.
+        let parent_lh = parent
+            .line_height
+            .map_or(ctx.line_height, |lh| lh.ratio(parent.font_size));
         let mut ctx_owned = *ctx;
-        ctx_owned.line_height = parent.line_height.unwrap_or(ctx.line_height);
-        for (_, _, _, _, _, prop, value, _) in &matched {
-            if prop == "line-height" {
-                if let Ok(n) = value.trim().parse::<f32>() {
-                    ctx_owned.line_height = n.clamp(0.5, 10.0);
-                }
-            }
-        }
-        let ctx = &ctx_owned;
+        ctx_owned.line_height = parent_lh;
         let mut style = inherit_from_parent(parent);
         // MathML Core の `math` は、指定が無ければ行内。`display: block` の指定を見分けられる。
         if pseudo.is_none() && path.last().is_some_and(|elem| elem.tag == "math") {
@@ -2926,7 +4269,25 @@ impl StyleSheet {
         }
         style.flags.set_scheme(scheme);
         style.flags.set_mentions_scheme(from_inline);
+        // 一覧の要素は、外側の一覧の印の形を継がない（ブラウザーの既定のスタイルと同じ）。
+        if pseudo.is_none()
+            && path
+                .last()
+                .is_some_and(|e| matches!(e.tag.as_ref(), "ol" | "ul" | "menu"))
+        {
+            style.list_style_type = None;
+        }
         style.custom_properties = custom;
+        // 本が向きを CSS 以外で決めているときも、論理の指定が設定の向きの辺に当たるようにする。
+        if let Some(vertical) = ctx.setting_vertical {
+            if is_root && ctx.forced_vertical.is_none() && style.writing_mode.is_none() {
+                style.writing_mode = Some(if vertical {
+                    ElementWritingMode::VerticalRl
+                } else {
+                    ElementWritingMode::HorizontalTb
+                });
+            }
+        }
         if pseudo.is_none() {
             if let Some(elem) = path.last() {
                 if let Some(han) = element_han_form(elem) {
@@ -2937,6 +4298,20 @@ impl StyleSheet {
                 {
                     style.flags.set_han_off(true);
                 }
+                // `lang=""` と `und` は「分からない」という指定なので、親の言語を引き継がない。
+                if let Some(tag) = own_lang_attr(elem) {
+                    let unknown = tag.trim().is_empty()
+                        || tag
+                            .trim()
+                            .split(['-', '_'])
+                            .next()
+                            .is_some_and(|p| p.eq_ignore_ascii_case("und"));
+                    if unknown {
+                        style.word_lang = Some(WordLang::UNKNOWN);
+                    } else if let Some(lang) = WordLang::of_tag(tag) {
+                        style.word_lang = Some(lang);
+                    }
+                }
             }
         }
         let parent_font = if is_root {
@@ -2945,13 +4320,13 @@ impl StyleSheet {
             parent.font_size
         };
         // font-size first: other em lengths resolve against it.
-        for &(tier, _, _, _, _, ref prop, ref value, _) in &matched {
+        for &(tier, _, _, _, _, ref prop, ref value, ..) in &matched {
             if prop == "font-size" {
                 if let Some(kw) = wide::parse(value) {
                     // `revert` は UA の `font-size` を引く。UA に無ければ `unset`。
                     let kw = if kw == wide::Wide::Revert {
                         match reverted(&matched, tier, "font-size")
-                            .and_then(|(_, v)| parse_font_size(v, parent_font, ctx))
+                            .and_then(|(_, v, _)| parse_font_size(v, parent_font, &ctx_owned))
                         {
                             Some(px) => {
                                 style.font_size = px.clamp(1.0, ctx.font_size_cap.max(1.0));
@@ -2963,7 +4338,7 @@ impl StyleSheet {
                         kw
                     };
                     style.font_size = wide::font_size(kw, parent.font_size, ctx.root_font_size);
-                } else if let Some(px) = parse_font_size(value, parent_font, ctx) {
+                } else if let Some(px) = parse_font_size(value, parent_font, &ctx_owned) {
                     // A glyph larger than the page is never useful
                     // and would force huge rasterisation downstream.
                     let cap = ctx.font_size_cap.max(1.0);
@@ -2972,45 +4347,226 @@ impl StyleSheet {
             }
         }
         let em = style.font_size;
+        // 向きを読み替える要素。擬似要素も同じ決まりで解く。
+        let turn = ctx
+            .forced_vertical
+            .map(|target| rotate::Turn::of(&matched, parent, ctx.unmarked_vertical, target));
+        let turns = turn.is_some_and(rotate::Turn::turns);
+        let unturned_parent = turn
+            .filter(|_| matched.iter().any(|d| wide::parse(d.6.trim()).is_some()))
+            .map(|t| rotate::Turn::unturned_parent(parent, ctx.unmarked_vertical, t.to.vertical));
+        let parent = unturned_parent.as_ref().unwrap_or(parent);
+        // `lh` in the other declarations means this element's own line height, so read it first
+        // (only when something asks for it).
+        let mut own_lh = style.line_height;
+        if self.may_use_lh(path) && matched.iter().any(|d| d.6.contains("lh")) {
+            let mut scratch = inherit_from_parent(parent);
+            scratch.font_size = em;
+            let env = DeclEnv {
+                em,
+                parent_font,
+                ctx: &ctx_owned,
+                parent,
+                parent_lh,
+                sheet: self,
+                flow: turn.map(|t| t.from),
+            };
+            for (_, _, _, _, _, prop, value, ..) in &matched {
+                if matches!(prop.as_ref(), "line-height" | "font") {
+                    match wide::parse(value) {
+                        Some(wide::Wide::Initial) => scratch.line_height = None,
+                        Some(wide::Wide::Inherit | wide::Wide::Unset) => {
+                            scratch.line_height = parent.line_height;
+                        }
+                        // 前の出どころへは戻らないので、`lh` の基準だけがわずかに違いうる。
+                        Some(wide::Wide::Revert) => {}
+                        None => {
+                            apply_declaration(&mut scratch, prop, value.trim(), &env);
+                        }
+                    }
+                }
+            }
+            own_lh = scratch.line_height;
+        }
+        let mut own_ctx = ctx_owned;
+        // 指定が無いか `normal` なら、組版の既定の倍率。親の指定は継いでいれば `own_lh` にある。
+        own_ctx.line_height = own_lh.map_or(ctx.line_height, |lh| lh.ratio(em));
+        let ctx = &own_ctx;
+        // 画像を出す箱は、幅と高さを回さない。背景の画像は、1 枚の絵として置くもの（繰り返さないか、
+        // 大きさを指定している）だけを画像の箱とする。敷き詰める地模様の箱は本文の箱。
+        let keep_size = turns
+            && (path.last().is_some_and(|e| {
+                matches!(
+                    e.tag.as_str(),
+                    "img" | "image" | "svg" | "object" | "video" | "canvas" | "iframe" | "embed"
+                )
+            }) && pseudo.is_none()
+                || shows_one_background_picture(&matched));
+        // 寸法を入れ替える要素は、ページの幅と高さを入れ替えて長さを解く。回した後に `%` と
+        // ビューポートの単位が、当たる辺のページの大きさになる。
+        let mut declaration_ctx = *ctx;
+        if turn.is_some_and(rotate::Turn::swaps_axes) && !keep_size {
+            std::mem::swap(
+                &mut declaration_ctx.page_width,
+                &mut declaration_ctx.page_height,
+            );
+            declaration_ctx.turned = true;
+        }
+        // 論理の指定を読む向き。上書きしないときは組版が流す向き（`vertical-lr` も右から積んで組む）。
+        // 論理の指定が無い要素では調べない。
+        let flow = turn.map(|t| t.from).or_else(|| {
+            matched
+                .iter()
+                .any(|d| {
+                    let name = d.5.as_ref();
+                    name.contains("block")
+                        || name.contains("inline")
+                        || name.starts_with("inset-")
+                        || name.starts_with("border-start-")
+                        || name.starts_with("border-end-")
+                })
+                .then(|| {
+                    let (writing_mode, rtl) = rotate::declared(&matched, parent);
+                    let vertical =
+                        writing_mode.map_or(ctx.unmarked_vertical, ElementWritingMode::is_vertical);
+                    rotate::Flow::laid(vertical, rtl)
+                })
+        });
         let env = DeclEnv {
             em,
             parent_font,
-            ctx,
+            ctx: &declaration_ctx,
             parent,
+            parent_lh,
             sheet: self,
+            flow,
+        };
+        // 利用者の指定は画面の辺と寸法を指すので、組む向きで解き、本の指定と一緒には回さない。
+        let screen_env = DeclEnv {
+            ctx,
+            flow: turn.map(|t| t.to).or(flow),
+            ..env
         };
         let initial = ComputedStyle {
             font_size: ctx.root_font_size,
             text_indent: Some(0.0),
             ..ComputedStyle::default()
         };
-        for (tier, _, _, _, _, prop, value, _) in &matched {
-            let prop: &str = prop.as_ref();
+        // 跡を取るときに、宣言を確かめる指定。要る時に 1 回だけ作る。
+        let mut probe_set: Option<Box<ComputedStyle>> = None;
+        // UA と利用者の指定は組む向きの指定なので、本の指定と一緒に回る前に、逆へ回しておく。
+        let mut author_started = false;
+        // `!important` の利用者の指定は本の指定より後なので、本の指定を回し終えてから当てる。
+        let mut author_turned = false;
+        for (at, tier, _, _, _, _, declared, value, read) in
+            matched.iter().enumerate().flat_map(|(at, d)| {
+                let value = d.6.trim();
+                let user = matches!(d.0, tier::USER | tier::USER_IMPORTANT);
+                match flow {
+                    Some(flow) => {
+                        // UA の指定も、利用者の指定と同じく組む向きの辺を指す。
+                        let flow = if user || d.0 == tier::UA {
+                            turn.map_or(flow, |t| t.to)
+                        } else {
+                            flow
+                        };
+                        rotate::physical(d.5.as_ref(), value, flow)
+                    }
+                    None => [
+                        Some((Cow::Borrowed(d.5.as_ref()), Cow::Borrowed(value))),
+                        None,
+                        None,
+                    ],
+                }
+                .into_iter()
+                .flatten()
+                .map(move |(p, v)| {
+                    // 向きを読み替えた宣言は、読み替えた後の値を読む。
+                    let read = if std::ptr::eq(p.as_ref(), d.5.as_ref())
+                        && std::ptr::eq(v.as_ref(), value)
+                    {
+                        d.8
+                    } else {
+                        read::Read::Later
+                    };
+                    (at, &d.0, &d.1, &d.2, &d.3, &d.4, p, v, read)
+                })
+            })
+        {
+            let prop: &str = declared.as_ref();
+            // 本か利用者が `padding` を書けば、既定の値だけではなくなる。
+            if prop.starts_with("padding") {
+                // 箱の木が入ったら外す。
+                style.flags.set_ua_padding(*tier == tier::UA);
+            }
             let from_user = matches!(*tier, tier::USER | tier::USER_IMPORTANT)
                 && matches!(prop, "font-family" | "font");
-            let mut v = value.trim();
+            let mut v: &str = value.as_ref();
+            if turns && !author_started && *tier >= tier::BOOK {
+                author_started = true;
+                if let Some(t) = turn {
+                    rotate::rotate(&mut style, t.to, t.from, keep_size);
+                }
+            }
+            if let Some(t) = turn.filter(|_| turns && !author_turned) {
+                if *tier == tier::USER_IMPORTANT {
+                    author_turned = true;
+                    rotate::rotate(&mut style, t.from, t.to, keep_size);
+                }
+            }
+            let env = if matches!(*tier, tier::USER | tier::USER_IMPORTANT) {
+                &screen_env
+            } else {
+                &env
+            };
             if let Some(mut kw) = wide::parse(v) {
                 if prop == "font-size" {
+                    if let Some(record) = record.as_deref_mut() {
+                        // 上の `font-size` の処理と同じに、戻るのは 1 つ前だけ。
+                        let earlier = (kw == wide::Wide::Revert)
+                            .then(|| reverted(&matched, *tier, prop))
+                            .flatten()
+                            .filter(|(_, v, _)| {
+                                parse_font_size(v, parent_font, &ctx_owned).is_some()
+                            });
+                        match earlier {
+                            Some((_, _, from)) => record.reverted(at, from, prop),
+                            None => {
+                                let inherit = kw != wide::Wide::Initial;
+                                record.event(at, prop, explain::Outcome::Applied { inherit });
+                            }
+                        }
+                    }
                     continue; // 上の `font-size` の処理で済んでいる。
                 }
                 // 前の出どころの同じプロパティの宣言に戻す。戻り先も `revert` なら、その前へ戻る。
                 // 無ければ `unset`。
-                let mut at = *tier;
+                let mut from_tier = *tier;
                 let mut earlier_value = None;
                 while kw == wide::Wide::Revert {
-                    match reverted(&matched, at, prop) {
-                        Some((earlier_tier, earlier)) => match wide::parse(earlier.trim()) {
-                            Some(next) => (at, kw) = (earlier_tier, next),
+                    match reverted(&matched, from_tier, prop) {
+                        Some((earlier_tier, earlier, from)) => match wide::parse(earlier.trim()) {
+                            Some(next) => (from_tier, kw) = (earlier_tier, next),
                             None => {
-                                earlier_value = Some(earlier.trim());
+                                earlier_value = Some((earlier.trim(), from));
                                 break;
                             }
                         },
                         None => kw = wide::Wide::Unset,
                     }
                 }
-                if let Some(earlier) = earlier_value {
-                    apply_declaration(&mut style, prop, earlier, &env);
+                if let Some(record) = record.as_deref_mut() {
+                    match earlier_value {
+                        Some((_, from)) => record.reverted(at, from, prop),
+                        None => {
+                            let inherit = kw == wide::Wide::Inherit
+                                || (kw == wide::Wide::Unset && explain::is_inherited(prop));
+                            record.event(at, prop, explain::Outcome::Applied { inherit });
+                        }
+                    }
+                }
+                if let Some((earlier, _)) = earlier_value {
+                    apply_declaration(&mut style, prop, earlier, env);
                     if from_user {
                         // 利用者の `revert` は、利用者の指定が無いことにする。
                         style.user_font_family = None;
@@ -3029,12 +4585,33 @@ impl StyleSheet {
                     continue;
                 }
                 // 表に無いプロパティは、今までどおり宣言として読む（初期値に戻る）。
-                v = value.trim();
+                v = value.as_ref().trim();
             }
             if prop == "margin" || prop.starts_with("margin-") {
                 note_margin_spec(&mut style, prop, v, em, ctx);
             }
-            apply_declaration(&mut style, prop, v, &env);
+            note_size_spec(&mut style, prop, v);
+            apply_read(&mut style, prop, v, env, read);
+            if let Some(record) = record
+                .as_deref_mut()
+                .filter(|record| record.keeps(at) && wide::parse(v).is_none())
+            {
+                let applied = explain::Outcome::Applied { inherit: false };
+                let outcome = match explain::reads(prop, v, env) {
+                    Some(true) => applied,
+                    Some(false) => explain::Outcome::Invalid,
+                    None if record.cancelled() => explain::Outcome::Unclear,
+                    None => {
+                        let set = probe_set.get_or_insert_with(|| probe_base(&initial, env));
+                        if decides_the_value([&initial, set], prop, v, env, read) {
+                            applied
+                        } else {
+                            explain::Outcome::Unclear
+                        }
+                    }
+                };
+                record.event(at, prop, outcome);
+            }
             // UA が要素に字体を指定したら（`code`・`pre` の等幅）、継いだ利用者の指定より先にする。
             // 同じ要素への利用者の宣言は段が後なので、この後で控え直す。
             if *tier == tier::UA && matches!(prop, "font-family" | "font") {
@@ -3044,16 +4621,195 @@ impl StyleSheet {
                 style.user_font_family = style.font_family.clone().map(std::sync::Arc::new);
             }
         }
-        // `display: none` は子孫にも及ぶ。子の `display` の指定では戻らない。
-        style.display_none |= parent.display_none;
+        if let Some(t) = turn.filter(|_| turns && !author_turned) {
+            if !author_started {
+                rotate::rotate(&mut style, t.to, t.from, keep_size);
+            }
+            rotate::rotate(&mut style, t.from, t.to, keep_size);
+        }
+        // 上下左右で置く指定は、本の向きのページを前提にしている。向きを上書きしたら流れに置く。
+        if turn.is_some() && matches!(style.position, Position::Absolute | Position::Fixed) {
+            style.position = Position::Static;
+            style.inset = [None; 4];
+            style.z_index = 0;
+        }
+        if style.content_hidden {
+            let display_declared = matched.iter().any(|decl| decl.5 == "display");
+            style.content_hidden = path
+                .last()
+                .is_some_and(|elem| can_skip_contents(&elem.tag, style.display, display_declared));
+        }
+        drop_clear_text_of_a_text_clip(&mut style, parent, &matched);
+        // `display: none` は子孫にも及ぶ。子の `display` の指定では戻らない。中身を飛ばす要素の
+        // 中も同じ。
+        style.display_none |= parent.display_none || parent.content_hidden;
+        // リンクの下線を外す指定は `a` のもの。ほかの要素は親の値を継ぐ。
+        if pseudo.is_some() || path.last().is_none_or(|elem| elem.tag != "a") {
+            style.flags.set_link_plain(parent.flags.link_plain());
+        }
         style.settle_line_widths();
+        let tag = match pseudo {
+            None => path.last().map(|e| e.tag.as_str()),
+            Some(_) => None,
+        };
+        let display_declared = matched.iter().any(|decl| decl.5 == "display");
+        add_outer_shift(
+            &mut style,
+            parent,
+            tag,
+            display_declared,
+            ctx.root_font_size,
+        );
         style
     }
 }
 
+/// 行内の要素は、行内の親の基線から `vertical-align` の分だけずれる。親までのずれを長さで足して、
+/// 自分の字の大きさに対する比に直す。`top`・`bottom` は行の箱にそろえるので、足さない。`tag` は
+/// 擬似要素では `None`。
+fn add_outer_shift(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    tag: Option<&str>,
+    display_declared: bool,
+    root_font_size: f32,
+) {
+    // 別の行を組む要素。ルビの読みと、表の中。
+    let apart = tag.is_some_and(|t| {
+        matches!(
+            t,
+            "rt" | "rtc" | "table" | "caption" | "thead" | "tbody" | "tfoot" | "td" | "th"
+        )
+    });
+    let inline = if display_declared || tag.is_none() {
+        matches!(style.display, Display::Inline | Display::Contents)
+    } else {
+        tag.is_some_and(|t| !crate::html::BLOCK_TAGS.contains(&t) && !matches!(t, "html" | "body"))
+    };
+    let passes = inline && !apart;
+    style.flags.set_passes_shift(passes);
+    // 行内の画像は、`inline-block` でも、行内の親の基線に置く。
+    let takes = passes || (tag == Some("img") && style.display == Display::InlineBlock);
+    if !takes
+        || !parent.flags.passes_shift()
+        || matches!(style.box_align(), BoxAlign::Top | BoxAlign::Bottom)
+    {
+        return;
+    }
+    let outer = parent.baseline_shift * parent.font_size;
+    if outer == 0.0 || style.font_size <= 0.0 {
+        return;
+    }
+    // 深い入れ子で、字がページの外まで離れないようにする。
+    let most = root_font_size * 3.0;
+    let shift = (outer + style.own_shift * style.font_size).clamp(-most, most);
+    style.baseline_shift = shift / style.font_size;
+}
+
+/// 設定が向きを指定したときに読まない、利用者の `writing-mode` を除く。本の指定は、根のものも
+/// 残す。
+fn drop_user_writing_modes(matched: &mut Vec<MatchedDecl<'_>>) {
+    matched.retain(|d| !is_user_writing_mode(d));
+}
+
+/// 利用者が書いた `writing-mode` の宣言か。
+fn is_user_writing_mode(d: &MatchedDecl<'_>) -> bool {
+    matches!(d.5.as_ref(), "writing-mode" | "-epub-writing-mode")
+        && matches!(d.0, tier::USER | tier::USER_IMPORTANT)
+}
+
+/// `content-visibility: hidden` が効く箱か。大きさを中身から切り離せる箱に限るので、行内の箱と
+/// 表の行には効かない。置き換える要素は行内でも効く。`display` の指定が無い要素は、要素の名前で
+/// 塊か行内かを見る。
+fn can_skip_contents(tag: &str, display: Display, display_declared: bool) -> bool {
+    if matches!(tag, "img" | "svg" | "video" | "canvas") {
+        return true;
+    }
+    if matches!(tag, "tr" | "tbody" | "thead" | "tfoot" | "col" | "colgroup") {
+        return false;
+    }
+    match display {
+        Display::Inline | Display::Contents | Display::None => false,
+        // 表の中の行・行の集まり・列の箱は、大きさを切り離せない。
+        Display::TableRowGroup
+        | Display::TableHeaderGroup
+        | Display::TableFooterGroup
+        | Display::TableRow
+        | Display::TableColumnGroup
+        | Display::TableColumn => false,
+        d if d.is_block_like() => display_declared || crate::html::is_ruby_boundary(tag),
+        _ => true,
+    }
+}
+
+/// [`StyleSheet::resolve_step`] がカスケードの結果に加える後始末。
+fn finish_step(mut style: ComputedStyle) -> ComputedStyle {
+    // 箱を作らない要素は、子に継ぐ値だけを持つ。
+    if style.display == Display::Contents {
+        style = style.without_box();
+    }
+    // 塗りを消すのは組みが使うこの入り口だけで、カスケードの結果は指定のまま。
+    if style.visibility_hidden {
+        style.hide_box_paint();
+    }
+    style
+}
+
+/// [`decides_the_value`] が当てる、どの性質も初期値でない指定。
+fn probe_base(initial: &ComputedStyle, env: &DeclEnv<'_>) -> Box<ComputedStyle> {
+    let mut set = Box::new(initial.clone());
+    for (name, value, _) in parse_decls(explain::PROBE_DECLS) {
+        apply_declaration(&mut set, &name, &value, env);
+    }
+    set
+}
+
+/// この宣言が値を決めたと言えるか。`bases` は初期値の指定と、初期値でない指定。
+///
+/// どちらかで、当てた結果が読めない値を当てた結果と違えば、値を読んでいる。同じでも、読めない値が
+/// 初期値でない指定を変えるなら、当て方は値が読めても読めなくても前の値を消すので、この宣言が
+/// 決めている。読めない値を捨てる当て方で、何も変わらないときは、言えない。
+fn decides_the_value(
+    bases: [&ComputedStyle; 2],
+    prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+    read: read::Read,
+) -> bool {
+    // 指定の写しを比べる分も、照合の仕事量から引く。
+    for _ in 0..PROBE_WORK {
+        if !charge_match_work(env.ctx.match_work) {
+            return false;
+        }
+    }
+    let applied = |base: &ComputedStyle, value: &str, read: read::Read| {
+        let mut style = base.clone();
+        note_size_spec(&mut style, prop, value);
+        apply_read(&mut style, prop, value, env, read);
+        format!("{style:?}")
+    };
+    let [initial, set] = bases;
+    let unread = applied(set, UNREAD, read::Read::Later);
+    applied(set, v, read) != unread
+        || (!KEEPS_EARLIER.contains(&prop) && unread != format!("{set:?}"))
+        || applied(initial, v, read) != applied(initial, UNREAD, read::Read::Later)
+}
+
+/// 読めない値が指定の一部を変えても、前の宣言の値が残る性質。`column-gap` は、読めない値で
+/// 段の間の欄だけが空き、`gap` の欄に前の値が残る。
+const KEEPS_EARLIER: &[&str] = &["column-gap"];
+/// どの性質も読まない値。
+const UNREAD: &str = "-kumihan-unread";
+/// [`decides_the_value`] 1 回を、照合の何回分に数えるか。
+const PROBE_WORK: u32 = 256;
+
 /// `tier` の段の宣言が `revert` したときに戻る値。本とインラインの宣言は利用者と UA、利用者の
 /// 宣言は UA の、`prop` の最後の宣言に戻る。
-fn reverted<'m>(matched: &'m [MatchedDecl<'_>], tier: u8, prop: &str) -> Option<(u8, &'m str)> {
+fn reverted<'m>(
+    matched: &'m [MatchedDecl<'_>],
+    tier: u8,
+    prop: &str,
+) -> Option<(u8, &'m str, usize)> {
     let last = match tier {
         tier::UA => return None,
         tier::USER | tier::USER_IMPORTANT => tier::UA,
@@ -3061,45 +4817,57 @@ fn reverted<'m>(matched: &'m [MatchedDecl<'_>], tier: u8, prop: &str) -> Option<
     };
     matched
         .iter()
+        .enumerate()
         .rev()
-        .find(|d| d.0 <= last && d.5 == prop)
-        .map(|d| (d.0, d.6.as_ref()))
+        .find(|(_, d)| d.0 <= last && d.5 == prop)
+        .map(|(at, d)| (d.0, d.6.as_ref(), at))
 }
 
 impl ComputedStyle {
+    /// 字の塗りと線の指定。
+    pub(crate) fn text_paint(&self) -> TextPaint {
+        self.text_paint.as_deref().copied().unwrap_or_default()
+    }
+
+    /// 字の塗りと線の指定を 1 つ書き換える。全部が初期値になれば持たない。
+    pub(crate) fn change_text_paint(&mut self, change: impl FnOnce(&mut TextPaint)) {
+        let mut paint = self.text_paint();
+        change(&mut paint);
+        self.text_paint = (paint != TextPaint::default()).then(|| Arc::new(paint));
+    }
+
+    /// `vertical-align: middle/top/bottom`. Not inherited.
+    #[must_use]
+    pub fn box_align(&self) -> BoxAlign {
+        self.flags.box_align()
+    }
+
     /// 線の種類が `none`（初期値）か `hidden` の辺・`outline`・段の間の線は、幅が無いものにする。
     /// 線を引くのに幅を書いていなければ、初期値の `medium`（3px）にする。書いた印を立てる
     /// ので、宣言を当て終えたスタイルに 1 回だけ呼ぶ。
     fn settle_line_widths(&mut self) {
         const MEDIUM: f32 = 3.0;
-        let settle = |width: &mut f32, given: &mut bool, line: Option<LineStyle>| {
+        let given = self.width_given;
+        let settle = |width: &mut f32, bit: u8, line: Option<LineStyle>| {
             if matches!(line, None | Some(LineStyle::None | LineStyle::Hidden)) {
                 *width = 0.0;
-            } else if !*given {
+            } else if given & bit == 0 {
                 *width = MEDIUM;
             }
-            *given = true;
         };
-        settle(
-            &mut self.outline_width,
-            &mut self.outline_width_given,
-            self.outline_style,
-        );
-        for ((width, given), line) in self
+        settle(&mut self.outline_width, OUTLINE_GIVEN, self.outline_style);
+        for (side, (width, line)) in self
             .border_widths
             .iter_mut()
-            .zip(&mut self.border_width_given)
             .zip(self.border_styles)
+            .enumerate()
         {
-            settle(width, given, line);
+            settle(width, 1 << side, line);
         }
         self.border_width = self.border_widths.iter().copied().fold(0.0, f32::max);
         let (mut width, color) = self.column_rule.unwrap_or((0.0, None));
-        settle(
-            &mut width,
-            &mut self.column_rule_width_given,
-            self.column_rule_style,
-        );
+        settle(&mut width, COLUMN_RULE_GIVEN, self.column_rule_style);
+        self.width_given = BORDERS_GIVEN | OUTLINE_GIVEN | COLUMN_RULE_GIVEN;
         self.column_rule = (width > 0.0).then_some((width, color));
     }
 
@@ -3116,23 +4884,36 @@ impl ComputedStyle {
         style
     }
 
+    /// 絵のある背景の層を持つか。
+    pub(crate) fn has_background_picture(&self) -> bool {
+        self.backgrounds
+            .as_ref()
+            .is_some_and(|b| b.pictures.iter().any(|p| *p != BackgroundPicture::None))
+    }
+
+    /// 重ねた背景を書き換える。
+    pub(super) fn change_backgrounds(&mut self, change: impl FnOnce(&mut Backgrounds)) {
+        let mut backgrounds = self.backgrounds.as_deref().cloned().unwrap_or_default();
+        change(&mut backgrounds);
+        self.backgrounds = backgrounds.kept();
+    }
+
     /// `visibility: hidden` の箱の塗りを透明にする。幅と飾りの有無は変えないので、
     /// 組みの寸法は変わらない。どれも継がない値なので、`visible` に戻した子には及ばない。
     fn hide_box_paint(&mut self) {
         const CLEAR: [u8; 4] = [0; 4];
         if self.background_color.is_some()
-            || self.background_gradient.is_some()
-            || self.background_image.is_some()
+            || self.has_background_picture()
             || !self.box_shadow.is_empty()
         {
             self.background_color = Some(CLEAR);
         }
-        self.background_gradient = None;
-        self.background_image = None;
+        self.backgrounds = None;
         self.box_shadow.clear();
         self.border_colors = [Some(CLEAR); 4];
         self.border_image_gradient = None;
         self.border_image_source = None;
+        self.border_image_box = None;
         self.outline_color = Some(CLEAR);
         if let Some((width, _)) = self.column_rule {
             self.column_rule = Some((width, Some(CLEAR)));
@@ -3140,7 +4921,46 @@ impl ComputedStyle {
     }
 }
 
-/// カスケードで勝つ順の鍵（層・詳細度など）と、プロパティ名・値、値に `light-dark(` があるかの印。
+/// `background-clip: text` は読まない（背景を字の形に切り抜かない）。そのままでは、字の形を背景に
+/// 見せるために透明にした塗りや色の字が消えるので、この指定の要素では透明な塗りを捨て、要素が自分で
+/// 書いた透明な `color` は親の色にする。
+fn drop_clear_text_of_a_text_clip(
+    style: &mut ComputedStyle,
+    parent: &ComputedStyle,
+    matched: &[MatchedDecl<'_>],
+) {
+    // 透明な塗りも色も無ければ、捨てるものが無い。宣言を探す前に返る。
+    if style.color[3] != 0 && !style.text_paint().fill.is_some_and(|c| c[3] == 0) {
+        return;
+    }
+    let last = |names: &[&str]| {
+        matched
+            .iter()
+            .rev()
+            .find(|decl| names.contains(&decl.5.as_ref()))
+    };
+    let clips = ["background-clip", "-webkit-background-clip", "background"];
+    let clips_text = last(&clips).is_some_and(|decl| {
+        split_top_level(&decl.6, ',').iter().any(|layer| {
+            split_value_tokens(layer)
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("text"))
+        })
+    });
+    if !clips_text {
+        return;
+    }
+    if style.text_paint().fill.is_some_and(|c| c[3] == 0) {
+        style.change_text_paint(|p| p.fill = None);
+    }
+    if style.color[3] == 0 && last(&["color"]).is_some() {
+        style.color = parent.color;
+        style.color_set = parent.color_set;
+    }
+}
+
+/// カスケードで勝つ順の鍵（層・詳細度など）と、プロパティ名・値、値に `light-dark(` があるかの印、
+/// 値を解析の時に読んだ結果。
 type MatchedDecl<'a> = (
     u8,
     i64,
@@ -3150,7 +4970,172 @@ type MatchedDecl<'a> = (
     Cow<'a, str>,
     Cow<'a, str>,
     bool,
+    read::Read,
 );
+
+/// `img` の幅と高さがどちらも属性だけで決まることを伝える、内部の宣言の名前。CSS には
+/// 書けない形にする。
+const ATTRIBUTE_SIZE: &str = "\u{0}attribute-size";
+
+/// HTML の見た目の属性を、CSS より弱い宣言にする（HTML の規格の Rendering の章）。本の宣言の
+/// 一番下に置くので、UA の宣言と利用者の `!important` でない宣言には勝ち、本のスタイルシートと
+/// `style` 属性のどの宣言にも負ける。
+fn presentational_hints<'a>(elem: &ElemRef, vertical: bool, matched: &mut Vec<MatchedDecl<'a>>) {
+    let tag = elem.tag.as_str();
+    // 本の CSS や `style` 属性が片方の寸法だけを決めたら、属性のもう片方は使わず、比から出す
+    // （HTML が属性の寸法を比の元にもするのと同じ）。`auto` の指定は、決めたうちに入れない。
+    let (mut width_decided, mut height_decided) = (false, false);
+    if tag == "img" {
+        let (logical_width, logical_height) = if vertical {
+            ("block-size", "inline-size")
+        } else {
+            ("inline-size", "block-size")
+        };
+        for decl in matched.iter() {
+            let property = decl.5.as_ref();
+            let width = property == "width" || property == logical_width;
+            let height = property == "height" || property == logical_height;
+            if (width || height)
+                && !matches!(
+                    &*ascii_lower(decl.6.trim()),
+                    "auto" | "initial" | "unset" | "revert" | "revert-layer"
+                )
+            {
+                width_decided |= width;
+                height_decided |= height;
+            }
+        }
+    }
+    let mut push = |property: &'static str, value: Cow<'a, str>| {
+        matched.push((
+            tier::BOOK,
+            i64::MIN,
+            (0, 0, 0),
+            usize::MAX,
+            0,
+            Cow::Borrowed(property),
+            value,
+            false,
+            read::Read::Later,
+        ));
+    };
+    if matches!(tag, "ol" | "ul" | "li") {
+        if let Some(kind) = elem.attr("type") {
+            let value = match kind {
+                "1" => "decimal",
+                "a" => "lower-alpha",
+                "A" => "upper-alpha",
+                "i" => "lower-roman",
+                "I" => "upper-roman",
+                _ => ["disc", "circle", "square", "none"]
+                    .into_iter()
+                    .find(|name| kind.eq_ignore_ascii_case(name))
+                    .unwrap_or_default(),
+            };
+            if !value.is_empty() {
+                push("list-style-type", Cow::Borrowed(value));
+            }
+        }
+    }
+    if matches!(
+        tag,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+    ) {
+        if let Some(align) = elem.attr("align") {
+            if let Some(value) = ["left", "center", "right", "justify"]
+                .into_iter()
+                .find(|name| align.eq_ignore_ascii_case(name))
+            {
+                push("text-align", Cow::Borrowed(value));
+            }
+        }
+    }
+    let colour = |name| {
+        let value = elem.attr(name)?.trim();
+        if parse_color(value).is_some() {
+            Some(value.to_string())
+        } else {
+            // 古い書き方では `#` を省ける。
+            let hex = format!("#{value}");
+            parse_color(&hex).map(|_| hex)
+        }
+    };
+    if matches!(tag, "font" | "hr") {
+        if let Some(value) = colour("color") {
+            push("color", Cow::Owned(value));
+        }
+    }
+    if tag == "font" {
+        if let Some(face) = elem.attr("face").filter(|face| !face.trim().is_empty()) {
+            push("font-family", Cow::Owned(face.to_string()));
+        }
+    }
+    if tag == "body" {
+        if let Some(value) = colour("text") {
+            push("color", Cow::Owned(value));
+        }
+    }
+    if matches!(
+        tag,
+        "body" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+    ) {
+        if let Some(value) = colour("bgcolor") {
+            push("background-color", Cow::Owned(value));
+        }
+    }
+    if tag == "img" {
+        let mut sizes = 0;
+        for name in ["width", "height"] {
+            if (name == "width" && height_decided && !width_decided)
+                || (name == "height" && width_decided && !height_decided)
+            {
+                continue;
+            }
+            // HTML の寸法は、px の数か百分率。
+            let Some(value) = elem.attr(name).map(str::trim) else {
+                continue;
+            };
+            let (number, unit) = match value.strip_suffix('%') {
+                Some(number) => (number, "%"),
+                None => (value, "px"),
+            };
+            // 割合の高さは、高さの決まらない本文では `auto` と同じになるので、比から出す。
+            if name == "height" && unit == "%" {
+                continue;
+            }
+            if number
+                .parse::<f32>()
+                .is_ok_and(|n| n.is_finite() && n >= 0.0)
+            {
+                sizes += 1;
+                push(name, Cow::Owned(format!("{number}{unit}")));
+            }
+        }
+        // 両方が属性の寸法なら、ページに収めるときも比を保つ。
+        if sizes == 2 && !width_decided && !height_decided {
+            push(ATTRIBUTE_SIZE, Cow::Borrowed(""));
+        }
+    }
+}
+
+impl DeclEnv<'_> {
+    /// 論理の寸法と辺を読む向きが縦か。
+    fn is_vertical(&self) -> bool {
+        self.flow.is_some_and(|f| f.vertical)
+    }
+}
 
 /// 宣言を適用するときに、プロパティによらず使う値。
 #[derive(Clone, Copy)]
@@ -3161,8 +5146,12 @@ struct DeclEnv<'a> {
     parent_font: f32,
     ctx: &'a ResolveContext<'a>,
     parent: &'a ComputedStyle,
+    /// 親の行の高さの倍率（親の字の大きさに対して）。
+    parent_lh: f32,
     /// `@font-feature-values` を引くための、いま解いているスタイルシート。
     sheet: &'a StyleSheet,
+    /// この要素の論理の指定を読む向き。論理の指定も向きの上書きも無ければ `None`。
+    flow: Option<rotate::Flow>,
 }
 
 /// 1 つの宣言（プロパティと、`var()` を解いて前後の空白を除いた値）を `style` へ反映する。
@@ -3172,6 +5161,27 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclE
     if !valid::is_valid(prop, v, env.em, env.ctx) {
         return;
     }
+    apply_valid(style, prop, v, env);
+}
+
+/// [`apply_declaration`] と同じ結果を、解析の時に読んだ `read` を使って出す。
+fn apply_read(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclEnv<'_>, read: read::Read) {
+    match read {
+        read::Read::Later => apply_declaration(style, prop, v, env),
+        read::Read::Valid if read::bases_are_small(env.em, env.ctx) => {
+            apply_valid(style, prop, v, env);
+        }
+        read::Read::Valid => apply_declaration(style, prop, v, env),
+        read::Read::Color(c) if prop == "color" => {
+            style.color = c;
+            style.color_set = true;
+        }
+        read::Read::Color(c) => style.background_color = Some(c),
+    }
+}
+
+/// 文法を確かめた宣言を `style` へ反映する。
+fn apply_valid(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclEnv<'_>) {
     let _ = apply_font_declaration(style, prop, v, env)
         || apply_text_layout_declaration(style, prop, v, env)
         || apply_text_style_declaration(style, prop, v, env)
@@ -3185,12 +5195,74 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclE
         || apply_all_declaration(style, prop, v, env);
 }
 
+impl ComputedStyle {
+    /// ページと違う向きの箱にする要素なら、その箱が縦書きか。`page_vertical` はページの向き。
+    /// 設定が本の向きを上書きした組版では、違う向きの箱を作らない。
+    ///
+    /// `writing_mode` の欄は本の指定のままで、組む向きとは限らないので、組版はここで聞く。
+    pub(crate) fn orthogonal(&self, page_vertical: bool, ctx: &ResolveContext) -> Option<bool> {
+        if ctx.forced_vertical.is_some() {
+            return None;
+        }
+        let wants_vertical = match self.writing_mode? {
+            ElementWritingMode::HorizontalTb => false,
+            mode if mode.is_known_vertical() => true,
+            _ => return None,
+        };
+        (wants_vertical != page_vertical).then_some(wants_vertical)
+    }
+}
+
+/// 背景に画像を 1 枚の絵として置くか。
+fn shows_one_background_picture(matched: &[MatchedDecl<'_>]) -> bool {
+    let has = |props: &[&str], f: &dyn Fn(&str) -> bool| {
+        matched
+            .iter()
+            .any(|d| props.contains(&d.5.as_ref()) && f(&d.6.to_ascii_lowercase()))
+    };
+    has(&["background", "background-image"], &|v| {
+        v.contains("url(") || (v.contains("image-set(") && extract_url(v).is_some())
+    }) && (has(
+        &["background", "background-repeat", "background-size"],
+        &|v| {
+            v.split_whitespace()
+                .any(|t| matches!(t, "no-repeat" | "cover" | "contain"))
+        },
+    ) || has(&["background-size"], &|v| v.trim() != "auto"))
+}
+
 /// 継承するプロパティだけを親から受け取り、残りは初期値にした計算済みのスタイル。
-fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
+/// `from-font` を指定した要素の、字体を選ぶ指定。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FromFontFace {
+    pub(crate) font_family: Option<String>,
+    pub(crate) user_font_family: Option<std::sync::Arc<String>>,
+    pub(crate) font_weight: u16,
+    pub(crate) italic: bool,
+}
+
+/// `from-font` の数は指定した要素の字体で決まるので、子はその指定を持ち回る。
+pub(crate) fn inherited_from_font_face(
+    parent: &ComputedStyle,
+) -> Option<std::sync::Arc<FromFontFace>> {
+    parent.font_size_adjust.is_from_font().then(|| {
+        parent.from_font_face.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(FromFontFace {
+                font_family: parent.font_family.clone(),
+                user_font_family: parent.user_font_family.clone(),
+                font_weight: parent.font_weight,
+                italic: parent.italic,
+            })
+        })
+    })
+}
+
+pub(crate) fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
-        flags: parent.flags,
+        flags: parent.flags.without_box_align().inherited(),
         han: parent.han,
+        word_lang: parent.word_lang,
         font_family: parent.font_family.clone(),
         user_font_family: parent.user_font_family.clone(),
         font_weight: parent.font_weight,
@@ -3200,6 +5272,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         text_indent: parent.text_indent,
         line_height: parent.line_height,
         text_align: parent.text_align,
+        text_align_set: parent.text_align_set,
         text_emphasis: parent.text_emphasis,
         emphasis_mark: parent.emphasis_mark.clone(),
         emphasis_color: parent.emphasis_color,
@@ -3209,9 +5282,11 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         tab_size: parent.tab_size,
         text_spacing_trim: parent.text_spacing_trim,
         text_autospace: parent.text_autospace,
+        ruby_merge: parent.ruby_merge,
         ruby_overhang: parent.ruby_overhang,
         hyphenate_character: parent.hyphenate_character.clone(),
         hyphenate_limit_chars: parent.hyphenate_limit_chars,
+        hyphenate_limit_lines: parent.hyphenate_limit_lines,
         text_wrap: parent.text_wrap,
         ruby_under: parent.ruby_under,
         hyphens: parent.hyphens,
@@ -3228,17 +5303,18 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         keep_all: parent.keep_all,
         list_style_type: parent.list_style_type.clone(),
         direction_rtl: parent.direction_rtl,
-        image_as_stored: parent.image_as_stored,
+        images: parent.images,
         small_caps: parent.small_caps,
         decoration_style: parent.decoration_style,
         writing_mode: parent.writing_mode,
         text_orientation: parent.text_orientation,
         custom_properties: parent.custom_properties.clone(),
         text_shadow: parent.text_shadow.clone(),
+        text_paint: parent.text_paint.clone(),
         quotes: parent.quotes.clone(),
         line_break: parent.line_break,
         text_justify: parent.text_justify,
-        hanging_punctuation: parent.hanging_punctuation,
+        edges: parent.edges,
         overflow_wrap: parent.overflow_wrap,
         word_spacing: parent.word_spacing,
         font_variant_numeric: parent.font_variant_numeric.clone(),
@@ -3249,6 +5325,8 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         font_feature_settings: parent.font_feature_settings.clone(),
         font_kerning: parent.font_kerning,
         font_stretch: parent.font_stretch,
+        font_size_adjust: parent.font_size_adjust,
+        from_font_face: inherited_from_font_face(parent),
         font_variation_settings: parent.font_variation_settings.clone(),
         unicode_bidi: parent.unicode_bidi,
         caption_side: parent.caption_side,
@@ -3256,6 +5334,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
         list_style_position: parent.list_style_position,
+        list_style_image: parent.list_style_image.clone(),
         ruby_align: parent.ruby_align,
         ..ComputedStyle::default()
     }
@@ -3297,6 +5376,7 @@ fn takes_a_colour(prop: &str) -> bool {
             | "column-rule"
             | "box-shadow"
             | "text-shadow"
+            | "text-stroke"
             | "filter"
             | "backdrop-filter"
             | "mask"
@@ -3401,21 +5481,110 @@ pub(crate) fn resolve_light_dark(value: &str, scheme: crate::ColorScheme) -> Opt
 ///   内側の `lang` が地域を決める言語（`ja` など）なら下りる。空の値や読めない値では変えない。
 /// - CSS の `color-scheme`。`light-dark()` が取る側を決める。
 ///
-/// どちらも継ぎ、`all` でも `han_off` は消えない。
+/// - CSS の `vertical-align` の `middle`・`top`・`bottom`。
+/// - 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。
+///
+/// 上の 2 つと言語は継ぎ、`all` でも `han_off` は消えない。`vertical-align` は継がないので、子の計算の初めに戻す。
+/// `img` の寸法の印と、ずれを渡す印も継がない。
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CascadeFlags(u8);
+pub(crate) struct CascadeFlags(u16);
 
 impl CascadeFlags {
-    const HAN_OFF: u8 = 1;
+    const HAN_OFF: u16 = 1;
     /// 祖先か自分の `style` 属性に配色の語がある。継いだカスタムプロパティに残るので、子もなめる。
-    const MENTIONS_SCHEME: u8 = 8;
+    const MENTIONS_SCHEME: u16 = 8;
+    /// `img` の寸法の両方が、HTML の属性から来た。継がない。
+    const SIZE_FROM_ATTRIBUTES: u16 = 256;
+    /// `a` 要素の `text-decoration` が線を外した。リンクの下線を引かない。`a` の中にだけ継ぐ。
+    const LINK_PLAIN: u16 = 512;
+    /// 中の行内の要素へ `vertical-align` のずれを渡す。ブロックや別の行を組む要素は渡さない。継がない。
+    const PASSES_SHIFT: u16 = 1024;
+    /// `padding` の指定が既定の値だけ。行の字下げとして足し、箱は作らない。継がない。
+    /// 箱の木が入ったら外す。
+    const UA_PADDING: u16 = 4096;
+
+    fn passes_shift(self) -> bool {
+        self.0 & Self::PASSES_SHIFT != 0
+    }
+
+    fn set_passes_shift(&mut self, passes: bool) {
+        self.0 = (self.0 & !Self::PASSES_SHIFT) | (u16::from(passes) * Self::PASSES_SHIFT);
+    }
+
+    pub(crate) fn ua_padding(self) -> bool {
+        self.0 & Self::UA_PADDING != 0
+    }
+
+    fn set_ua_padding(&mut self, ua: bool) {
+        self.0 = (self.0 & !Self::UA_PADDING) | (u16::from(ua) * Self::UA_PADDING);
+    }
+
+    pub(crate) fn link_plain(self) -> bool {
+        self.0 & Self::LINK_PLAIN != 0
+    }
+
+    fn set_link_plain(&mut self, plain: bool) {
+        self.0 = if plain {
+            self.0 | Self::LINK_PLAIN
+        } else {
+            self.0 & !Self::LINK_PLAIN
+        };
+    }
+
+    /// `display` に行内でない値を書いた。指定の無い `display` と `block` を見分ける。継がない。
+    const OWN_BLOCK: u16 = 2048;
+
+    fn inherited(self) -> Self {
+        Self(
+            self.0
+                & !(Self::SIZE_FROM_ATTRIBUTES
+                    | Self::PASSES_SHIFT
+                    | Self::UA_PADDING
+                    | Self::OWN_BLOCK),
+        )
+    }
+
+    pub(crate) fn own_block(self) -> bool {
+        self.0 & Self::OWN_BLOCK != 0
+    }
+
+    pub(crate) fn set_own_block(&mut self, block: bool) {
+        self.0 = (self.0 & !Self::OWN_BLOCK) | if block { Self::OWN_BLOCK } else { 0 };
+    }
+
+    pub(crate) fn size_from_attributes(self) -> bool {
+        self.0 & Self::SIZE_FROM_ATTRIBUTES != 0
+    }
+
+    fn set_size_from_attributes(&mut self) {
+        self.0 |= Self::SIZE_FROM_ATTRIBUTES;
+    }
+
+    const BOX_ALIGN: u16 = 0b11_0000;
+
+    fn box_align(self) -> BoxAlign {
+        match (self.0 & Self::BOX_ALIGN) >> 4 {
+            1 => BoxAlign::Middle,
+            2 => BoxAlign::Top,
+            3 => BoxAlign::Bottom,
+            _ => BoxAlign::Baseline,
+        }
+    }
+
+    fn without_box_align(self) -> Self {
+        Self(self.0 & !Self::BOX_ALIGN)
+    }
+
+    fn set_box_align(&mut self, align: BoxAlign) {
+        self.0 = (self.0 & !Self::BOX_ALIGN) | (u16::from(align as u8) << 4);
+    }
 
     fn mentions_scheme(self) -> bool {
         self.0 & Self::MENTIONS_SCHEME != 0
     }
 
     fn set_mentions_scheme(&mut self, mentions: bool) {
-        self.0 = (self.0 & !Self::MENTIONS_SCHEME) | (u8::from(mentions) << 3);
+        self.0 = (self.0 & !Self::MENTIONS_SCHEME) | (u16::from(mentions) << 3);
     }
 
     pub(crate) fn han_off(self) -> bool {
@@ -3423,7 +5592,7 @@ impl CascadeFlags {
     }
 
     fn set_han_off(&mut self, off: bool) {
-        self.0 = (self.0 & !Self::HAN_OFF) | u8::from(off);
+        self.0 = (self.0 & !Self::HAN_OFF) | u16::from(off);
     }
 
     fn scheme(self) -> SchemeProperty {
@@ -3435,9 +5604,29 @@ impl CascadeFlags {
     }
 
     fn set_scheme(&mut self, scheme: SchemeProperty) {
-        self.0 = (self.0 & !0b110) | ((scheme as u8) << 1);
+        self.0 = (self.0 & !0b110) | (u16::from(scheme as u8) << 1);
     }
 }
+
+/// 旗のビットがどれも重ならないことを、定数の並びから確かめる。旗を足したら、ここにも足す。
+const _: () = {
+    let bits = [
+        CascadeFlags::HAN_OFF,
+        CascadeFlags::MENTIONS_SCHEME,
+        CascadeFlags::BOX_ALIGN,
+        CascadeFlags::SIZE_FROM_ATTRIBUTES,
+        CascadeFlags::LINK_PLAIN,
+        CascadeFlags::PASSES_SHIFT,
+        CascadeFlags::OWN_BLOCK,
+        CascadeFlags::UA_PADDING,
+    ];
+    let (mut seen, mut i) = (0u16, 0);
+    while i < bits.len() {
+        assert!(seen & bits[i] == 0, "CascadeFlags のビットが重なっている");
+        seen |= bits[i];
+        i += 1;
+    }
+};
 
 /// 要素の CSS `color-scheme`。継ぐ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -3452,8 +5641,8 @@ pub(crate) enum SchemeProperty {
 impl SchemeProperty {
     /// `color-scheme` の値を読む。空の値は `None`。
     fn parse(value: &str, parent: Self) -> Option<Self> {
-        let value = value.trim().to_ascii_lowercase();
-        match value.as_str() {
+        let value = ascii_lower(value.trim());
+        match &*value {
             "" => return None,
             "inherit" | "unset" => return Some(parent),
             "initial" | "revert" | "revert-layer" => return Some(Self::Normal),
@@ -3506,8 +5695,18 @@ fn apply_font_declaration(
         "font-style" => {
             style.italic = v.starts_with("italic") || v.starts_with("oblique");
         }
-        "font-variant" | "font-variant-caps" => {
-            let v = v.to_ascii_lowercase();
+        "font-variant" => {
+            let v = ascii_lower(v);
+            style.all_small_caps = v.contains("all-small-caps");
+            style.small_caps = style.all_small_caps || v.contains("small-caps");
+            style.font_variant_numeric = numeric_font_features(&v);
+            style.font_variant_ligatures = ligature_font_features(&v);
+            style.font_variant_position = FontVariantPosition::parse(&v);
+            style.font_variant_east_asian = east_asian_font_features(&v);
+            style.font_variant_alternates = Box::default();
+        }
+        "font-variant-caps" => {
+            let v = ascii_lower(v);
             style.all_small_caps = v.contains("all-small-caps");
             style.small_caps = style.all_small_caps || v.contains("small-caps");
         }
@@ -3524,7 +5723,7 @@ fn apply_font_declaration(
             style.font_variant_east_asian = east_asian_font_features(&v.to_ascii_lowercase());
         }
         "font-variant-alternates" => {
-            style.font_variant_alternates = v.to_ascii_lowercase();
+            style.font_variant_alternates = v.to_ascii_lowercase().into_boxed_str();
             // styleset(name) etc. resolve through
             // @font-feature-values at layout time via
             // font_feature_settings merge below.
@@ -3544,22 +5743,11 @@ fn apply_font_declaration(
         }
         "font-kerning" => style.font_kerning = FontKerning::parse(&v.to_ascii_lowercase()),
         "font-stretch" | "font-width" => {
-            style.font_stretch = match v.trim().to_ascii_lowercase().as_str() {
-                "ultra-condensed" => 50.0,
-                "extra-condensed" => 62.5,
-                "condensed" => 75.0,
-                "semi-condensed" => 87.5,
-                "normal" => 100.0,
-                "semi-expanded" => 112.5,
-                "expanded" => 125.0,
-                "extra-expanded" => 150.0,
-                "ultra-expanded" => 200.0,
-                other => other
-                    .strip_suffix('%')
-                    .and_then(|n| n.parse::<f32>().ok())
-                    .unwrap_or(100.0),
-            }
-            .clamp(10.0, 400.0);
+            let v = ascii_lower(v.trim());
+            style.font_stretch = font_stretch_keyword(&v)
+                .or_else(|| v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()))
+                .unwrap_or(100.0)
+                .clamp(10.0, 400.0);
         }
         "font-variation-settings" => {
             style.font_variation_settings = split_top_level(v, ',')
@@ -3578,19 +5766,25 @@ fn apply_font_declaration(
             // font: [style] [variant] [weight] size[/line-height] family
             let tokens = split_value_tokens(v);
             let mut size_idx = None;
+            // 書かなかった欄は初期値に戻る。大きさが読めなければ何も変えない。
+            let (mut italic, mut small_caps, mut weight, mut stretch) = (false, false, 400, 100.0);
             for (i, token) in tokens.iter().enumerate() {
-                let t = token.to_ascii_lowercase();
-                match t.as_str() {
-                    "italic" | "oblique" => style.italic = true,
-                    "small-caps" => style.small_caps = true,
-                    "bold" => style.font_weight = 700,
+                let t = ascii_lower(token);
+                match &*t {
+                    "italic" | "oblique" => italic = true,
+                    "small-caps" => small_caps = true,
+                    "bold" | "bolder" | "lighter" => weight = parse_weight(&t, parent.font_weight),
                     "normal" => {}
                     _ => {
                         if let Ok(w) = t.parse::<u16>() {
-                            if (100..=900).contains(&w) {
-                                style.font_weight = w;
+                            if (1..=1000).contains(&w) {
+                                weight = w;
                                 continue;
                             }
+                        }
+                        if let Some(percent) = font_stretch_keyword(&t) {
+                            stretch = percent;
+                            continue;
                         }
                         let size_part = t.split('/').next().unwrap_or("");
                         if is_font_size_keyword(size_part)
@@ -3604,6 +5798,19 @@ fn apply_font_declaration(
                 }
             }
             if let Some(i) = size_idx {
+                style.italic = italic;
+                style.small_caps = small_caps;
+                style.all_small_caps = false;
+                style.font_weight = weight;
+                style.font_stretch = stretch;
+                style.font_size_adjust = SizeAdjust::NONE;
+                style.line_height = None;
+                style.font_variant_numeric = Vec::new();
+                style.font_variant_ligatures = Vec::new();
+                style.font_variant_position = FontVariantPosition::Normal;
+                style.font_variant_east_asian = Vec::new();
+                style.font_variant_alternates = Box::default();
+                style.font_kerning = FontKerning::Auto;
                 let token = tokens[i].clone();
                 if let Some(px) =
                     parse_font_size(token.split('/').next().unwrap_or(""), parent_font, ctx)
@@ -3611,17 +5818,15 @@ fn apply_font_declaration(
                     let cap = ctx.font_size_cap.max(1.0);
                     style.font_size = px.clamp(1.0, cap);
                 }
+                // 一括指定は、書かない `line-height` を `normal` に戻す。
+                style.line_height = None;
                 if let Some((_, lh)) = token.split_once('/') {
-                    style.line_height = lh
-                        .parse::<f32>()
-                        .ok()
-                        .or_else(|| {
-                            // 比にするときの基準は、今この一括指定で決めた字の大きさ。
-                            let base = style.font_size;
-                            parse_text_length(lh, base, ctx).map(|px| px / base)
-                        })
-                        .filter(|n| n.is_finite())
-                        .map(|n| n.clamp(0.5, 10.0));
+                    // 基準は、今この一括指定で決めた字の大きさ。
+                    if lh.eq_ignore_ascii_case("normal") {
+                        style.line_height = None;
+                    } else if let Some(lh) = parse_line_height(lh, style.font_size, env) {
+                        style.line_height = Some(lh);
+                    }
                 }
                 if i + 1 < tokens.len() {
                     style.font_family = family_list(&tokens[i + 1..].join(" "));
@@ -3644,28 +5849,35 @@ fn apply_text_layout_declaration(
     let DeclEnv { ctx, em, .. } = *env;
     match prop {
         "text-indent" => {
-            if let Some(px) = parse_text_length(v, em, ctx) {
+            if let Some((px, rules)) = parse_text_indent(v, em, ctx) {
                 style.text_indent = Some(px);
+                style.edges.copy_from(rules, EdgeRules::INDENT);
             }
         }
         "line-height" => {
-            style.line_height = if v.eq_ignore_ascii_case("normal") {
-                None
-            } else if let Ok(n) = v.parse::<f32>() {
-                Some(n)
-            } else {
-                parse_text_length(v, em, ctx).map(|px| px / em)
+            if v.eq_ignore_ascii_case("normal") {
+                style.line_height = None;
+            } else if let Some(lh) = parse_line_height(v, em, env) {
+                style.line_height = Some(lh);
             }
-            // Zero/negative/huge line-height would make
-            // the line breaker mint unbounded lines.
-            .filter(|n| n.is_finite())
-            .map(|n| n.clamp(0.5, 10.0));
         }
         "text-align" => {
-            style.text_align = match v.to_ascii_lowercase().as_str() {
+            // `justify-all` は、最後の行も両端揃えにする。
+            style.text_align_last =
+                (v.eq_ignore_ascii_case("justify-all")).then_some(TextAlign::Justify);
+            let inherited_set = style.text_align_set;
+            style.text_align_set = match &*ascii_lower(v) {
+                "start" => false,
+                "-internal-center" => true,
+                _ => true,
+            };
+            style.text_align = match &*ascii_lower(v) {
                 "center" => TextAlign::Center,
                 "right" | "end" => TextAlign::End,
                 "justify" | "justify-all" => TextAlign::Justify,
+                // `th` の既定（`UA_CSS`）。親の値が初期値でなければ、親の値のままにする。
+                "-internal-center" if inherited_set => style.text_align,
+                "-internal-center" => TextAlign::Center,
                 _ => TextAlign::Start,
             };
         }
@@ -3693,15 +5905,24 @@ fn apply_text_layout_declaration(
                 .map(|t| t.parse::<usize>().unwrap_or(0))
                 .collect();
             if !nums.is_empty() {
-                style.hyphenate_limit_chars = (
-                    nums[0].clamp(1, 100),
-                    nums.get(1).copied().unwrap_or(2).clamp(1, 50),
-                    nums.get(2).copied().unwrap_or(2).clamp(1, 50),
-                );
+                let at = |i: usize, max: usize| {
+                    let n = nums.get(i).copied().unwrap_or(2).clamp(1, max);
+                    u8::try_from(n).unwrap_or(u8::MAX)
+                };
+                style.hyphenate_limit_chars = (at(0, 100), at(1, 50), at(2, 50));
+            }
+        }
+        "hyphenate-limit-lines" => {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("no-limit") {
+                style.hyphenate_limit_lines = NO_HYPHEN_LIMIT;
+            } else if let Ok(lines) = v.parse::<u32>() {
+                // 254 行より多い上限は、254 行と同じ。
+                style.hyphenate_limit_lines = lines.min(u32::from(NO_HYPHEN_LIMIT - 1)) as u8;
             }
         }
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
-            let v = v.trim().to_ascii_lowercase();
+            let v = ascii_lower(v.trim());
             style.text_wrap = TextWrap::parse(&v);
         }
         "letter-spacing" => {
@@ -3712,7 +5933,7 @@ fn apply_text_layout_declaration(
             }
         }
         "hyphens" | "-epub-hyphens" | "-webkit-hyphens" => {
-            style.hyphens = match v.to_ascii_lowercase().as_str() {
+            style.hyphens = match &*ascii_lower(v) {
                 "none" => Some(Hyphens::None),
                 "manual" => Some(Hyphens::Manual),
                 "auto" => Some(Hyphens::Auto),
@@ -3720,7 +5941,7 @@ fn apply_text_layout_declaration(
             };
         }
         "white-space" => {
-            style.white_space = match v.to_ascii_lowercase().as_str() {
+            style.white_space = match &*ascii_lower(v) {
                 "pre" => WhiteSpace::Pre,
                 "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
                 "nowrap" => WhiteSpace::Nowrap,
@@ -3736,12 +5957,26 @@ fn apply_text_layout_declaration(
             style.overflow_wrap = OverflowWrap::parse(&v.to_ascii_lowercase());
         }
         "vertical-align" => {
-            style.baseline_shift = match v.to_ascii_lowercase().as_str() {
+            let v = ascii_lower(v);
+            style.flags.set_box_align(match &*v {
+                "middle" => BoxAlign::Middle,
+                "top" => BoxAlign::Top,
+                "bottom" => BoxAlign::Bottom,
+                _ => BoxAlign::Baseline,
+            });
+            style.cell_valign = match &*v {
+                "top" => CellVAlign::Top,
+                "middle" => CellVAlign::Middle,
+                "bottom" => CellVAlign::Bottom,
+                _ => CellVAlign::Baseline,
+            };
+            style.baseline_shift = match &*v {
                 "super" => 0.35,
                 "sub" => -0.2,
-                _ => parse_length(v, em, ctx).map(|px| px / em).unwrap_or(0.0),
+                _ => parse_length(&v, em, ctx).map(|px| px / em).unwrap_or(0.0),
             }
             .clamp(-1.0, 1.0);
+            style.own_shift = style.baseline_shift;
         }
         "direction" => {
             style.direction_rtl = v.eq_ignore_ascii_case("rtl");
@@ -3751,10 +5986,21 @@ fn apply_text_layout_declaration(
         }
         "image-orientation" => {
             if v.eq_ignore_ascii_case("none") {
-                style.image_as_stored = true;
+                style.images.set_as_stored(true);
             } else if v.eq_ignore_ascii_case("from-image") {
-                style.image_as_stored = false;
+                style.images.set_as_stored(false);
             }
+        }
+        "image-rendering" => {
+            use crate::display::ImageRendering;
+            let rendering = match &*ascii_lower(v) {
+                "pixelated" | "crisp-edges" | "-moz-crisp-edges" => ImageRendering::Pixelated,
+                "auto" | "smooth" | "high-quality" | "-webkit-optimize-contrast" => {
+                    ImageRendering::Auto
+                }
+                _ => style.images.rendering(),
+            };
+            style.images.set_rendering(rendering);
         }
         "text-orientation" => {
             style.text_orientation = Some(TextOrientation::parse(&v.to_ascii_lowercase()));
@@ -3763,7 +6009,7 @@ fn apply_text_layout_declaration(
         "line-break" => style.line_break = LineBreak::parse(&v.to_ascii_lowercase()),
         "text-justify" => style.text_justify = TextJustify::parse(&v.to_ascii_lowercase()),
         "text-align-last" => {
-            style.text_align_last = Some(match v.to_ascii_lowercase().as_str() {
+            style.text_align_last = Some(match &*ascii_lower(v) {
                 "center" => TextAlign::Center,
                 "right" | "end" => TextAlign::End,
                 "justify" => TextAlign::Justify,
@@ -3771,7 +6017,9 @@ fn apply_text_layout_declaration(
             });
         }
         "hanging-punctuation" => {
-            style.hanging_punctuation = !v.eq_ignore_ascii_case("none");
+            if let Some(rules) = parse_hanging_punctuation(v) {
+                style.edges.copy_from(rules, EdgeRules::HANG);
+            }
         }
         "word-spacing" => {
             style.word_spacing = if v.eq_ignore_ascii_case("normal") {
@@ -3792,32 +6040,65 @@ fn apply_text_layout_declaration(
 /// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
 fn apply_text_style_declaration(
     style: &mut ComputedStyle,
-    _prop: &str,
+    prop: &str,
     v: &str,
     env: &DeclEnv<'_>,
 ) -> bool {
     let DeclEnv { ctx, em, .. } = *env;
-    match _prop {
+    match prop {
         "color" => {
             if let Some(c) = parse_color(v) {
                 style.color = c;
                 style.color_set = true;
             }
         }
+        "text-fill-color" => {
+            if let Some(color) = parse_paint_color(v) {
+                style.change_text_paint(|p| p.fill = color);
+            }
+        }
+        "text-stroke-color" => {
+            if let Some(color) = parse_paint_color(v) {
+                style.change_text_paint(|p| p.color = color);
+            }
+        }
+        "text-stroke-width" => {
+            if let Some(width) = parse_stroke_width(v, em, ctx) {
+                style.change_text_paint(|p| p.width = width);
+            }
+        }
+        "text-stroke" => {
+            if let Some((width, color)) = parse_text_stroke(v, em, ctx) {
+                style.change_text_paint(|p| (p.width, p.color) = (width, color));
+            }
+        }
+        "paint-order" => {
+            if let Some(stroke_first) = parse_paint_order(v) {
+                style.change_text_paint(|p| p.stroke_first = stroke_first);
+            }
+        }
         "ruby-position" => {
-            style.ruby_under = v.to_ascii_lowercase().contains("under");
+            // `-webkit-ruby-position` の `after` は `under`、`before` は `over`。
+            let v = v.to_ascii_lowercase();
+            style.ruby_under = v.contains("under") || v.trim() == "after";
         }
         "text-emphasis" => {
-            // Shorthand: <style> || <color>.
-            let mut rest = v.trim().to_string();
-            if let Some((mark, tail)) = parse_emphasis_style(&rest) {
-                style.text_emphasis = mark.is_some();
-                style.emphasis_mark = mark;
-                rest = tail;
+            // Shorthand: <style> || <color>. 順はどちらでもよく、書かなかった欄は初期値に戻る。
+            let mut color = None;
+            let mut rest = Vec::new();
+            for token in split_value_tokens(v) {
+                match parse_color(&token) {
+                    Some(c) => color = Some(c),
+                    None if token.eq_ignore_ascii_case("currentcolor") => {}
+                    None => rest.push(token),
+                }
             }
-            if let Some(color) = parse_color(rest.trim()) {
-                style.emphasis_color = Some(color);
-            }
+            let mark = parse_emphasis_style(&rest.join(" "))
+                .and_then(|(mark, _)| mark)
+                .filter(|_| !rest.is_empty());
+            style.text_emphasis = mark.is_some();
+            style.emphasis_mark = mark;
+            style.emphasis_color = color;
         }
         "text-emphasis-style" => {
             if let Some((mark, _)) = parse_emphasis_style(v) {
@@ -3829,7 +6110,7 @@ fn apply_text_style_declaration(
             style.emphasis_color = parse_color(v);
         }
         "text-emphasis-position" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.emphasis_under = v.contains("under") || v.contains("left");
         }
         "text-spacing-trim" => {
@@ -3837,6 +6118,9 @@ fn apply_text_style_declaration(
         }
         "text-autospace" => {
             style.text_autospace = TextAutospace::parse(&v.trim().to_ascii_lowercase());
+        }
+        "ruby-merge" => {
+            style.ruby_merge = RubyMerge::parse(&v.trim().to_ascii_lowercase());
         }
         "ruby-overhang" => {
             style.ruby_overhang = RubyOverhang::parse(&v.trim().to_ascii_lowercase());
@@ -3859,15 +6143,40 @@ fn apply_text_style_declaration(
             };
         }
         "text-decoration" | "text-decoration-line" => {
-            let v = v.to_ascii_lowercase();
-            if v.trim() == "none" {
-                style.underline = false;
-                style.overline = false;
-                style.line_through = false;
-            } else {
-                style.underline |= v.contains("underline");
-                style.overline |= v.contains("overline");
-                style.line_through |= v.contains("line-through");
+            let tokens: Vec<String> = split_value_tokens(v)
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let has = |line: &str| tokens.iter().any(|t| t == line);
+            style.flags.set_link_plain(has("none") && !has("underline"));
+            // 祖先が引いた線は子で消えない（`none` でも）。親の分は残して、自分の分を入れ替える。
+            let parent = env.parent;
+            style.underline = parent.underline || has("underline");
+            style.overline = parent.overline || has("overline");
+            style.line_through = parent.line_through || has("line-through");
+            if prop == "text-decoration" {
+                // 一括指定は、書かなかった欄を初期値に戻す。祖先の線があるときは、その形・色・
+                // 太さを残す。
+                let inherited = parent.underline || parent.overline || parent.line_through;
+                style.decoration_style = parent.decoration_style.filter(|_| inherited);
+                style.decoration_color = parent.decoration_color.filter(|_| inherited);
+                style.decoration_thickness = parent.decoration_thickness.filter(|_| inherited);
+                for t in &tokens {
+                    match t.as_str() {
+                        "solid" | "double" | "dotted" | "dashed" | "wavy" => {
+                            style.decoration_style = Some(DecorationStyle::parse(t));
+                        }
+                        "none" | "underline" | "overline" | "line-through" | "blink" | "auto"
+                        | "from-font" | "currentcolor" => {}
+                        _ => {
+                            if let Some(color) = parse_color(t) {
+                                style.decoration_color = Some(color);
+                            } else if let Some(px) = parse_length(t, em, ctx) {
+                                style.decoration_thickness = Some(px.clamp(0.5, 100.0));
+                            }
+                        }
+                    }
+                }
             }
         }
         "text-decoration-color" => {
@@ -3877,7 +6186,7 @@ fn apply_text_style_declaration(
             style.decoration_thickness = parse_length(v, em, ctx).map(|px| px.clamp(0.5, 100.0));
         }
         "text-transform" => {
-            style.text_transform = match v.to_ascii_lowercase().as_str() {
+            style.text_transform = match &*ascii_lower(v) {
                 "uppercase" => TextTransform::Uppercase,
                 "lowercase" => TextTransform::Lowercase,
                 "capitalize" => TextTransform::Capitalize,
@@ -3895,9 +6204,30 @@ fn apply_text_style_declaration(
         "counter-reset" => style.counter_reset = parse_counter_list(v, 0),
         "counter-increment" => style.counter_increment = parse_counter_list(v, 1),
         "counter-set" => style.counter_set = parse_counter_list(v, 0),
-        "ruby-align" => style.ruby_align = RubyAlign::parse(&v.to_ascii_lowercase()),
+        "text-underline-position" => {
+            if let Some(rules) = parse_underline_position(v) {
+                style.edges.copy_from(rules, EdgeRules::POSITION);
+            }
+        }
+        "font-size-adjust" => {
+            if let Some(adjust) = SizeAdjust::parse(v) {
+                style.font_size_adjust = adjust;
+                style.from_font_face = None;
+            }
+        }
+        "ruby-align" => {
+            // 知らない値の宣言は無いものとする。
+            let value = RubyAlign::parse(&v.to_ascii_lowercase());
+            if value != RubyAlign::Other {
+                style.ruby_align = value;
+            }
+        }
         "text-underline-offset" => {
-            style.text_underline_offset = parse_length(v, em, ctx);
+            if v.trim().eq_ignore_ascii_case("auto") {
+                style.text_underline_offset = AUTO_UNDERLINE_OFFSET;
+            } else if let Some(px) = parse_length(v, em, ctx).filter(|px| px.is_finite()) {
+                style.text_underline_offset = px;
+            }
         }
         "text-decoration-skip-ink" => {}
         _ => return false,
@@ -3909,12 +6239,12 @@ fn apply_text_style_declaration(
 /// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
 fn apply_paint_declaration(
     style: &mut ComputedStyle,
-    _prop: &str,
+    prop: &str,
     v: &str,
     env: &DeclEnv<'_>,
 ) -> bool {
     let DeclEnv { ctx, em, .. } = *env;
-    match _prop {
+    match prop {
         "background-color" => {
             style.background_color = if v.eq_ignore_ascii_case("currentcolor") {
                 Some(style.color)
@@ -3923,31 +6253,40 @@ fn apply_paint_declaration(
             };
         }
         "background" => {
-            if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.background_gradient = Some(gradient);
-            }
-            if let Some(url) = extract_url(v) {
-                style.background_image = Some(url);
-            }
-            for token in split_value_tokens(v) {
-                let t = token.to_ascii_lowercase();
-                if let Some(c) = parse_color(&t) {
-                    style.background_color = Some(c);
-                } else if matches!(
-                    t.as_str(),
-                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
-                ) {
-                    style.background_repeat = BackgroundRepeat::parse(&t);
-                } else if matches!(t.as_str(), "cover" | "contain" | "auto") {
-                    style.background_size = Some(BackgroundSize::parse(&t));
+            // 一括指定は、書かなかった欄を初期値に戻す。
+            style.background_color = None;
+            let layers = split_top_level(v, ',');
+            // 混ぜ方は一括指定に入らないので、残す。
+            let mut backgrounds = Backgrounds {
+                blends: style
+                    .backgrounds
+                    .as_deref()
+                    .map_or_else(Vec::new, |b| b.blends.clone()),
+                ..Backgrounds::default()
+            };
+            // 色だけの指定（よく書かれる）は、層を作らない。
+            let color_only = layers.len() == 1 && {
+                let value = ascii_lower(v.trim());
+                matches!(&*value, "none" | "currentcolor") || parse_color(&value).is_some()
+            };
+            if !color_only {
+                backgrounds.over = layers.len() > MAX_BACKGROUND_LAYERS;
+                for layer in layers.iter().take(MAX_BACKGROUND_LAYERS) {
+                    backgrounds.push_shorthand(layer, em, ctx);
                 }
             }
-            if let Some((_, size)) = v.split_once('/') {
-                let size = size.trim();
-                if !size.is_empty() {
-                    style.background_size = Some(BackgroundSize::parse(
-                        size.split_whitespace().next().unwrap_or(size),
-                    ));
+            style.backgrounds = backgrounds.kept();
+            // 色は最後の層にだけ書ける。
+            for token in layers
+                .last()
+                .map(|l| split_value_tokens(l))
+                .unwrap_or_default()
+            {
+                let t = ascii_lower(&token);
+                if t == "currentcolor" {
+                    style.background_color = Some(style.color);
+                } else if let Some(c) = parse_color(&t) {
+                    style.background_color = Some(c);
                 }
             }
         }
@@ -3963,38 +6302,17 @@ fn apply_paint_declaration(
             style.object_fit = Some(ObjectFit::parse(&v.to_ascii_lowercase()));
         }
         "object-position" => {
-            let mut pos = (0.5f32, 0.5f32);
-            for token in v.split_whitespace() {
-                let t = token.to_ascii_lowercase();
-                match t.as_str() {
-                    "left" => pos.0 = 0.0,
-                    "right" => pos.0 = 1.0,
-                    "top" => pos.1 = 0.0,
-                    "bottom" => pos.1 = 1.0,
-                    "center" => {}
-                    _ => {
-                        if let Some(pct) = t.strip_suffix('%') {
-                            if let Ok(n) = pct.parse::<f32>() {
-                                // First percentage is x,
-                                // second is y.
-                                if pos.0 == 0.5 && pos.1 == 0.5 {
-                                    pos.0 = (n / 100.0).clamp(0.0, 1.0);
-                                } else {
-                                    pos.1 = (n / 100.0).clamp(0.0, 1.0);
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(position) = parse_position(v, em, ctx, true) {
+                style.object_position = position;
             }
-            style.object_position = pos;
         }
         "transform" => {
             style.transform = parse_transform(v, em, ctx);
         }
         "transform-origin" => {
-            let (fx, fy) = parse_position(v);
-            style.transform_origin = (fx, fy, 0.0, 0.0);
+            if let Some(origin) = parse_transform_origin(v, em, ctx) {
+                style.transform_origin = origin;
+            }
         }
         "translate" => {
             let tokens = split_value_tokens(v);
@@ -4042,21 +6360,43 @@ fn apply_paint_declaration(
             style.text_shadow = parse_shadows(v, em, ctx, style.color);
         }
         "background-image" => {
-            if v.eq_ignore_ascii_case("none") {
-                style.background_gradient = None;
-                style.background_image = None;
-            } else if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.background_gradient = Some(gradient);
-            } else {
-                style.background_image = extract_url(v);
-            }
+            let pictures = background_values(v, |part| {
+                if part.eq_ignore_ascii_case("none") {
+                    BackgroundPicture::None
+                } else if let Some(gradient) = parse_gradient(part, em, ctx) {
+                    BackgroundPicture::Gradient(Box::new(gradient))
+                } else {
+                    extract_url(part).map_or(BackgroundPicture::None, BackgroundPicture::Url)
+                }
+            });
+            let over = split_top_level(v, ',').len() > MAX_BACKGROUND_LAYERS;
+            style.change_backgrounds(|b| {
+                b.pictures = pictures;
+                b.over = over;
+            });
         }
         "background-size" => {
-            style.background_size = Some(BackgroundSize::parse(&v.to_ascii_lowercase()))
+            let sizes = background_values(v, |part| {
+                Some(BackgroundSize::parse(&part.to_ascii_lowercase()))
+            });
+            style.change_backgrounds(|b| b.sizes = sizes);
         }
-        "background-position" => style.background_position = parse_position(v),
+        "background-position" => {
+            // 読めない値が 1 つでもあれば、宣言ごと捨てる。
+            let positions: Option<Vec<_>> =
+                background_values(v, |part| parse_position(part, em, ctx, true))
+                    .into_iter()
+                    .collect();
+            if let Some(positions) = positions {
+                style.change_backgrounds(|b| b.positions = positions);
+            }
+        }
         "background-repeat" => {
-            style.background_repeat = BackgroundRepeat::parse(&v.to_ascii_lowercase());
+            let repeats = background_values(v, |part| {
+                BackgroundRepeat::parse(&part.to_ascii_lowercase())
+                    .unwrap_or(BackgroundRepeat::BOTH)
+            });
+            style.change_backgrounds(|b| b.repeats = repeats);
         }
         "filter" => {
             style.filter = parse_filter(v, em, ctx, style.color);
@@ -4071,24 +6411,59 @@ fn apply_paint_declaration(
                 Some(BlendKeyword::parse(&v.to_ascii_lowercase()))
             };
         }
+        "background-clip" | "-webkit-background-clip" => {
+            let clips =
+                background_values(v, |part| BackgroundBox::parse(&part.to_ascii_lowercase()));
+            style.change_backgrounds(|b| b.clips = clips);
+        }
+        "background-origin" => {
+            let origins =
+                background_values(v, |part| BackgroundBox::parse(&part.to_ascii_lowercase()));
+            style.change_backgrounds(|b| b.origins = origins);
+        }
+        // ページには動く背景が無いので、どの値も `scroll` と同じ。
+        "background-attachment" => {}
         "background-blend-mode" => {
-            style.background_blend_mode = if v.eq_ignore_ascii_case("normal") {
-                None
-            } else {
-                Some(BlendKeyword::parse(&v.to_ascii_lowercase()))
-            };
+            let blends = background_values(v, |part| {
+                (!part.eq_ignore_ascii_case("normal"))
+                    .then(|| BlendKeyword::parse(&part.to_ascii_lowercase()))
+            });
+            style.change_backgrounds(|b| b.blends = blends);
         }
         "isolation" => style.isolation = v.eq_ignore_ascii_case("isolate"),
-        "clip-path" => {
-            style.clip_path = parse_clip_path(v, em, ctx);
+        "box-decoration-break" | "-webkit-box-decoration-break" => {
+            style.decoration_clone = v.eq_ignore_ascii_case("clone");
         }
-        "mask" | "mask-image" | "-webkit-mask-image" => {
-            if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.mask_gradient = Some(gradient);
-            } else {
-                style.mask_image = extract_url(v);
+        "clip-path" => {
+            let mut center_px = (0.0, 0.0);
+            let clip = parse_clip_path(v, em, ctx, &mut center_px);
+            // 中心の位置が読めない値は、宣言ごと捨てる。
+            if clip.is_some() || !ascii_lower(v).contains(" at ") {
+                style.clip_path = clip;
+                style.clip_center_px = center_px;
             }
         }
+        "mask" | "mask-image" | "-webkit-mask-image" => {
+            // 一括指定は、書いていない `mask-mode` を初期値に戻す。
+            if prop == "mask" {
+                style.mask_luminance =
+                    first_layer_words(v).any(|word| word.eq_ignore_ascii_case("luminance"));
+            }
+            style.mask_gradient = parse_gradient(v, em, ctx).map(Box::new);
+            style.mask_image = style
+                .mask_gradient
+                .is_none()
+                .then(|| extract_url(v))
+                .flatten();
+        }
+        // `match-source` は画像とグラデーションでは不透明度。1 枚目の値だけを使う。
+        "mask-mode" => match ascii_lower(v.split(',').next().unwrap_or("").trim()).as_ref() {
+            "luminance" => style.mask_luminance = true,
+            "alpha" | "match-source" | "initial" | "unset" | "revert" | "revert-layer" => {
+                style.mask_luminance = false;
+            }
+            _ => {}
+        },
         "accent-color" => style.accent_color = parse_color(v),
         "caret-color" => style.caret_color = parse_color(v),
         _ => return false,
@@ -4107,9 +6482,10 @@ fn apply_box_model_declaration(
     let DeclEnv { ctx, em, .. } = *env;
     match _prop {
         "margin" => {
-            let vals: Vec<f32> = v
-                .split_whitespace()
-                .filter_map(|x| parse_length(x, em, ctx))
+            // `auto` は 0 として数え、後ろの値の位置をずらさない。
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|x| parse_length_or_auto(x, em, ctx))
                 .collect();
             match vals.len() {
                 1 => {
@@ -4140,111 +6516,103 @@ fn apply_box_model_declaration(
             }
         }
         "margin-top" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_length_or_auto(v, em, ctx) {
                 style.margin_top = px;
             }
         }
         "margin-bottom" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_length_or_auto(v, em, ctx) {
                 style.margin_bottom = px;
             }
         }
         "margin-left" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_length_or_auto(v, em, ctx) {
                 style.margin_left = px;
             }
         }
         "margin-right" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_length_or_auto(v, em, ctx) {
                 style.margin_right = px;
-            }
-        }
-        // Block-direction logical margins: set both
-        // physical candidates; layout reads the pair for
-        // the writing mode.
-        "margin-block-start" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.margin_top = px;
-                style.margin_right = px;
-            }
-        }
-        "margin-block-end" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.margin_bottom = px;
-                style.margin_left = px;
-            }
-        }
-        "margin-inline-start" | "padding-inline-start" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.inline_start_indent = px.max(0.0);
             }
         }
         // Percentages on box sizes refer to the page, not
         // the font size (img width: 50%, td width: 30%).
-        "width" => style.width = parse_box_length(v, em, ctx, ctx.page_width),
-        "height" => style.height = parse_box_length(v, em, ctx, ctx.page_height),
+        ATTRIBUTE_SIZE => style.flags.set_size_from_attributes(),
+        "width" => {
+            style.width = parse_box_length(v, em, ctx, ctx.page_width);
+            style.width_is_percent = v.contains('%');
+        }
+        "height" => {
+            style.height = parse_box_length(v, em, ctx, ctx.page_height);
+            style.height_is_percent = v.contains('%');
+        }
         "min-width" => style.min_width = parse_box_length(v, em, ctx, ctx.page_width),
         "max-width" => style.max_width = parse_box_length(v, em, ctx, ctx.page_width),
         // Logical sizes map through the element's
         // writing mode (vertical: inline = height).
         "inline-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical() {
                 style.height = parse_box_length(v, em, ctx, ctx.page_height);
+                style.height_is_percent = v.contains('%');
             } else {
                 style.width = parse_box_length(v, em, ctx, ctx.page_width);
+                style.width_is_percent = v.contains('%');
             }
         }
         "block-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical() {
                 style.width = parse_box_length(v, em, ctx, ctx.page_width);
+                style.width_is_percent = v.contains('%');
             } else {
                 style.height = parse_box_length(v, em, ctx, ctx.page_height);
+                style.height_is_percent = v.contains('%');
             }
         }
         "min-inline-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical() {
                 style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "max-inline-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical() {
                 style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "min-block-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical() {
                 style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
             }
         }
         "max-block-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical() {
                 style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
             }
         }
         "padding" => {
-            let vals: Vec<f32> = split_value_tokens(v)
+            let vals: Vec<(f32, u16)> = split_value_tokens(v)
                 .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .map(|px| px.max(0.0))
+                .filter_map(|t| Some((parse_length(t, em, ctx)?.max(0.0), percent_100(t))))
                 .collect();
-            style.padding_sides = match vals.len() {
-                1 => [vals[0]; 4],
-                2 => [vals[0], vals[1], vals[0], vals[1]],
-                3 => [vals[0], vals[1], vals[2], vals[1]],
-                4.. => [vals[0], vals[1], vals[2], vals[3]],
-                _ => style.padding_sides,
+            // 上・右・下・左の辺が読む、書いた値の番号。
+            let sides = match vals.len() {
+                1 => Some([0, 0, 0, 0]),
+                2 => Some([0, 1, 0, 1]),
+                3 => Some([0, 1, 2, 1]),
+                4.. => Some([0, 1, 2, 3]),
+                _ => None,
             };
-            style.padding = style.padding_sides[0];
-            if style.padding_sides[3] > 0.0 {
-                style.inline_start_indent = style.inline_start_indent.max(style.padding_sides[3]);
+            if let Some(sides) = sides {
+                style.padding_sides = sides.map(|i| vals[i].0);
+                style.padding_pct = sides.map(|i| vals[i].1);
+                style.padding_set = 0xf;
             }
         }
         "min-height" => style.min_height = parse_box_length(v, em, ctx, ctx.page_height),
@@ -4252,83 +6620,31 @@ fn apply_box_model_declaration(
         "padding-top" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[0] = px.max(0.0);
-                style.padding = style.padding_sides[0];
+                style.padding_pct[0] = percent_100(v);
+                style.padding_set |= 1;
             }
         }
         "padding-right" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[1] = px.max(0.0);
+                style.padding_pct[1] = percent_100(v);
+                style.padding_set |= 2;
             }
         }
         "padding-bottom" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[2] = px.max(0.0);
+                style.padding_pct[2] = percent_100(v);
+                style.padding_set |= 4;
             }
         }
         "padding-left" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[3] = px.max(0.0);
+                style.padding_pct[3] = percent_100(v);
+                style.padding_set |= 8;
             }
         }
-        "padding-block" => {
-            let vals: Vec<f32> = split_value_tokens(v)
-                .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .collect();
-            if let Some(&first) = vals.first() {
-                style.padding_sides[0] = first.max(0.0);
-                style.padding_sides[2] = vals.get(1).copied().unwrap_or(first).max(0.0);
-            }
-        }
-        "padding-inline" => {
-            let vals: Vec<f32> = split_value_tokens(v)
-                .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .collect();
-            if let Some(&first) = vals.first() {
-                style.padding_sides[3] = first.max(0.0);
-                style.padding_sides[1] = vals.get(1).copied().unwrap_or(first).max(0.0);
-                style.inline_start_indent = style.padding_sides[3];
-            }
-        }
-        "padding-block-start" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.padding_sides[0] = px.max(0.0);
-            }
-        }
-        "padding-block-end" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.padding_sides[2] = px.max(0.0);
-            }
-        }
-        "padding-inline-end" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.padding_sides[1] = px.max(0.0);
-            }
-        }
-        "margin-block" => {
-            let vals: Vec<f32> = split_value_tokens(v)
-                .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .collect();
-            if let Some(&first) = vals.first() {
-                style.margin_top = first;
-                style.margin_right = first;
-                let second = vals.get(1).copied().unwrap_or(first);
-                style.margin_bottom = second;
-                style.margin_left = second;
-            }
-        }
-        "margin-inline" => {
-            let vals: Vec<f32> = split_value_tokens(v)
-                .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .collect();
-            if let Some(&first) = vals.first() {
-                style.inline_start_indent = first.max(0.0);
-            }
-        }
-        "margin-inline-end" => {}
         "box-sizing" => style.box_sizing = BoxSizing::parse(&v.to_ascii_lowercase()),
         "overflow" => {
             let tokens = split_value_tokens(v);
@@ -4343,7 +6659,7 @@ fn apply_box_model_declaration(
         "overflow-x" => style.overflow_x = Overflow::parse(&v.to_ascii_lowercase()),
         "overflow-y" => style.overflow_y = Overflow::parse(&v.to_ascii_lowercase()),
         "aspect-ratio" => {
-            let v = v.trim().to_ascii_lowercase();
+            let v = ascii_lower(v.trim());
             style.aspect_ratio = if v == "auto" {
                 None
             } else if let Some((a, b)) = v.split_once('/') {
@@ -4380,12 +6696,12 @@ fn apply_positioning_declaration(
     match prop {
         "orphans" => {
             if let Ok(n) = v.trim().parse::<usize>() {
-                style.orphans = n.clamp(1, 100);
+                style.orphans = n.clamp(1, 100) as u8;
             }
         }
         "widows" => {
             if let Ok(n) = v.trim().parse::<usize>() {
-                style.widows = n.clamp(1, 100);
+                style.widows = n.clamp(1, 100) as u8;
             }
         }
         "column-span" => {
@@ -4396,7 +6712,11 @@ fn apply_positioning_declaration(
                 return true;
             };
             style.column_rule_style = Some(short.line());
-            style.column_rule_width_given = short.width.is_some();
+            set_given(
+                &mut style.width_given,
+                COLUMN_RULE_GIVEN,
+                short.width.is_some(),
+            );
             let width = short.width.unwrap_or(0.0).min(50.0);
             style.column_rule = Some((width, short.color));
         }
@@ -4404,7 +6724,11 @@ fn apply_positioning_declaration(
             let Some(short) = LineShorthand::parse(v, em, ctx) else {
                 return true;
             };
-            style.column_rule_width_given = short.width.is_some();
+            set_given(
+                &mut style.width_given,
+                COLUMN_RULE_GIVEN,
+                short.width.is_some(),
+            );
             let width = short.width.unwrap_or(0.0).min(50.0);
             let color = style.column_rule.and_then(|rule| rule.1);
             style.column_rule = Some((width, color));
@@ -4430,7 +6754,7 @@ fn apply_positioning_declaration(
             };
         }
         "float" => {
-            style.float = match v.to_ascii_lowercase().as_str() {
+            style.float = match &*ascii_lower(v) {
                 "left" => Float::Left,
                 "right" => Float::Right,
                 // Logical floats resolve against the
@@ -4455,7 +6779,7 @@ fn apply_positioning_declaration(
             };
         }
         "clear" => {
-            style.clear = match v.to_ascii_lowercase().as_str() {
+            style.clear = match &*ascii_lower(v) {
                 "left" => Clear::Left,
                 "right" => Clear::Right,
                 "both" => Clear::Both,
@@ -4486,10 +6810,13 @@ fn apply_positioning_declaration(
             style.column_gap = parse_length(v, em, ctx).filter(|w| *w >= 0.0);
             if let Some(px) = style.column_gap {
                 style.gap.1 = px;
+                style.gap_pct = percent_100(v);
             }
         }
         "columns" => {
             // Shorthand: count and/or width in any order.
+            style.column_count = None;
+            style.column_width = None;
             for token in v.split_whitespace() {
                 if let Ok(n) = token.parse::<usize>() {
                     if n >= 1 {
@@ -4503,7 +6830,7 @@ fn apply_positioning_declaration(
             }
         }
         "display" => {
-            style.display = match v.to_ascii_lowercase().as_str() {
+            style.display = match &*ascii_lower(v) {
                 "none" => Display::None,
                 "contents" => Display::Contents,
                 "flex" => Display::Flex,
@@ -4512,41 +6839,55 @@ fn apply_positioning_declaration(
                 "inline-grid" => Display::InlineGrid,
                 "inline" | "math" | "inline math" | "math inline" => Display::Inline,
                 "inline-block" => Display::InlineBlock,
-                "table" | "inline-table" => Display::Table,
+                "table" => Display::Table,
+                "inline-table" => Display::InlineTable,
+                "table-row-group" => Display::TableRowGroup,
+                "table-header-group" => Display::TableHeaderGroup,
+                "table-footer-group" => Display::TableFooterGroup,
+                "table-row" => Display::TableRow,
+                "table-cell" => Display::TableCell,
+                "table-column-group" => Display::TableColumnGroup,
+                "table-column" => Display::TableColumn,
+                "table-caption" => Display::TableCaption,
                 "list-item" => Display::ListItem,
                 _ => Display::Block,
             };
             style.display_none = style.display == Display::None;
+            style.flags.set_own_block(!matches!(
+                style.display,
+                Display::Inline | Display::InlineBlock
+            ));
         }
         "visibility" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.visibility_hidden = v == "hidden" || v == "collapse";
             style.visibility_collapse = v == "collapse";
         }
+        "content-visibility" => style.content_hidden = v.eq_ignore_ascii_case("hidden"),
         "page-break-before" | "break-before" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.page_break_before = matches!(
-                v.as_str(),
+                &*v,
                 "always" | "page" | "left" | "right" | "recto" | "verso"
             );
             style.break_before_parity = page_parity(&v);
             style.break_before_column = v == "column";
         }
         "page-break-after" | "break-after" => {
-            let v = v.to_ascii_lowercase();
+            let v = ascii_lower(v);
             style.page_break_after = matches!(
-                v.as_str(),
+                &*v,
                 "always" | "page" | "left" | "right" | "recto" | "verso"
             );
             style.break_after_parity = page_parity(&v);
             style.break_after_column = v == "column";
-            style.break_after_avoid = matches!(v.as_str(), "avoid" | "avoid-page");
+            style.break_after_avoid = matches!(&*v, "avoid" | "avoid-page");
         }
         "page-break-inside" | "break-inside" => {
             style.break_inside_avoid = v.eq_ignore_ascii_case("avoid");
         }
         "position" => {
-            style.position = match v.to_ascii_lowercase().as_str() {
+            style.position = match &*ascii_lower(v) {
                 "relative" => Position::Relative,
                 "absolute" => Position::Absolute,
                 "fixed" => Position::Fixed,
@@ -4571,12 +6912,9 @@ fn apply_positioning_declaration(
                 _ => style.inset,
             };
         }
-        "inset-block-start" => style.inset[0] = parse_box_length(v, em, ctx, ctx.page_height),
-        "inset-block-end" => style.inset[2] = parse_box_length(v, em, ctx, ctx.page_height),
-        "inset-inline-start" => style.inset[3] = parse_box_length(v, em, ctx, ctx.page_width),
-        "inset-inline-end" => style.inset[1] = parse_box_length(v, em, ctx, ctx.page_width),
         "z-index" => {
-            style.z_index = if v.eq_ignore_ascii_case("auto") {
+            style.z_index_auto = v.eq_ignore_ascii_case("auto");
+            style.z_index = if style.z_index_auto {
                 0
             } else {
                 v.parse::<i32>().unwrap_or(0).clamp(-100_000, 100_000)
@@ -4605,8 +6943,8 @@ impl LineShorthand {
             color: None,
         };
         for token in split_value_tokens(v) {
-            let t = token.to_ascii_lowercase();
-            match t.as_str() {
+            let t = ascii_lower(&token);
+            match &*t {
                 "thin" | "medium" | "thick" => out.width = line_width(&t, em, ctx),
                 "currentcolor" => out.color = None,
                 _ => {
@@ -4638,12 +6976,79 @@ impl LineShorthand {
 
 /// 線の幅の値。`thin`・`medium`・`thick` は 1px・3px・5px。
 fn line_width(token: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
-    match token.to_ascii_lowercase().as_str() {
+    match &*ascii_lower(token) {
         "thin" => Some(1.0),
         "medium" => Some(3.0),
         "thick" => Some(5.0),
         _ => parse_length(token, em, ctx).map(|px| px.max(0.0)),
     }
+}
+
+/// 塗りや線の色。`currentColor` は `Some(None)`、読めなければ `None`。
+fn parse_paint_color(v: &str) -> Option<Option<[u8; 4]>> {
+    if v.eq_ignore_ascii_case("currentcolor") {
+        return Some(None);
+    }
+    parse_color(v).map(Some)
+}
+
+/// `-webkit-text-stroke-width` の値（px）。負と % は読めない。計算の結果が有限でなければ 0。
+pub(crate) fn parse_stroke_width(v: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
+    let px = match &*ascii_lower(v) {
+        "thin" => 1.0,
+        "medium" => 3.0,
+        "thick" => 5.0,
+        t if t.ends_with('%') => return None,
+        _ => parse_length(v, em, ctx)?,
+    };
+    if !px.is_finite() {
+        return Some(0.0);
+    }
+    (px >= 0.0).then_some(px)
+}
+
+/// `-webkit-text-stroke` の太さと色。省いた側は初期値（太さ 0、`currentColor`）。
+pub(crate) fn parse_text_stroke(
+    v: &str,
+    em: f32,
+    ctx: &ResolveContext,
+) -> Option<(f32, Option<[u8; 4]>)> {
+    let tokens = split_value_tokens(v);
+    if !(1..=2).contains(&tokens.len()) {
+        return None;
+    }
+    let (mut width, mut color) = (None, None);
+    for token in &tokens {
+        match (parse_stroke_width(token, em, ctx), parse_paint_color(token)) {
+            (Some(w), _) if width.is_none() => width = Some(w),
+            (_, Some(c)) if color.is_none() => color = Some(c),
+            _ => return None,
+        }
+    }
+    Some((width.unwrap_or(0.0), color.flatten()))
+}
+
+/// `paint-order` で線が塗りより先か。読めなければ `None`。
+pub(crate) fn parse_paint_order(v: &str) -> Option<bool> {
+    if v.eq_ignore_ascii_case("normal") {
+        return Some(false);
+    }
+    let mut named: Vec<&str> = Vec::new();
+    for token in v.split_ascii_whitespace() {
+        let name = ["fill", "stroke", "markers"]
+            .into_iter()
+            .find(|name| token.eq_ignore_ascii_case(name))?;
+        if named.contains(&name) {
+            return None;
+        }
+        named.push(name);
+    }
+    if named.is_empty() {
+        return None;
+    }
+    // 書かなかった語は、塗り → 線の順で後ろに続く。
+    let at = |name, at_end| named.iter().position(|n| *n == name).unwrap_or(at_end);
+    Some(at("stroke", 4) < at("fill", 3))
 }
 
 /// 線の種類の語。知らない語は `None`。
@@ -4667,18 +7072,30 @@ fn line_keyword(t: &str) -> Option<LineStyle> {
 /// 一括指定は、書かなかった幅・種類・色を初期値に戻す。色の初期値は字の色。
 fn reset_side(style: &mut ComputedStyle, side: usize, short: &LineShorthand) {
     style.border_widths[side] = short.width.unwrap_or(0.0);
-    style.border_width_given[side] = short.width.is_some();
+    set_given(&mut style.width_given, 1 << side, short.width.is_some());
     style.border_styles[side] = Some(short.line());
     style.border_colors[side] = short.color;
     style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
 }
 
 /// 論理の名前の枠の指定が当たる辺（上 0・右 1・下 2・左 3）。`border-inline` と
-/// `border-block` は始まりの側、終わりの側の順。
-fn logical_sides(prop: &str, style: &ComputedStyle) -> &'static [usize] {
+/// `border-block` は始まりの側、終わりの側の順。向きを上書きした組版では、もともとの向きの辺
+/// （`vertical-lr` も含む）。
+fn logical_sides(prop: &str, style: &ComputedStyle, env: &DeclEnv<'_>) -> Cow<'static, [usize]> {
+    if let Some(flow) = env.flow {
+        let [block_start, inline_end, block_end, inline_start] = flow.sides();
+        return Cow::Owned(match prop {
+            "border-inline" => vec![inline_start, inline_end],
+            "border-block" => vec![block_start, block_end],
+            "border-inline-start" => vec![inline_start],
+            "border-inline-end" => vec![inline_end],
+            "border-block-start" => vec![block_start],
+            _ => vec![block_end],
+        });
+    }
     let vertical = is_vertical_mode(style.writing_mode);
     let rtl = style.direction_rtl;
-    match (prop, vertical, rtl) {
+    Cow::Borrowed(match (prop, vertical, rtl) {
         ("border-inline", false, false) => &[3, 1],
         ("border-inline", false, true) => &[1, 3],
         ("border-inline", true, _) => &[0, 2],
@@ -4695,7 +7112,7 @@ fn logical_sides(prop: &str, style: &ComputedStyle) -> &'static [usize] {
         ("border-block-end", false, _) => &[2],
         ("border-block-end", true, _) => &[3],
         _ => &[],
-    }
+    })
 }
 
 /// `border-inline-start-width` のような、論理の名前の幅・種類・色。値が 2 つあれば、
@@ -4705,7 +7122,7 @@ fn apply_logical_longhand(style: &mut ComputedStyle, prop: &str, v: &str, env: &
     let Some((prefix, part)) = prop.rsplit_once('-') else {
         return;
     };
-    let sides = logical_sides(prefix, style);
+    let sides = logical_sides(prefix, style, env);
     let tokens = split_value_tokens(v);
     if tokens.is_empty() || tokens.len() > sides.len() {
         return;
@@ -4721,7 +7138,7 @@ fn apply_logical_longhand(style: &mut ComputedStyle, prop: &str, v: &str, env: &
             }
             for (&side, px) in sides.iter().zip(widths) {
                 style.border_widths[side] = px;
-                style.border_width_given[side] = true;
+                style.width_given |= 1 << side;
             }
             style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
         }
@@ -4760,11 +7177,11 @@ fn apply_border_declaration(
         | "border-inline-end"
         | "border-block-start"
         | "border-block-end" => {
-            let sides = logical_sides(prop, style);
+            let sides = logical_sides(prop, style, env);
             let Some(short) = LineShorthand::parse(v, em, ctx) else {
                 return true;
             };
-            for &side in sides {
+            for &side in sides.iter() {
                 reset_side(style, side, &short);
             }
         }
@@ -4790,6 +7207,8 @@ fn apply_border_declaration(
             let Some(short) = LineShorthand::parse(v, em, ctx) else {
                 return true;
             };
+            style.border_image_gradient = None;
+            style.border_image_source = None;
             for side in 0..4 {
                 reset_side(style, side, &short);
             }
@@ -4807,7 +7226,7 @@ fn apply_border_declaration(
                 _ => style.border_widths,
             };
             if !vals.is_empty() {
-                style.border_width_given = [true; 4];
+                style.width_given |= BORDERS_GIVEN;
             }
             style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
         }
@@ -4862,7 +7281,7 @@ fn apply_border_declaration(
             };
             if let Some(px) = line_width(v.trim(), em, ctx) {
                 style.border_widths[side] = px;
-                style.border_width_given[side] = true;
+                style.width_given |= 1 << side;
             }
         }
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
@@ -4942,18 +7361,19 @@ fn apply_border_decor_declaration(
         }
         "outline" => {
             style.outline_style = None;
+            style.outline_color = None;
             style.outline_width = 0.0;
-            style.outline_width_given = false;
+            style.width_given &= !OUTLINE_GIVEN;
             for token in split_value_tokens(v) {
-                let t = token.to_ascii_lowercase();
-                match t.as_str() {
+                let t = ascii_lower(&token);
+                match &*t {
                     "none" | "hidden" | "solid" | "dashed" | "dotted" | "double" | "groove"
                     | "ridge" | "inset" | "outset" | "auto" => {
                         style.outline_style = Some(LineStyle::parse(&t));
                     }
                     "thin" | "medium" | "thick" => {
                         style.outline_width = line_width(&t, em, ctx).unwrap_or(0.0);
-                        style.outline_width_given = true;
+                        style.width_given |= OUTLINE_GIVEN;
                     }
                     _ => {
                         if let Some(px) = parse_length(&t, em, ctx) {
@@ -4962,7 +7382,7 @@ fn apply_border_decor_declaration(
                                 .is_some_and(|c| c.is_ascii_digit() || c == '.')
                             {
                                 style.outline_width = px;
-                                style.outline_width_given = true;
+                                style.width_given |= OUTLINE_GIVEN;
                                 continue;
                             }
                         }
@@ -4976,7 +7396,7 @@ fn apply_border_decor_declaration(
         "outline-width" => {
             if let Some(px) = line_width(v.trim(), em, ctx) {
                 style.outline_width = px;
-                style.outline_width_given = true;
+                style.width_given |= OUTLINE_GIVEN;
             }
         }
         "outline-color" => {
@@ -4989,42 +7409,76 @@ fn apply_border_decor_declaration(
             style.outline_offset = parse_length(v, em, ctx).unwrap_or(0.0);
         }
         "border-image" | "border-image-source" => {
-            if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.border_image_gradient = Some(gradient);
-            } else {
-                style.border_image_source = extract_url(v);
+            if _prop == "border-image" {
+                style.border_image_gradient = None;
+                style.border_image_source = None;
+                style.border_image_slice = INITIAL_BORDER_IMAGE_SLICE;
+                style.border_image_repeat = BorderImageRepeat::Stretch;
+                style.border_image_box = None;
             }
-            // Shorthand may carry slice / repeat after
-            // the source: `url(x) 30% round`.
-            for token in split_value_tokens(v) {
-                let t = token.to_ascii_lowercase();
-                if matches!(t.as_str(), "stretch" | "repeat" | "round" | "space") {
+            // 出どころは 1 つ。後の宣言が、前のもう一方を消す。
+            let gradient = parse_gradient(v, em, ctx).map(Box::new);
+            style.border_image_source = if gradient.is_some() {
+                None
+            } else {
+                extract_url(v)
+            };
+            style.border_image_gradient = gradient;
+            // Shorthand may carry slice / width / outset / repeat after
+            // the source: `url(x) 30 / 10px / 2px round`.
+            // 0 は切り幅、1 は幅、2 は外への出。
+            let mut part = 0usize;
+            let mut slices = Vec::new();
+            let mut lengths: [Vec<String>; 2] = Default::default();
+            for token in split_value_tokens(&spaced_slashes(v)) {
+                let t = ascii_lower(&token);
+                if t == "/" {
+                    part += 1;
+                } else if matches!(&*t, "stretch" | "repeat" | "round" | "space") {
                     style.border_image_repeat = BorderImageRepeat::parse(&t);
-                } else if let Some(pct) = t.strip_suffix('%') {
-                    if let Ok(n) = pct.parse::<f32>() {
-                        style.border_image_slice = [n / 100.0; 4];
+                } else if let Some(written) = part.checked_sub(1) {
+                    if let Some(values) = lengths.get_mut(written) {
+                        values.push(t.into_owned());
                     }
+                } else if let Some(slice) = BorderImageSlice::parse(&t) {
+                    slices.push(slice);
                 }
+            }
+            if let Some(slices) = four_sides(&slices) {
+                style.border_image_slice = slices;
+            }
+            let [widths, outsets] = lengths;
+            if let Some(widths) = parse_border_image_sides(&widths, em, ctx, true) {
+                style.border_image_box.get_or_insert_default().width = Some(widths);
+            }
+            if let Some(outsets) = parse_border_image_sides(&outsets, em, ctx, false) {
+                style.border_image_box.get_or_insert_default().outset = Some(outsets);
             }
         }
         "border-image-slice" => {
-            let vals: Vec<f32> = v
+            let values: Vec<_> = v
                 .split_whitespace()
-                .filter(|t| *t != "fill")
-                .filter_map(|t| {
-                    t.strip_suffix('%')
-                        .and_then(|n| n.parse::<f32>().ok())
-                        .map(|n| n / 100.0)
-                        .or_else(|| t.parse::<f32>().ok().map(|n| (n / 100.0).min(1.0)))
-                })
+                .filter(|t| !t.eq_ignore_ascii_case("fill"))
+                .map(BorderImageSlice::parse)
                 .collect();
-            if !vals.is_empty() {
-                style.border_image_slice = match vals.len() {
-                    1 => [vals[0]; 4],
-                    2 => [vals[0], vals[1], vals[0], vals[1]],
-                    3 => [vals[0], vals[1], vals[2], vals[1]],
-                    _ => [vals[0], vals[1], vals[2], vals[3]],
-                };
+            let values: Option<Vec<_>> = values.into_iter().collect();
+            if let Some(slices) = values.as_deref().and_then(four_sides) {
+                style.border_image_slice = slices;
+            }
+        }
+        "border-image-width" | "border-image-outset" => {
+            let width = _prop == "border-image-width";
+            let tokens: Vec<String> = v
+                .split_whitespace()
+                .map(|t| ascii_lower(t).into_owned())
+                .collect();
+            if let Some(sides) = parse_border_image_sides(&tokens, em, ctx, width) {
+                let area = style.border_image_box.get_or_insert_default();
+                if width {
+                    area.width = Some(sides);
+                } else {
+                    area.outset = Some(sides);
+                }
             }
         }
         "border-image-repeat" => {
@@ -5046,7 +7500,7 @@ fn apply_flex_grid_declaration(
     let DeclEnv { ctx, em, .. } = *env;
     match _prop {
         "flex-direction" => {
-            style.flex_direction = match v.to_ascii_lowercase().as_str() {
+            style.flex_direction = match &*ascii_lower(v) {
                 "row-reverse" => FlexDirection::RowReverse,
                 "column" => FlexDirection::Column,
                 "column-reverse" => FlexDirection::ColumnReverse,
@@ -5054,11 +7508,13 @@ fn apply_flex_grid_declaration(
             };
         }
         "flex-wrap" => {
-            style.flex_wrap = matches!(v.to_ascii_lowercase().as_str(), "wrap" | "wrap-reverse");
+            style.flex_wrap = matches!(&*ascii_lower(v), "wrap" | "wrap-reverse");
         }
         "flex-flow" => {
+            style.flex_direction = FlexDirection::Row;
+            style.flex_wrap = false;
             for token in v.split_whitespace() {
-                match token.to_ascii_lowercase().as_str() {
+                match &*ascii_lower(token) {
                     "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
                     "column" => style.flex_direction = FlexDirection::Column,
                     "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
@@ -5085,17 +7541,26 @@ fn apply_flex_grid_declaration(
             style.align_content = Some(parse_justify(v));
         }
         "gap" | "grid-gap" => {
-            let vals: Vec<f32> = v
-                .split_whitespace()
-                .filter_map(|x| parse_length(x, em, ctx))
+            let tokens = split_value_tokens(v);
+            let vals: Vec<Option<f32>> = tokens
+                .iter()
+                .map(|x| parse_length(x, em, ctx).map(|px| px.max(0.0)))
                 .collect();
             if let Some(&row) = vals.first() {
-                style.gap = (row.max(0.0), vals.get(1).copied().unwrap_or(row).max(0.0));
+                let column = vals.get(1).copied().unwrap_or(row);
+                style.gap = (row.unwrap_or(0.0), column.unwrap_or(0.0));
+                style.column_gap = column;
+                style.row_gap_pct = tokens.first().map_or(0, |t| percent_100(t));
+                style.gap_pct = tokens
+                    .get(1)
+                    .or(tokens.first())
+                    .map_or(0, |t| percent_100(t));
             }
         }
         "row-gap" | "grid-row-gap" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.gap.0 = px.max(0.0);
+                style.row_gap_pct = percent_100(v);
             }
         }
         "flex-grow" => {
@@ -5114,33 +7579,42 @@ fn apply_flex_grid_declaration(
         }
         "flex-basis" => {
             style.flex_basis = parse_box_length(v, em, ctx, ctx.page_width).filter(|w| *w >= 0.0);
+            style.basis_pct = percent_100(v);
         }
         "flex" => {
-            // Shorthand: none | <grow> [<shrink>] [<basis>].
-            let lower = v.to_ascii_lowercase();
-            if lower.trim() == "none" {
-                style.flex_grow = 0.0;
-                style.flex_shrink = 0.0;
-            } else {
-                let mut nums = Vec::new();
-                for token in lower.split_whitespace() {
-                    if let Ok(n) = token.parse::<f32>() {
-                        nums.push(n);
-                    } else if let Some(px) = parse_box_length(token, em, ctx, ctx.page_width) {
-                        style.flex_basis = Some(px.max(0.0));
+            // Shorthand: none | auto | <grow> [<shrink>] [<basis>].
+            let lower = ascii_lower(v);
+            style.basis_pct = 0;
+            let (grow, shrink, basis) = match lower.trim() {
+                "none" => (0.0, 0.0, None),
+                "auto" => (1.0, 1.0, None),
+                "initial" => (0.0, 1.0, None),
+                value => {
+                    let mut nums = Vec::new();
+                    // 書かなかった基準は 0%（大きさを書いたとき、`auto` を書いたときを除く）。
+                    let mut basis = Some(0.0);
+                    for token in split_value_tokens(value) {
+                        match token.parse::<f32>() {
+                            Ok(n) if n.is_finite() && nums.len() < 2 => {
+                                nums.push(n.clamp(0.0, 1000.0));
+                            }
+                            _ => {
+                                style.basis_pct = percent_100(&token);
+                                basis = parse_box_length(&token, em, ctx, ctx.page_width)
+                                    .map(|px| px.max(0.0));
+                            }
+                        }
                     }
+                    (
+                        nums.first().copied().unwrap_or(1.0),
+                        nums.get(1).copied().unwrap_or(1.0),
+                        basis,
+                    )
                 }
-                if let Some(&g) = nums.first() {
-                    style.flex_grow = g.clamp(0.0, 1000.0);
-                }
-                if let Some(&sh) = nums.get(1) {
-                    style.flex_shrink = sh.clamp(0.0, 1000.0);
-                }
-                if nums.len() == 1 && style.flex_basis.is_none() {
-                    // `flex: 1` means basis 0%.
-                    style.flex_basis = Some(0.0);
-                }
-            }
+            };
+            style.flex_grow = grow;
+            style.flex_shrink = shrink;
+            style.flex_basis = basis;
         }
         "order" => {
             if let Ok(n) = v.parse::<i32>() {
@@ -5154,6 +7628,7 @@ fn apply_flex_grid_declaration(
             style.grid_template_rows = parse_tracks(v, em, ctx);
         }
         "grid-column" => {
+            style.grid_column_span = 1;
             let parts: Vec<&str> = v.split('/').collect();
             style.grid_column_start = parts.first().and_then(|p| p.trim().parse().ok());
             style.grid_column_end = parts.get(1).and_then(|p| p.trim().parse().ok());
@@ -5174,6 +7649,7 @@ fn apply_flex_grid_declaration(
             }
         }
         "grid-row" => {
+            style.grid_row_span = 1;
             let parts: Vec<&str> = v.split('/').collect();
             style.grid_row_start = parts.first().and_then(|p| p.trim().parse().ok());
             style.grid_row_end = parts.get(1).and_then(|p| p.trim().parse().ok());
@@ -5239,25 +7715,36 @@ fn apply_flex_grid_declaration(
                 .take(64)
                 .collect();
         }
-        "grid-template" => {
-            // "areas" rows / columns shorthand: take the
-            // column track list after '/', area rows before.
-            if let Some((areas, cols)) = v.split_once('/') {
-                style.grid_template_columns = parse_tracks(cols, em, ctx);
-                style.grid_template_areas = split_value_tokens(areas)
-                    .into_iter()
-                    .filter(|t| t.starts_with('"') || t.starts_with('\''))
-                    .map(|row| {
-                        row.trim_matches(['"', '\''])
-                            .split_whitespace()
-                            .map(|c| c.to_string())
-                            .collect()
-                    })
-                    .take(64)
-                    .collect();
-            } else {
-                style.grid_template_rows = parse_tracks(v, em, ctx);
+        // `grid` は、`grid-template` と同じ書き方だけを読む。
+        // `grid` の `auto-flow` の書き方は読まないが、書いていない `grid-template-*` は戻す。
+        "grid" if v.contains("auto-flow") => {
+            style.grid_template_areas = Vec::new();
+            style.grid_template_rows = Vec::new();
+            style.grid_template_columns = Vec::new();
+        }
+        "grid-template" | "grid" => {
+            // `<rows> / <columns>`。行の側には、領域の名前の行を書ける。書かなかった欄は空に戻る。
+            let (rows, columns) = v.split_once('/').map_or((v, ""), |(r, c)| (r, c));
+            let mut areas = Vec::new();
+            let mut tracks = Vec::new();
+            for token in split_value_tokens(rows) {
+                if token.starts_with('"') || token.starts_with('\'') {
+                    if areas.len() < 64 {
+                        areas.push(
+                            token
+                                .trim_matches(['"', '\''])
+                                .split_whitespace()
+                                .map(|c| c.to_string())
+                                .collect(),
+                        );
+                    }
+                } else {
+                    tracks.push(token);
+                }
             }
+            style.grid_template_areas = areas;
+            style.grid_template_rows = parse_tracks(&tracks.join(" "), em, ctx);
+            style.grid_template_columns = parse_tracks(columns, em, ctx);
         }
         "grid-column-start" => {
             style.grid_column_start = v.trim().parse().ok();
@@ -5301,32 +7788,35 @@ fn apply_list_table_declaration(
                 {
                     trimmed.to_string()
                 } else {
-                    trimmed.to_ascii_lowercase()
+                    marker_type_name(trimmed)
                 },
             );
         }
         "list-style" => {
-            for token in v.split_whitespace() {
-                let t = token.to_ascii_lowercase();
-                if matches!(
-                    t.as_str(),
-                    "none"
-                        | "disc"
-                        | "circle"
-                        | "square"
-                        | "decimal"
-                        | "decimal-leading-zero"
-                        | "lower-alpha"
-                        | "upper-alpha"
-                        | "lower-roman"
-                        | "upper-roman"
-                        | "cjk-ideographic"
-                        | "hiragana"
-                        | "katakana"
-                ) {
-                    style.list_style_type = Some(t);
+            // <type> || <position> || <image>。書かなかった欄は初期値（`disc`・`outside`・`none`）に戻る。
+            let mut kind = None;
+            let mut none = false;
+            style.list_style_position = ListStylePosition::Outside;
+            style.list_style_image = None;
+            for token in split_value_tokens(v) {
+                let t = ascii_lower(&token);
+                if t == "inside" || t == "outside" {
+                    style.list_style_position = ListStylePosition::parse(&t);
+                } else if t == "none" {
+                    none = true;
+                } else if t.starts_with("url(")
+                    || t.starts_with("image-set(")
+                    || t.starts_with("-webkit-image-set(")
+                {
+                    style.list_style_image = extract_url(&token);
+                } else if t.starts_with(['"', '\'']) || t.starts_with("symbols(") {
+                    kind = Some(token);
+                } else {
+                    kind = Some(marker_type_name(&token));
                 }
             }
+            let fallback = if none { "none" } else { "disc" };
+            style.list_style_type = Some(kind.unwrap_or_else(|| fallback.to_string()));
         }
         "caption-side" => style.caption_side = CaptionSide::parse(&v.to_ascii_lowercase()),
         "empty-cells" => style.empty_cells = EmptyCells::parse(&v.to_ascii_lowercase()),
@@ -5376,9 +7866,11 @@ fn apply_all_declaration(
     let mut keep_flags = CascadeFlags::default();
     keep_flags.set_han_off(style.flags.han_off());
     keep_flags.set_mentions_scheme(style.flags.mentions_scheme());
+    let keep_word_lang = style.word_lang;
     *style = ComputedStyle {
         font_size: keep_font,
         han: keep_han,
+        word_lang: keep_word_lang,
         flags: keep_flags,
         custom_properties: keep_custom,
         ..ComputedStyle::default()
@@ -5387,6 +7879,12 @@ fn apply_all_declaration(
 }
 
 fn strip_comments(css: &str) -> String {
+    strip_comments_with(css, false)
+}
+
+/// `blank` のときは、コメントを同じ長さの空白にする（改行は残す）。結果の中の位置と行が、
+/// 元の文と同じになる。
+fn strip_comments_with(css: &str, blank: bool) -> String {
     // String-aware: `content: "/*"` is not a comment.
     let mut cleaned = String::with_capacity(css.len());
     let mut chars = css.chars().peekable();
@@ -5410,14 +7908,26 @@ fn strip_comments(css: &str) -> String {
         }
         if c == '/' && chars.peek() == Some(&'*') {
             chars.next();
+            if blank {
+                cleaned.push_str("  ");
+            }
             let mut prev = '\0';
             for c in chars.by_ref() {
+                if blank {
+                    if c == '\n' {
+                        cleaned.push('\n');
+                    } else {
+                        cleaned.extend(std::iter::repeat_n(' ', c.len_utf8()));
+                    }
+                }
                 if prev == '*' && c == '/' {
                     break;
                 }
                 prev = c;
             }
-            cleaned.push(' ');
+            if !blank {
+                cleaned.push(' ');
+            }
             continue;
         }
         cleaned.push(c);
@@ -5427,7 +7937,7 @@ fn strip_comments(css: &str) -> String {
 
 /// Given the text after an opening `{`, return (body, rest after `}`).
 /// String-aware so `content: "}"` does not end the block.
-fn take_balanced(s: &str) -> Option<(String, &str)> {
+fn take_balanced(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     let mut quote: Option<char> = None;
     let mut prev = '\0';
@@ -5443,7 +7953,7 @@ fn take_balanced(s: &str) -> Option<(String, &str)> {
         } else if c == '}' {
             depth -= 1;
             if depth == 0 {
-                return Some((s[..i].to_string(), &s[i + 1..]));
+                return Some((&s[..i], &s[i + 1..]));
             }
         }
         prev = c;
@@ -5457,7 +7967,7 @@ fn take_balanced(s: &str) -> Option<(String, &str)> {
 /// `horizontal 整数` も全部を組む。整数は今は `all` と同じに扱い、値は見ない。
 /// `none` と、読めない値は組まない。
 fn parse_text_combine(value: &str, epub: bool) -> (bool, Option<u8>) {
-    let value = value.trim().to_ascii_lowercase();
+    let value = ascii_lower(value.trim());
     let mut words = value.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("all"), None, None) => (true, None),
@@ -5546,7 +8056,13 @@ fn parse_decls(body: &str) -> Vec<(String, String, bool)> {
         } else {
             normalize_property(&prop.to_ascii_lowercase())
         };
-        if !prop.is_empty() {
+        // 書き方の誤った `image-set()` の宣言は読まず、前の宣言を生かす。変数の値は、当てる
+        // 所で読む。
+        let invalid = !prop.starts_with("--")
+            && value.contains('(')
+            && !ascii_lower(&value).contains("var(")
+            && image_set::has_invalid_image_set(&value);
+        if !prop.is_empty() && !invalid {
             decls.push((prop, value, important));
         }
     }
@@ -5564,7 +8080,9 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     };
     let family = first_family(&get("font-family")?)?;
     let src_decl = get("src")?;
-    let src = extract_url(&src_decl)?;
+    let mut srcs = src_urls(&src_decl).into_iter();
+    let src = srcs.next()?;
+    let other_srcs = srcs.collect();
     let (weight, weight_max) = match get("font-weight") {
         Some(v) => {
             let nums: Vec<u16> = v
@@ -5590,7 +8108,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     };
     let weight_auto = get("font-weight").is_none_or(|v| matches!(v.trim(), "normal" | "auto"));
     let italic = get("font-style").map(|v| v.starts_with("italic") || v.starts_with("oblique"));
-    let unicode_ranges = get("unicode-range")
+    let (unicode_ranges, ranges_cut) = get("unicode-range")
         .map(|v| parse_unicode_ranges(&v))
         .unwrap_or_default();
     let display = get("font-display").map(|v| v.trim().to_ascii_lowercase());
@@ -5623,6 +8141,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     Some(FontFace {
         family,
         src,
+        other_srcs,
         weight,
         weight_max,
         weight_auto,
@@ -5630,33 +8149,70 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
         unicode_ranges,
         display,
         stretch,
+        ranges_cut,
+        metrics: [
+            "size-adjust",
+            "ascent-override",
+            "descent-override",
+            "line-gap-override",
+        ]
+        .map(|name| get(name).and_then(|v| descriptor_percentage(&v))),
     })
 }
 
+/// `@font-face` の記述子の、負でない割合（`120%` が 1.2）。ほかの書き方は `None`。
+fn descriptor_percentage(value: &str) -> Option<f32> {
+    let number: f32 = value.trim().strip_suffix('%')?.parse().ok()?;
+    (number.is_finite() && number >= 0.0).then_some(number / 100.0)
+}
+
+/// 1 つの `unicode-range` で持つ範囲の数の上限。
+const MAX_UNICODE_RANGES: usize = 4096;
+
 /// Parse a `unicode-range` descriptor: `U+XXXX`, `U+XXXX-YYYY`
-/// and wildcard `U+4??` forms, comma-separated (capped).
-fn parse_unicode_ranges(v: &str) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    for part in v.split(',').take(256) {
-        let part = part.trim().to_ascii_lowercase();
-        let Some(rest) = part.strip_prefix("u+") else {
-            continue;
+/// and wildcard `U+4??` forms, comma-separated. One item outside the grammar makes
+/// the whole descriptor invalid (empty). The second value tells that items past
+/// [`MAX_UNICODE_RANGES`] were left out.
+fn parse_unicode_ranges(v: &str) -> (Vec<(u32, u32)>, bool) {
+    let hex = |text: &str| {
+        ((1..=6).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(text, 16).ok())
+            .flatten()
+    };
+    let range = |part: &str| {
+        let part = part.trim();
+        let rest = part
+            .strip_prefix("u+")
+            .or_else(|| part.strip_prefix("U+"))?;
+        let (first, last) = if let Some((first, last)) = rest.split_once('-') {
+            (hex(first)?, hex(last)?)
+        } else if let Some(at) = rest.find('?') {
+            let (digits, marks) = rest.split_at(at);
+            if marks.bytes().any(|b| b != b'?') || rest.len() > 6 {
+                return None;
+            }
+            let lowest = if digits.is_empty() { 0 } else { hex(digits)? };
+            let bits = 4 * marks.len() as u32;
+            (lowest << bits, (lowest << bits) | ((1 << bits) - 1))
+        } else {
+            let one = hex(rest)?;
+            (one, one)
         };
-        if let Some((a, b)) = rest.split_once('-') {
-            if let (Ok(a), Ok(b)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16)) {
-                out.push((a.min(0x10FFFF), b.min(0x10FFFF)));
-            }
-        } else if rest.contains('?') {
-            let lo = rest.replace('?', "0");
-            let hi = rest.replace('?', "f");
-            if let (Ok(a), Ok(b)) = (u32::from_str_radix(&lo, 16), u32::from_str_radix(&hi, 16)) {
-                out.push((a.min(0x10FFFF), b.min(0x10FFFF)));
-            }
-        } else if let Ok(a) = u32::from_str_radix(rest, 16) {
-            out.push((a.min(0x10FFFF), a.min(0x10FFFF)));
+        (first <= last && last <= 0x10FFFF).then_some((first, last))
+    };
+    let mut out = Vec::new();
+    let mut cut = false;
+    for part in v.split(',') {
+        let Some(found) = range(part) else {
+            return (Vec::new(), false);
+        };
+        if out.len() < MAX_UNICODE_RANGES {
+            out.push(found);
+        } else {
+            cut = true;
         }
     }
-    out
+    (out, cut)
 }
 
 /// `url(` の後ろを読む。返すのは、中の URL と、閉じる `)` の次の位置。引用符の中の `)` は
@@ -5680,19 +8236,263 @@ fn url_token(rest: &str) -> Option<(&str, usize)> {
     Some((rest[..end].trim().trim_matches(['"', '\'']), end + 1))
 }
 
-fn extract_url(v: &str) -> Option<String> {
-    let start = v.find("url(")? + 4;
-    let (url, _) = url_token(&v[start..])?;
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
+/// 1 つの `src` で試す URL の数の上限。
+const MAX_FONT_SRCS: usize = 16;
+
+/// `src` の値の `url()` を、書かれた順に返す。`local()` などの中と文字列の中は数えない。
+fn src_urls(value: &str) -> Vec<String> {
+    let bytes = value.as_bytes();
+    let mut urls = Vec::new();
+    let mut at = 0;
+    let mut depth = 0usize;
+    while at < bytes.len() && urls.len() < MAX_FONT_SRCS {
+        match bytes[at] {
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            b'(' => {
+                depth += 1;
+                at += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                at += 1;
+            }
+            _ if depth == 0
+                && bytes
+                    .get(at..at + 4)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"url(")) =>
+            {
+                let Some((url, len)) = url_token(&value[at + 4..]) else {
+                    break;
+                };
+                if !url.is_empty() {
+                    urls.push(url.to_string());
+                }
+                at += 4 + len;
+            }
+            _ => at += 1,
+        }
     }
+    urls
+}
+
+fn extract_url(v: &str) -> Option<String> {
+    image_set::image_url(v)
+}
+
+/// 引用符の中の `\"` などを、書いた字に戻す。
+fn unescape_url(url: &str) -> Cow<'_, str> {
+    if !url.contains('\\') {
+        return Cow::Borrowed(url);
+    }
+    let mut chars = url.chars();
+    let mut plain = String::with_capacity(url.len());
+    while let Some(c) = chars.next() {
+        let c = if c == '\\' { chars.next() } else { Some(c) };
+        plain.extend(c.filter(|&c| c != '\n'));
+    }
+    Cow::Owned(plain)
+}
+
+/// コメントと文字列の外の `url()`、`image-set()` の直下の文字列と、`@import` の後ろの文字列を、
+/// `map` が返す参照に書き換える。`imports` が偽なら、`@import` の文字列は読まない。
+pub(crate) fn map_urls(
+    css: &str,
+    imports: bool,
+    map: impl Fn(&str) -> Option<String>,
+) -> Cow<'_, str> {
+    let bytes = css.as_bytes();
+    let starts = |at: usize, word: &[u8]| {
+        bytes
+            .get(at..at + word.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(word))
+    };
+    // 文字列の閉じ引用符の位置。改行までに閉じなければ、そこで終わる。
+    let string_end = |mut at: usize, quote: u8| {
+        while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+            at += 1 + usize::from(bytes[at] == b'\\');
+        }
+        at.min(bytes.len())
+    };
+    let quoted = |url: &str| url.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::new();
+    let mut written = 0;
+    let mut at = 0;
+    let mut import = false;
+    // 丸かっこの深さと、`image-set(` を開いた深さ。
+    let (mut depth, mut set) = (0usize, None);
+    // `@namespace` の文の中。名前空間の URL は参照ではないので、書き換えない。
+    let mut namespace = false;
+    let word_goes_on = |at: usize| {
+        bytes
+            .get(at)
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    while at < bytes.len() {
+        match bytes[at] {
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at = css[at + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| at + 4 + end);
+            }
+            quote @ (b'"' | b'\'') => {
+                let end = string_end(at + 1, quote);
+                if import || set == Some(depth) {
+                    if let Some(new) = map(&unescape_url(&css[at + 1..end])) {
+                        out.push_str(&css[written..at + 1]);
+                        out.push_str(&quoted(&new).replace('\'', "\\'"));
+                        written = end;
+                    }
+                    import = false;
+                }
+                at = end + 1;
+            }
+            b'\\' => at += 2,
+            b'@' if starts(at, b"@import") && !word_goes_on(at + "@import".len()) => {
+                import = imports;
+                at += "@import".len();
+            }
+            b'@' if starts(at, b"@namespace") && !word_goes_on(at + "@namespace".len()) => {
+                namespace = true;
+                at += "@namespace".len();
+            }
+            b';' | b'{' | b'}' => {
+                namespace = false;
+                import = false;
+                (depth, set) = (0, None);
+                at += 1;
+            }
+            b'(' => {
+                depth += 1;
+                if set.is_none() && image_set::opens_image_set(&bytes[..at]) {
+                    set = Some(depth);
+                }
+                at += 1;
+            }
+            b')' => {
+                if set == Some(depth) {
+                    set = None;
+                }
+                depth = depth.saturating_sub(1);
+                at += 1;
+            }
+            _ if starts(at, b"url(")
+                && !(at > 0
+                    && (bytes[at - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[at - 1], b'-' | b'_'))) =>
+            {
+                let start = at + "url(".len();
+                let Some((url, len)) = url_token(&css[start..]) else {
+                    break;
+                };
+                let new = (!namespace).then(|| map(&unescape_url(url))).flatten();
+                if let Some(new) = new {
+                    out.push_str(&css[written..start]);
+                    out.push('"');
+                    out.push_str(&quoted(&new));
+                    out.push_str("\")");
+                    written = start + len;
+                }
+                import = false;
+                at = start + len;
+            }
+            _ => at += 1,
+        }
+    }
+    if written == 0 && out.is_empty() {
+        return Cow::Borrowed(css);
+    }
+    out.push_str(&css[written..]);
+    Cow::Owned(out)
+}
+
+/// `@font-face` の中の `url(data:…)` の、URL の字の範囲と中身。1 回の走査で、書いた順に返す。
+/// コメントと文字列の中の字は数えない。
+pub(crate) fn font_face_data_urls(css: &str) -> Vec<(std::ops::Range<usize>, Cow<'_, str>)> {
+    let bytes = css.as_bytes();
+    let starts = |at: usize, word: &[u8]| {
+        bytes
+            .get(at..at + word.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(word))
+    };
+    // コメントなら、その後ろの位置。
+    let comment = |at: usize| {
+        starts(at, b"/*").then(|| {
+            css[at + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |end| at + 4 + end)
+        })
+    };
+    let mut found = Vec::new();
+    // `@font-face` の波かっこの中か。
+    let mut inside = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(after) = comment(at) {
+            at = after;
+            continue;
+        }
+        match bytes[at] {
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+                at += 1;
+            }
+            b'\\' => at += 2,
+            b'@' if !inside && starts(at + 1, b"font-face") => {
+                at += "@font-face".len();
+                loop {
+                    if let Some(after) = comment(at) {
+                        at = after;
+                    } else if bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if bytes.get(at) == Some(&b'{') {
+                    inside = true;
+                    at += 1;
+                }
+            }
+            b'}' => {
+                inside = false;
+                at += 1;
+            }
+            _ if starts(at, b"url(") => {
+                let start = at + "url(".len();
+                let Some((url, len)) = url_token(&css[start..]) else {
+                    break;
+                };
+                if inside && crate::book::is_data_url(url) && !crate::data_url::is_name(url) {
+                    let from = url.as_ptr() as usize - css.as_ptr() as usize;
+                    found.push((from..from + url.len(), unescape_url(url)));
+                }
+                at = start + len;
+            }
+            _ => at += 1,
+        }
+    }
+    found
 }
 
 /// 値の中の `url(data:…)` を短い名前に置き換える。宣言の値は当たる要素ごとに写すので、
 /// 長いままにしない。置き換えた URL は `found` に控える。`data:` が無ければ `None`。
-fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<String> {
+pub(crate) fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<String> {
+    let as_urls = if value.contains('(') {
+        image_set::data_strings_as_urls(value)
+    } else {
+        None
+    };
+    let changed = as_urls.is_some();
+    let value = as_urls.as_deref().unwrap_or(value);
     let mut out = String::new();
     let mut copied = 0;
     let mut at = 0;
@@ -5705,18 +8505,7 @@ fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<
         if !crate::book::is_data_url(url) || crate::data_url::is_name(url) {
             continue;
         }
-        // 引用符の中の `\"` などは、書いた字に戻す。
-        let url: Cow<str> = if url.contains('\\') {
-            let mut chars = url.chars();
-            let mut plain = String::with_capacity(url.len());
-            while let Some(c) = chars.next() {
-                let c = if c == '\\' { chars.next() } else { Some(c) };
-                plain.extend(c.filter(|&c| c != '\n'));
-            }
-            Cow::Owned(plain)
-        } else {
-            Cow::Borrowed(url)
-        };
+        let url = unescape_url(url);
         let name = crate::data_url::name_of(&url);
         out.push_str(&value[copied..start]);
         out.push_str(&name);
@@ -5725,7 +8514,7 @@ fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<
         found.entry(name).or_insert_with(|| Arc::from(&*url));
     }
     if copied == 0 {
-        return None;
+        return changed.then(|| value.to_string());
     }
     out.push_str(&value[copied..]);
     Some(out)
@@ -5780,10 +8569,10 @@ fn first_family(v: &str) -> Option<String> {
 fn compound_specificity(c: &Compound) -> (u32, u32, u32) {
     let mut spec = (
         u32::from(c.id.is_some()),
-        c.classes.len() as u32 + c.attrs.len() as u32,
-        u32::from(c.tag.is_some()) + u32::from(c.pseudo_element.is_some()),
+        c.classes.len() as u32 + c.attrs().len() as u32,
+        u32::from(c.tag.is_some()) + u32::from(c.pseudo_element().is_some()),
     );
-    for pseudo in &c.pseudos {
+    for pseudo in c.pseudos() {
         match pseudo {
             Pseudo::Not(sels) | Pseudo::Is(sels) => {
                 if let Some(max) = sels.iter().map(|s| s.specificity).max() {
@@ -5800,6 +8589,12 @@ fn compound_specificity(c: &Compound) -> (u32, u32, u32) {
                 }
             }
             Pseudo::Where(_) => {}
+            Pseudo::Nest { parent, times } => {
+                let (a, b, c) = parent.specificity;
+                spec.0 = spec.0.saturating_add(a.saturating_mul(*times));
+                spec.1 = spec.1.saturating_add(b.saturating_mul(*times));
+                spec.2 = spec.2.saturating_add(c.saturating_mul(*times));
+            }
             Pseudo::Nth { of: Some(sels), .. } => {
                 spec.1 += 1;
                 if let Some(max) = sels.iter().map(|s| s.specificity).max() {
@@ -5814,38 +8609,50 @@ fn compound_specificity(c: &Compound) -> (u32, u32, u32) {
     spec
 }
 
-/// 括弧の入れ子の深さが `MAX_SELECTOR_NESTING` を超えるか。
+/// 括弧の入れ子のいちばん深い所の深さ。
 /// 引用符は見ない：`parse_compound` が引数を切り出すときの数え方と同じにして、
 /// 再帰の深さが必ずこの値以下に収まるようにする。
-fn selector_nesting_exceeds_limit(s: &str) -> bool {
+fn paren_depth(s: &str) -> usize {
     let mut depth = 0usize;
+    let mut deepest = 0usize;
     for b in s.bytes() {
         match b {
             b'(' => {
                 depth += 1;
-                if depth > MAX_SELECTOR_NESTING {
-                    return true;
-                }
+                deepest = deepest.max(depth);
             }
             b')' => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    false
+    deepest
 }
 
-fn parse_selector_list(s: &str) -> Vec<Selector> {
+/// 括弧の入れ子が `MAX_SELECTOR_NESTING` を超えるか。
+fn selector_nesting_exceeds_limit(s: &str) -> bool {
+    let exceeds = paren_depth(s) > MAX_SELECTOR_NESTING;
+    if exceeds {
+        note_selector_past_limit();
+    }
+    exceeds
+}
+
+fn parse_selector_list(s: &str, nest: Option<&Arc<NestParent>>) -> Vec<Selector> {
     if selector_nesting_exceeds_limit(s) {
         return Vec::new();
     }
-    split_top_level(s, ',')
+    let parts = split_top_level(s, ',');
+    if parts.len() > MAX_SELECTORS_PER_RULE {
+        note_selector_past_limit();
+    }
+    parts
         .iter()
         .take(MAX_SELECTORS_PER_RULE)
-        .filter_map(|part| parse_selector(part.trim()))
+        .filter_map(|part| parse_selector(part.trim(), nest))
         .collect()
 }
 
-fn parse_selector(s: &str) -> Option<Selector> {
+fn parse_selector(s: &str, nest: Option<&Arc<NestParent>>) -> Option<Selector> {
     if s.is_empty() || selector_nesting_exceeds_limit(s) {
         return None;
     }
@@ -5890,7 +8697,12 @@ fn parse_selector(s: &str) -> Option<Selector> {
     if !cur.trim().is_empty() {
         tokens.push(cur.trim().to_string());
     }
-    let mut parts: Vec<(Option<Combinator>, Compound)> = Vec::new();
+    let compounds = tokens
+        .iter()
+        .filter(|token| !matches!(token.as_str(), ">" | "+" | "~"))
+        .count();
+    let mut parts: Vec<(Option<Combinator>, Compound)> =
+        Vec::with_capacity(compounds.min(MAX_SELECTOR_PARTS + 1));
     let mut specificity = (0u32, 0u32, 0u32);
     let mut pending: Option<Combinator> = None;
     for token in tokens {
@@ -5899,7 +8711,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
             "+" => pending = Some(Combinator::Adjacent),
             "~" => pending = Some(Combinator::Sibling),
             _ => {
-                let compound = parse_compound(&token)?;
+                let compound = parse_compound(&token, nest)?;
                 let cs = compound_specificity(&compound);
                 specificity.0 += cs.0;
                 specificity.1 += cs.1;
@@ -5911,6 +8723,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
                 };
                 parts.push((combinator, compound));
                 if parts.len() > MAX_SELECTOR_PARTS {
+                    note_selector_past_limit();
                     return None;
                 }
                 pending = None;
@@ -5920,6 +8733,7 @@ fn parse_selector(s: &str) -> Option<Selector> {
     if parts.is_empty() {
         None
     } else {
+        let parts = parts.into_boxed_slice();
         Some(Selector { parts, specificity })
     }
 }
@@ -5986,7 +8800,7 @@ fn parse_attr_selector(inner: &str) -> Option<AttrSelector> {
     })
 }
 
-fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
+fn parse_pseudo(name: &str, arg: Option<&str>, nest: Option<&Arc<NestParent>>) -> Option<Pseudo> {
     Some(match name {
         "first-child" => Pseudo::FirstChild,
         "last-child" => Pseudo::LastChild,
@@ -6001,15 +8815,17 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
                 b,
                 from_end: name.contains("last"),
                 of_type: name.contains("of-type"),
-                of: of.map(|o| parse_selector_list(&o)),
+                of: of.map(|o| parse_selector_list(&o, nest)),
             }
         }
         "empty" => Pseudo::Empty,
         "root" => Pseudo::Root,
         "link" | "any-link" => Pseudo::Link,
-        "not" => Pseudo::Not(parse_selector_list(arg?)),
-        "is" | "matches" | "-webkit-any" | "-moz-any" => Pseudo::Is(parse_selector_list(arg?)),
-        "where" => Pseudo::Where(parse_selector_list(arg?)),
+        "not" => Pseudo::Not(parse_selector_list(arg?, nest)),
+        "is" | "matches" | "-webkit-any" | "-moz-any" => {
+            Pseudo::Is(parse_selector_list(arg?, nest))
+        }
+        "where" => Pseudo::Where(parse_selector_list(arg?, nest)),
         "has" => {
             let mut rels = Vec::new();
             for part in split_top_level(arg?, ',') {
@@ -6023,7 +8839,7 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
                 } else {
                     (None, part)
                 };
-                if let Some(sel) = parse_selector(rest) {
+                if let Some(sel) = parse_selector(rest, nest) {
                     rels.push((comb, sel));
                 }
             }
@@ -6069,12 +8885,33 @@ const PSEUDO_ELEMENTS: &[&str] = &[
     "view-transition-new",
 ];
 
-fn parse_compound(s: &str) -> Option<Compound> {
+/// `&` を 1 つ足す。入れ子の中では親を指し、ほかでは `:scope` と同じ。
+fn push_nesting_selector(pseudos: &mut Vec<Pseudo>, nest: Option<&Arc<NestParent>>) {
+    let Some(nest) = nest else {
+        pseudos.push(Pseudo::Scope);
+        return;
+    };
+    // 同じ複合セレクタの 2 つ目からは数えるだけにして、親を何度も照らさない。
+    for pseudo in pseudos.iter_mut() {
+        if let Pseudo::Nest { times, .. } = pseudo {
+            *times = times.saturating_add(1);
+            return;
+        }
+    }
+    pseudos.push(Pseudo::Nest {
+        parent: Arc::clone(nest),
+        times: 1,
+    });
+}
+
+fn parse_compound(s: &str, nest: Option<&Arc<NestParent>>) -> Option<Compound> {
     let mut compound = Compound::default();
+    let mut classes: Vec<Box<str>> = Vec::new();
+    let mut rare = RareCompound::default();
     let mut rest = s;
     // Nesting selector `&` (also the @scope root reference).
     if let Some(stripped) = rest.strip_prefix('&') {
-        compound.pseudos.push(Pseudo::Scope);
+        push_nesting_selector(&mut rare.pseudos, nest);
         rest = stripped;
     }
     // Optional namespace prefix: `ns|tag`, `*|tag`, `|tag`.
@@ -6086,7 +8923,7 @@ fn parse_compound(s: &str) -> Option<Compound> {
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
         {
-            compound.namespace = Some(match before {
+            rare.namespace = Some(match before {
                 "" => NsSel::None,
                 "*" => NsSel::Any,
                 _ => NsSel::Prefix(before.to_ascii_lowercase()),
@@ -6099,8 +8936,11 @@ fn parse_compound(s: &str) -> Option<Compound> {
     } else if let Some((tag, tail)) = read_ident(rest) {
         // A leading ident is a type selector only when what
         // follows starts a new simple selector (or ends).
-        if tail.is_empty() || tail.starts_with(['.', '#', '[', ':']) {
-            compound.tag = Some(tag.to_ascii_lowercase());
+        if tail.is_empty()
+            || tail.starts_with(['.', '#', '[', ':'])
+            || (nest.is_some() && tail.starts_with('&'))
+        {
+            compound.tag = Some(tag.to_ascii_lowercase().into());
             rest = tail;
         }
     }
@@ -6109,17 +8949,21 @@ fn parse_compound(s: &str) -> Option<Compound> {
         match kind {
             '.' => {
                 let (name, tail) = read_ident(&rest[1..])?;
-                compound.classes.push(name);
+                // クラス 1 つが多いので初めはちょうどで確保し、2 つ目からは倍に伸ばす。
+                if classes.is_empty() {
+                    classes.reserve_exact(1);
+                }
+                classes.push(name.into());
                 rest = tail;
             }
             '#' => {
                 let (name, tail) = read_ident(&rest[1..])?;
-                compound.id = Some(name);
+                compound.id = Some(name.into());
                 rest = tail;
             }
             '[' => {
                 let end = rest.find(']')?;
-                compound.attrs.push(parse_attr_selector(&rest[1..end])?);
+                rare.attrs.push(parse_attr_selector(&rest[1..end])?);
                 rest = &rest[end + 1..];
             }
             ':' => {
@@ -6154,27 +8998,37 @@ fn parse_compound(s: &str) -> Option<Compound> {
                     (None, after)
                 };
                 if is_element
-                    || matches!(
-                        name.as_str(),
-                        "before" | "after" | "first-line" | "first-letter"
-                    )
+                    || matches!(&*name, "before" | "after" | "first-line" | "first-letter")
                 {
-                    if PSEUDO_ELEMENTS.contains(&name.as_str()) || is_element {
-                        compound.pseudo_element = Some(name);
+                    if PSEUDO_ELEMENTS.contains(&&*name) || is_element {
+                        rare.pseudo_element = Some(name);
                     } else {
                         return None;
                     }
                 } else {
-                    compound.pseudos.push(parse_pseudo(&name, arg.as_deref())?);
+                    rare.pseudos
+                        .push(parse_pseudo(&name, arg.as_deref(), nest)?);
                 }
                 rest = after;
             }
             '&' => {
-                compound.pseudos.push(Pseudo::Scope);
+                push_nesting_selector(&mut rare.pseudos, nest);
                 rest = &rest[1..];
             }
             _ => return None,
         }
+    }
+    compound.classes = classes.into_boxed_slice();
+    let RareCompound {
+        namespace,
+        attrs,
+        pseudos,
+        pseudo_element,
+    } = &mut rare;
+    if namespace.is_some() || pseudo_element.is_some() || !attrs.is_empty() || !pseudos.is_empty() {
+        attrs.shrink_to_fit();
+        pseudos.shrink_to_fit();
+        compound.rare = Some(Box::new(rare));
     }
     Some(compound)
 }
@@ -6199,11 +9053,17 @@ fn attr_value<'a>(elem: &'a ElemRef, name: &str) -> Option<&'a str> {
     match name {
         "class" => elem.class.as_deref(),
         "id" => elem.id.as_deref(),
-        "style" => elem.style(),
-        "href" => elem.href(),
+        // 属性の一覧に入る値と同じ長さで読む。
+        "style" => elem.style().map(attr_length),
+        "href" => elem.href().map(attr_length),
         "epub:type" => elem.epub_type(),
         _ => None,
     }
+}
+
+/// 属性の一覧に入る値の長さに切る。
+fn attr_length(value: &str) -> &str {
+    &value[..value.floor_char_boundary(crate::html::MAX_ATTR_VALUE_BYTES)]
 }
 
 fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: MatchCtx) -> bool {
@@ -6297,6 +9157,10 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
         Pseudo::Is(selectors) | Pseudo::Where(selectors) => selectors
             .iter()
             .any(|sel| selector_matches(sel, path, mctx)),
+        Pseudo::Nest { parent, .. } => parent
+            .selectors
+            .iter()
+            .any(|sel| selector_matches(sel, path, mctx)),
         Pseudo::Has(rels) => rels
             .iter()
             .any(|(comb, sel)| has_matches(comb, sel, elem, path, mctx)),
@@ -6307,7 +9171,7 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
             .rev()
             .find_map(|e| own_lang_attr(e))
             .is_some_and(|v| {
-                let v = v.to_ascii_lowercase();
+                let v = ascii_lower(v);
                 v == *lang || v.starts_with(&format!("{lang}-"))
             }),
         Pseudo::Dir(dir) => {
@@ -6510,6 +9374,30 @@ pub(crate) const MAX_MATCH_WORK_PER_CHAPTER: u64 = 50_000_000;
 /// 仕事量の残りがこの値なら、使い切った後に照合を 1 回以上断った（知らせを出す）。
 pub(crate) const MATCH_WORK_REFUSED: u64 = u64::MAX;
 
+/// 値を読む照合は、この長さごとに 1 回ぶんを足して数える。ふつうの `class` と属性の値は
+/// これより短く、数は変わらない。
+const MATCH_WORK_BYTES: usize = 64;
+
+/// 照合で読んだ値の長さを数える。上限を使い切っていたら `false`。
+fn charge_read_value(work: Option<&Cell<u64>>, len: usize) -> bool {
+    let Some(work) = work else {
+        return true;
+    };
+    if len < MATCH_WORK_BYTES {
+        return true;
+    }
+    match work.get() {
+        0 | MATCH_WORK_REFUSED => {
+            work.set(MATCH_WORK_REFUSED);
+            false
+        }
+        left => {
+            work.set(left.saturating_sub((len / MATCH_WORK_BYTES) as u64));
+            true
+        }
+    }
+}
+
 /// 照合 1 回ぶんの仕事を数える。上限を使い切っていたら `false`。
 fn charge_match_work(work: Option<&Cell<u64>>) -> bool {
     let Some(work) = work else {
@@ -6537,7 +9425,7 @@ fn compound_matches(
         return false;
     }
     // Namespace constraint on the type/universal selector.
-    let ns_ok = match &compound.namespace {
+    let ns_ok = match compound.namespace() {
         Some(NsSel::Any) => true,
         Some(NsSel::None) => elem.namespace().is_none(),
         Some(NsSel::Prefix(prefix)) => match mctx.resolve_prefix(prefix) {
@@ -6549,6 +9437,12 @@ fn compound_matches(
             // selectors to that namespace; a bare `*`/compound
             // without a type selector is unrestricted.
             Some(uri) if compound.tag.is_some() => elem.namespace() == Some(uri),
+            // 既定の規則の型は本の要素の名前なので、SVG と MathML の同じ名前には当てない。
+            // ほかの語彙（DTBook など）の要素には当てる。
+            _ if mctx.ua && compound.tag.is_some() => !matches!(
+                elem.namespace(),
+                Some("http://www.w3.org/2000/svg" | "http://www.w3.org/1998/Math/MathML")
+            ),
             _ => true,
         },
     };
@@ -6556,22 +9450,30 @@ fn compound_matches(
         return false;
     }
     if let Some(tag) = &compound.tag {
-        if elem.tag != *tag {
+        if *elem.tag != **tag {
             return false;
         }
     }
     if let Some(id) = &compound.id {
-        if elem.id.as_deref() != Some(id.as_str()) && attr_value(elem, "id") != Some(id.as_str()) {
+        if elem.id.as_deref() != Some(&**id) && attr_value(elem, "id") != Some(&**id) {
             return false;
         }
     }
-    if !compound.classes.iter().all(|c| elem.has_class(c)) {
-        return false;
+    if !compound.classes.is_empty() {
+        let len = elem.class.as_deref().map_or(0, str::len);
+        if !charge_read_value(mctx.work, len.saturating_mul(compound.classes.len()))
+            || !compound.classes.iter().all(|c| elem.has_class(c))
+        {
+            return false;
+        }
     }
-    for attr in &compound.attrs {
+    for attr in compound.attrs() {
         let Some(value) = attr_selector_value(elem, attr, mctx) else {
             return false;
         };
+        if !charge_read_value(mctx.work, value.len()) {
+            return false;
+        }
         if let Some((op, want, insensitive)) = &attr.op {
             let (value, want) = if *insensitive {
                 (value.to_ascii_lowercase(), want.to_ascii_lowercase())
@@ -6593,7 +9495,7 @@ fn compound_matches(
         }
     }
     compound
-        .pseudos
+        .pseudos()
         .iter()
         .all(|p| pseudo_matches(p, elem, path, mctx))
 }
@@ -6673,32 +9575,35 @@ fn selector_matches_first(
 }
 
 /// `sel` の主語が `<br>` になりえて、どれに当たるかが兄弟の並びで変わるか。
+/// 末尾の複合セレクタが、兄弟の並びで相手を選ぶか。
+fn br_by_order(sel: &Selector) -> bool {
+    sel.parts.last().is_some_and(|(comb, compound)| {
+        matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling))
+            || compound.pseudos().iter().any(|pseudo| match pseudo {
+                Pseudo::FirstChild
+                | Pseudo::LastChild
+                | Pseudo::OnlyChild
+                | Pseudo::FirstOfType
+                | Pseudo::LastOfType
+                | Pseudo::OnlyOfType
+                | Pseudo::Nth { .. }
+                | Pseudo::Has(_) => true,
+                Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
+                    sels.iter().any(br_by_order)
+                }
+                Pseudo::Nest { parent, .. } => parent.br_order,
+                _ => false,
+            })
+    })
+}
+
 fn br_depends_on_order(sel: &Selector) -> bool {
-    fn by_order(sel: &Selector) -> bool {
-        sel.parts.last().is_some_and(|(comb, compound)| {
-            matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling))
-                || compound.pseudos.iter().any(|pseudo| match pseudo {
-                    Pseudo::FirstChild
-                    | Pseudo::LastChild
-                    | Pseudo::OnlyChild
-                    | Pseudo::FirstOfType
-                    | Pseudo::LastOfType
-                    | Pseudo::OnlyOfType
-                    | Pseudo::Nth { .. }
-                    | Pseudo::Has(_) => true,
-                    Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
-                        sels.iter().any(by_order)
-                    }
-                    _ => false,
-                })
-        })
-    }
     sel.parts.last().is_some_and(|(_, compound)| {
         compound
             .tag
             .as_ref()
             .is_none_or(|tag| tag.eq_ignore_ascii_case("br"))
-    }) && by_order(sel)
+    }) && br_by_order(sel)
 }
 
 fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
@@ -6706,7 +9611,19 @@ fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
         if matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling)) {
             rel.prev_siblings = true;
         }
-        for pseudo in &compound.pseudos {
+        for pseudo in compound.pseudos() {
+            if matches!(
+                pseudo,
+                Pseudo::FirstChild
+                    | Pseudo::LastChild
+                    | Pseudo::OnlyChild
+                    | Pseudo::FirstOfType
+                    | Pseudo::LastOfType
+                    | Pseudo::OnlyOfType
+                    | Pseudo::Nth { .. }
+            ) {
+                rel.positional = true;
+            }
             match pseudo {
                 Pseudo::Nth { of: Some(sels), .. } => {
                     rel.prev_siblings = true;
@@ -6728,6 +9645,7 @@ fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
                         record_selector_relations(s, rel);
                     }
                 }
+                Pseudo::Nest { parent, .. } => rel.merge(parent.relations),
                 _ => {}
             }
         }
@@ -6736,14 +9654,11 @@ fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
 
 /// The pseudo-element a selector targets, if any (last compound).
 fn selector_pseudo_element(selector: &Selector) -> Option<&str> {
-    selector
-        .parts
-        .last()
-        .and_then(|(_, c)| c.pseudo_element.as_deref())
+    selector.parts.last().and_then(|(_, c)| c.pseudo_element())
 }
 
 fn parse_weight(v: &str, parent: u16) -> u16 {
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "normal" => 400,
         "bold" => 700,
         "bolder" => (parent + 300).min(900),
@@ -6912,7 +9827,7 @@ const NAMED_COLORS: &[(&str, [u8; 4])] = &[
 /// full named-colour set. `currentcolor` returns None (callers
 /// substitute the element colour).
 pub fn parse_color(v: &str) -> Option<[u8; 4]> {
-    let v = v.trim().to_ascii_lowercase();
+    let v = ascii_lower(v.trim());
     if v == "transparent" {
         return Some([0, 0, 0, 0]);
     }
@@ -6920,11 +9835,16 @@ pub fn parse_color(v: &str) -> Option<[u8; 4]> {
         return None;
     }
     if let Some(hex) = v.strip_prefix('#') {
-        let digits: Vec<u8> = hex
-            .chars()
-            .map(|c| c.to_digit(16).map(|d| d as u8))
-            .collect::<Option<Vec<_>>>()?;
-        return match digits.len() {
+        // 宣言の検査と当てる側の 2 回読むので、割り当てない。
+        let (mut digits, mut count) = ([0u8; 8], 0);
+        for c in hex.chars() {
+            let digit = c.to_digit(16)? as u8;
+            if let Some(slot) = digits.get_mut(count) {
+                *slot = digit;
+            }
+            count += 1;
+        }
+        return match count {
             3 => Some([digits[0] * 17, digits[1] * 17, digits[2] * 17, 255]),
             4 => Some([
                 digits[0] * 17,
@@ -7208,6 +10128,15 @@ fn parse_box_length(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) 
     parse_length_pct(v, em_base, ctx, pct_base)
 }
 
+/// ASCII の大文字を小文字にした値。大文字が無ければ、写さずに借りる。
+fn ascii_lower(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 /// Parse a CSS length to px. `em_base` is the reference for em
 /// (parent font size for `font-size`, own font size elsewhere);
 /// `%` resolves against the font size here (see
@@ -7221,6 +10150,10 @@ fn parse_length_pct(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) 
     if ctx.abs_scale != 1.0 {
         let plain = ResolveContext {
             abs_scale: 1.0,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
             ..*ctx
         };
         return parse_scaled_length(v, em_base, &plain, pct_base);
@@ -7228,10 +10161,150 @@ fn parse_length_pct(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) 
     parse_scaled_length(v, em_base, ctx, pct_base)
 }
 
+/// `line-height` の `normal` でない値を読む。長さと % は `em_base` の字で px にする。負の値と
+/// 読めない値は `None`。大きすぎる値は、字の大きさの 10 倍で頭打ちにする。
+fn parse_line_height(v: &str, em_base: f32, env: &DeclEnv<'_>) -> Option<LineHeight> {
+    const MAX_RATIO: f32 = 10.0;
+    if let Ok(n) = v.parse::<f32>() {
+        return (n.is_finite() && n >= 0.0).then(|| LineHeight::Number(n.min(MAX_RATIO)));
+    }
+    // `line-height` 自体の `lh` は、親の行の高さを指す。
+    let mut ctx = *env.ctx;
+    ctx.line_height = env.parent_lh * env.parent.font_size / em_base;
+    let mut px = parse_text_length(v, em_base, &ctx)?;
+    // 計算の結果が負になる `calc()` は、CSS では 0 に丸める。
+    if v.get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("calc("))
+    {
+        px = px.max(0.0);
+    }
+    (px >= 0.0).then(|| LineHeight::Px(px.min(em_base * MAX_RATIO)))
+}
+
 /// 字に付く長さ（`text-indent`・`letter-spacing`・`word-spacing`・`line-height` の長さ）を px にする。
 /// px・pt など絶対の長さと、単位の無い大きい数には `ctx.abs_scale` を掛ける。
 fn parse_text_length(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32> {
     parse_scaled_length(v, em_base, ctx, em_base)
+}
+
+/// `text-indent` の値。長さ 1 つと、順を問わない `hanging`・`each-line`。ほかの語や、長さが
+/// 0 個か 2 個以上なら読まない。
+fn parse_text_indent(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<(f32, EdgeRules)> {
+    let mut rules = EdgeRules::default();
+    let mut length = None;
+    for token in split_value_tokens(v) {
+        let rule = if token.eq_ignore_ascii_case("hanging") {
+            EdgeRules::INDENT_HANGING
+        } else if token.eq_ignore_ascii_case("each-line") {
+            EdgeRules::INDENT_EACH_LINE
+        } else {
+            if length.is_some() {
+                return None;
+            }
+            length = Some(match pure_percent(&token) {
+                Some(percent) => {
+                    rules.set(EdgeRules::INDENT_PERCENT, true);
+                    pack_indent(percent / 100.0, 0.0)
+                }
+                None => match parse_indent_calc(&token, em_base, ctx) {
+                    Some(packed) => {
+                        rules.set(EdgeRules::INDENT_PERCENT, true);
+                        packed
+                    }
+                    None => parse_text_length(&token, em_base, ctx)?,
+                },
+            });
+            continue;
+        };
+        if rules.has(rule) {
+            return None;
+        }
+        rules.set(rule, true);
+    }
+    Some((length?, rules))
+}
+
+/// 割合の字下げを、行の長さに対する割合と px の和として 1 つの `f32` に詰める（`ComputedStyle` を
+/// 大きくしない）。割合は 1 万分の 1 で ±327%、px は 1/4 で ±2047px に寄せる。指数部が全部 1 に
+/// ならないように詰めるので、NaN にならず、値どうしは等しく比べられる。
+fn pack_indent(share: f32, px: f32) -> f32 {
+    let share = (share * 1e4).round() as i16 as u16;
+    let px = ((px * 4.0).round().clamp(-8192.0, 8191.0) as i16 as u16) & 0x3fff;
+    f32::from_bits(u32::from(px) << 16 | u32::from(share))
+}
+
+/// [`pack_indent`] の割合と px。
+pub(crate) fn unpack_indent(packed: f32) -> (f32, f32) {
+    let bits = packed.to_bits();
+    let share = f32::from(bits as u16 as i16) * 1e-4;
+    // 14 ビットの符号を広げる。
+    let px = ((((bits >> 16) as u16) << 2) as i16) >> 2;
+    (share, f32::from(px) * 0.25)
+}
+
+/// `%` を含む `calc()` などの字下げを、割合と px の和にする。割合に比例しない値（`min()` などで
+/// 切り替わる物）は `None`。
+fn parse_indent_calc(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32> {
+    if !v.contains('%') {
+        return None;
+    }
+    let at = |base: f32| parse_scaled_length(v, em_base, ctx, base);
+    let (none, half, full) = (at(0.0)?, at(500.0)?, at(1000.0)?);
+    ((half * 2.0 - none - full).abs() < 0.01).then(|| pack_indent((full - none) * 1e-3, none))
+}
+
+/// `hanging-punctuation` の値: `none | [ first || [ force-end | allow-end ] || last ]`。
+/// 行末の 3 つの語は、どれも同じ行末のぶら下げにする。読めない語があれば読まない。
+fn parse_hanging_punctuation(v: &str) -> Option<EdgeRules> {
+    let mut rules = EdgeRules::default();
+    if v.trim().eq_ignore_ascii_case("none") {
+        return Some(rules);
+    }
+    let (mut first, mut end, mut last) = (false, false, false);
+    for token in v.split_ascii_whitespace() {
+        let seen = match &*ascii_lower(token) {
+            "first" => &mut first,
+            "force-end" | "allow-end" => &mut end,
+            "last" => &mut last,
+            _ => return None,
+        };
+        if std::mem::replace(seen, true) {
+            return None;
+        }
+    }
+    rules.set(EdgeRules::HANG_FIRST, first);
+    rules.set(EdgeRules::HANG_END, end || last);
+    (first || end || last).then_some(rules)
+}
+
+/// `hyphenate-limit-lines` の `no-limit`。
+pub(crate) const NO_HYPHEN_LIMIT: u8 = u8::MAX;
+
+/// `text-underline-offset` の `auto`。有限でない決まった値なので、`auto` どうしは等しい。
+pub(crate) const AUTO_UNDERLINE_OFFSET: f32 = f32::INFINITY;
+
+/// `text-underline-position` の値: `auto | [ from-font | under ] || [ left | right ]`。
+/// `from-font` は字体の線の位置を読まないので、`auto` と同じに扱う。読めない語があれば読まない。
+fn parse_underline_position(v: &str) -> Option<EdgeRules> {
+    let mut rules = EdgeRules::default();
+    if v.trim().eq_ignore_ascii_case("auto") {
+        return Some(rules);
+    }
+    let (mut line, mut side) = (false, false);
+    for token in v.split_ascii_whitespace() {
+        let (seen, rule) = match &*ascii_lower(token) {
+            "from-font" => (&mut line, 0),
+            "under" => (&mut line, EdgeRules::UNDER | EdgeRules::UNDER_SET),
+            "left" => (&mut side, EdgeRules::UNDER_LEFT),
+            "right" => (&mut side, EdgeRules::UNDER_SET),
+            _ => return None,
+        };
+        if std::mem::replace(seen, true) {
+            return None;
+        }
+        rules.set(rule, true);
+    }
+    (line || side).then_some(rules)
 }
 
 /// `font-size` のキーワード（`font` の一括指定の大きさにも書ける）。
@@ -7253,9 +10326,9 @@ fn is_font_size_keyword(v: &str) -> bool {
 
 /// `font-size` の値を px にする。`xx-small` から `xxx-large` は設定の字の大きさ（`medium`）に対する
 /// 割合で、親の大きさには掛けない。`larger`・`smaller` は親の 1.2 倍と 1/1.2 倍。
-fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f32> {
+pub(crate) fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f32> {
     let medium = ctx.root_font_size;
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "xx-small" => Some(medium * 3.0 / 5.0),
         "x-small" => Some(medium * 3.0 / 4.0),
         "small" => Some(medium * 8.0 / 9.0),
@@ -7270,12 +10343,15 @@ fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f3
     }
 }
 
+/// 読める長さの大きさの上限（px）。割合を後から解いた長さも、ここで切る。
+pub(crate) const MAX_LENGTH_PX: f32 = 100_000.0;
+
 fn parse_scaled_length(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) -> Option<f32> {
-    let v = v.trim().to_ascii_lowercase();
+    let v = ascii_lower(v.trim());
     let px = eval_length_expr(&v, em_base, ctx, pct_base, 0)?;
     // Reject inf/NaN and absurd magnitudes: layout arithmetic
     // must stay finite and page-bounded.
-    if px.is_finite() && px.abs() <= 100_000.0 {
+    if px.is_finite() && px.abs() <= MAX_LENGTH_PX {
         Some(px)
     } else {
         None
@@ -7320,16 +10396,17 @@ fn eval_length_expr(
     // Binary operators at top level (lowest precedence first).
     // A leading sign belongs to the first term.
     for ops in [['+', '-'], ['*', '/']] {
-        let bytes: Vec<char> = v.chars().collect();
         let mut level = 0i32;
         let mut split_at: Option<(usize, char)> = None;
-        for (i, &c) in bytes.iter().enumerate() {
+        let mut previous = None;
+        for (i, c) in v.char_indices() {
+            let before = previous.replace(c);
             match c {
                 '(' => level += 1,
                 ')' => level -= 1,
                 _ if level == 0 && i > 0 && ops.contains(&c) => {
                     // `1e-3` exponent sign is not an operator.
-                    if c == '-' && matches!(bytes[i - 1], 'e' | 'E') {
+                    if c == '-' && matches!(before, Some('e' | 'E')) {
                         continue;
                     }
                     split_at = Some((i, c));
@@ -7338,10 +10415,10 @@ fn eval_length_expr(
             }
         }
         if let Some((i, op)) = split_at {
-            let left: String = bytes[..i].iter().collect();
-            let right: String = bytes[i + 1..].iter().collect();
-            let l = eval_length_expr(&left, em_base, ctx, pct_base, depth + 1)?;
-            let r = eval_length_expr(&right, em_base, ctx, pct_base, depth + 1)?;
+            // 演算子は ASCII の 1 バイト。
+            let (left, right) = (&v[..i], &v[i + 1..]);
+            let l = eval_length_expr(left, em_base, ctx, pct_base, depth + 1)?;
+            let r = eval_length_expr(right, em_base, ctx, pct_base, depth + 1)?;
             return match op {
                 '+' => Some(l + r),
                 '-' => Some(l - r),
@@ -7406,7 +10483,10 @@ fn eval_length_expr(
         "vh" | "svh" | "lvh" | "dvh" => n / 100.0 * ctx.page_height,
         "vmin" | "svmin" | "lvmin" | "dvmin" => n / 100.0 * ctx.page_width.min(ctx.page_height),
         "vmax" | "svmax" | "lvmax" | "dvmax" => n / 100.0 * ctx.page_width.max(ctx.page_height),
+        // 行の向きと積む向きの単位は、回す要素でも回る前のページの大きさのままにする。
+        "vi" | "svi" | "lvi" | "dvi" if ctx.turned => n / 100.0 * ctx.page_height,
         "vi" | "svi" | "lvi" | "dvi" => n / 100.0 * ctx.page_width,
+        "vb" | "svb" | "lvb" | "dvb" if ctx.turned => n / 100.0 * ctx.page_width,
         "vb" | "svb" | "lvb" | "dvb" => n / 100.0 * ctx.page_height,
         // Font-relative units approximated from the font size
         // (exact metrics need the shaped font; ch/ex/cap are
@@ -7423,7 +10503,7 @@ fn eval_length_expr(
 }
 
 fn parse_justify(v: &str) -> JustifyContent {
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "flex-end" | "end" | "right" => JustifyContent::End,
         "center" => JustifyContent::Center,
         "space-between" => JustifyContent::SpaceBetween,
@@ -7434,7 +10514,7 @@ fn parse_justify(v: &str) -> JustifyContent {
 }
 
 fn parse_align(v: &str) -> AlignItems {
-    match v.trim().to_ascii_lowercase().as_str() {
+    match &*ascii_lower(v.trim()) {
         "flex-start" | "start" | "self-start" => AlignItems::Start,
         "flex-end" | "end" | "self-end" => AlignItems::End,
         "center" => AlignItems::Center,
@@ -7445,7 +10525,7 @@ fn parse_align(v: &str) -> AlignItems {
 
 /// `grid-column: span 2` / `1 / span 2` / `1 / 3` -> span count.
 fn parse_span(v: &str) -> Option<usize> {
-    let lower = v.to_ascii_lowercase();
+    let lower = ascii_lower(v);
     if let Some(pos) = lower.find("span") {
         let n: usize = lower[pos + 4..].split_whitespace().next()?.parse().ok()?;
         return Some(n.clamp(1, 64));
@@ -7466,7 +10546,7 @@ fn parse_span(v: &str) -> Option<usize> {
 /// fr side). Track count is capped.
 fn parse_tracks(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TrackSize> {
     fn one(token: &str, em: f32, ctx: &ResolveContext) -> Option<TrackSize> {
-        let t = token.trim().to_ascii_lowercase();
+        let t = ascii_lower(token.trim());
         if t == "auto" || t == "min-content" || t == "max-content" {
             return Some(TrackSize::Auto);
         }
@@ -7519,7 +10599,7 @@ fn parse_tracks(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TrackSize> {
     }
     let mut tracks = Vec::new();
     for token in tokens {
-        let lower = token.to_ascii_lowercase();
+        let lower = ascii_lower(&token);
         if let Some(inner) = lower
             .strip_prefix("repeat(")
             .and_then(|s| s.strip_suffix(')'))
@@ -7543,6 +10623,12 @@ fn parse_tracks(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TrackSize> {
     }
     tracks.truncate(64);
     tracks
+}
+
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで [`StyleSheet::parse`] を呼んだ回数。
+    pub(crate) static SHEET_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Evaluate a media query list against the page box. Supported:
@@ -7578,12 +10664,21 @@ pub(crate) fn eval_media_in(
             abs_scale: 1.0,
             color_scheme,
             match_work: None,
+            media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
         },
     )
 }
 
 fn eval_media(query: &str, ctx: &ResolveContext) -> bool {
-    let q = query.trim().to_ascii_lowercase();
+    eval_lowercase_media(&query.trim().to_ascii_lowercase(), ctx)
+}
+
+/// [`eval_media`] の、小文字にして前後の空白を外した問い合わせの形。
+fn eval_lowercase_media(q: &str, ctx: &ResolveContext) -> bool {
     if q.is_empty() {
         return true;
     }
@@ -7763,6 +10858,164 @@ fn eval_media_feature(feature: &str, ctx: &ResolveContext) -> bool {
 /// triangle/sesame`, a quoted string, or `none`. Returns the
 /// mark (None for `none`) and the unconsumed tail (for the
 /// shorthand's colour part).
+/// `list-style-type` の名前。決まった名前は大文字小文字を区別せず小文字にし、
+/// `@counter-style` の名前は書いたまま持つ。
+fn marker_type_name(name: &str) -> String {
+    const BUILT_IN: [&str; 21] = [
+        "none",
+        "disc",
+        "circle",
+        "square",
+        "decimal",
+        "decimal-leading-zero",
+        "lower-alpha",
+        "lower-latin",
+        "upper-alpha",
+        "upper-latin",
+        "lower-roman",
+        "upper-roman",
+        "hiragana",
+        "hiragana-iroha",
+        "katakana",
+        "katakana-iroha",
+        "cjk-decimal",
+        "cjk-ideographic",
+        "inherit",
+        "initial",
+        "unset",
+    ];
+    let lower = ascii_lower(name);
+    if BUILT_IN.contains(&&*lower) {
+        lower.into_owned()
+    } else {
+        name.to_string()
+    }
+}
+
+/// `border-image-slice` の初期値（各辺の 3 分の 1）。
+/// `border-image-width`・`border-image-outset` の 1 辺。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BorderImageSide {
+    /// 枠の幅の何倍か。
+    Widths(f32),
+    /// px。
+    Px(f32),
+    /// 枠を置く箱の幅か高さに対する割合（`50%` なら 50）。幅だけ。
+    Percent(f32),
+    /// 画像の切り幅のまま。幅だけ。
+    Auto,
+}
+
+/// 枠の画像を置く所。辺は上・右・下・左の順で、書かない欄は `None`。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct BorderImageBox {
+    pub(crate) width: Option<[BorderImageSide; 4]>,
+    pub(crate) outset: Option<[BorderImageSide; 4]>,
+}
+
+/// 1〜4 個の値を 4 辺にする。読めない値か負の値があれば `None`。`%` と `auto` は幅だけが持つ。
+fn parse_border_image_sides(
+    tokens: &[String],
+    em: f32,
+    ctx: &ResolveContext,
+    width: bool,
+) -> Option<[BorderImageSide; 4]> {
+    let side = |t: &String| {
+        let number = |n: &str| n.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        if let Some(n) = number(t) {
+            Some(BorderImageSide::Widths(n))
+        } else if width && t == "auto" {
+            Some(BorderImageSide::Auto)
+        } else if let Some(pct) = t.strip_suffix('%') {
+            number(pct).filter(|_| width).map(BorderImageSide::Percent)
+        } else {
+            parse_length(t, em, ctx)
+                .filter(|px| px.is_finite() && *px >= 0.0)
+                .map(BorderImageSide::Px)
+        }
+    };
+    let sides = tokens.iter().map(side).collect::<Option<Vec<_>>>()?;
+    four_sides(&sides)
+}
+
+/// 1〜4 個の値を、上・右・下・左に配る。
+fn four_sides<T: Copy>(values: &[T]) -> Option<[T; 4]> {
+    Some(match *values {
+        [a] => [a; 4],
+        [a, b] => [a, b, a, b],
+        [a, b, c] => [a, b, c, b],
+        [a, b, c, d] => [a, b, c, d],
+        _ => return None,
+    })
+}
+
+/// `border-image-slice` の 1 辺の切り幅。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BorderImageSlice {
+    /// 画像の幅か高さに対する割合（`30%` なら 0.3）。
+    Fraction(f32),
+    /// 画像の画素（単位の無い数）。
+    Pixels(f32),
+}
+
+impl BorderImageSlice {
+    fn parse(token: &str) -> Option<Self> {
+        let number = |n: &str| n.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        match token.strip_suffix('%') {
+            Some(pct) => number(pct).map(|n| Self::Fraction((n / 100.0).min(1.0))),
+            None => number(token).map(Self::Pixels),
+        }
+    }
+
+    /// 長さが `side` 画素の辺に対する割合。
+    pub(crate) fn fraction(self, side: f32) -> f32 {
+        match self {
+            Self::Fraction(f) => f,
+            Self::Pixels(px) => (px / side.max(1.0)).min(1.0),
+        }
+    }
+}
+
+const INITIAL_BORDER_IMAGE_SLICE: [BorderImageSlice; 4] = [BorderImageSlice::Fraction(0.333); 4];
+
+/// `font-stretch` の名前の値（%）。
+fn font_stretch_keyword(v: &str) -> Option<f32> {
+    Some(match v {
+        "ultra-condensed" => 50.0,
+        "extra-condensed" => 62.5,
+        "condensed" => 75.0,
+        "semi-condensed" => 87.5,
+        "normal" => 100.0,
+        "semi-expanded" => 112.5,
+        "expanded" => 125.0,
+        "extra-expanded" => 150.0,
+        "ultra-expanded" => 200.0,
+        _ => return None,
+    })
+}
+
+/// `/` を 1 つの語にする（括弧と引用符の中は、そのまま）。
+fn spaced_slashes(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    let (mut depth, mut quote) = (0usize, None);
+    for c in v.chars() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, '/') if depth == 0 => {
+                out.push_str(" / ");
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn parse_emphasis_style(v: &str) -> Option<(Option<String>, String)> {
     let v = v.trim();
     if v.eq_ignore_ascii_case("none") {
@@ -7780,7 +11033,7 @@ fn parse_emphasis_style(v: &str) -> Option<(Option<String>, String)> {
     let mut shape = None;
     let mut tail = Vec::new();
     for token in v.split_whitespace() {
-        match token.to_ascii_lowercase().as_str() {
+        match &*ascii_lower(token) {
             "filled" => filled = true,
             "open" => filled = false,
             "dot" | "circle" | "double-circle" | "triangle" | "sesame" => {
@@ -7851,7 +11104,7 @@ fn substitute_env(value: &str) -> String {
 }
 
 fn eval_supports(query: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
+    let q = ascii_lower(query.trim());
     // Tokenise into terms joined by and/or/not at top level.
     fn eval_expr(q: &str) -> bool {
         let q = q.trim();
@@ -7893,7 +11146,7 @@ fn eval_supports(query: &str) -> bool {
             .strip_prefix("selector(")
             .and_then(|s| s.strip_suffix(')'))
         {
-            return parse_selector(sel.trim()).is_some();
+            return parse_selector(sel.trim(), None).is_some();
         }
         if let Some(fmt) = inner
             .strip_prefix("font-format(")
@@ -7935,6 +11188,15 @@ fn eval_supports(query: &str) -> bool {
                     | "inline-grid"
                     | "none"
                     | "table"
+                    | "inline-table"
+                    | "table-row-group"
+                    | "table-header-group"
+                    | "table-footer-group"
+                    | "table-row"
+                    | "table-cell"
+                    | "table-column-group"
+                    | "table-column"
+                    | "table-caption"
                     | "list-item"
             ),
             "writing-mode" => matches!(
@@ -7978,6 +11240,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "tab-size",
     "text-spacing-trim",
     "text-autospace",
+    "ruby-merge",
     "ruby-overhang",
     "initial-letter",
     "column-span",
@@ -7985,6 +11248,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "column-rule-style",
     "hyphenate-character",
     "hyphenate-limit-chars",
+    "hyphenate-limit-lines",
     "text-wrap",
     "inline-size",
     "block-size",
@@ -8036,6 +11300,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "columns",
     "display",
     "visibility",
+    "content-visibility",
     "opacity",
     "text-transform",
     "white-space",
@@ -8059,6 +11324,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "writing-mode",
     "text-orientation",
     "image-orientation",
+    "image-rendering",
     "flex-direction",
     "flex-wrap",
     "flex-flow",
@@ -8096,24 +11362,37 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "scale",
     "box-shadow",
     "text-shadow",
+    "text-fill-color",
+    "text-stroke",
+    "text-stroke-width",
+    "text-stroke-color",
+    "paint-order",
     "background-image",
     "background-size",
     "background-position",
     "background-repeat",
+    "background-clip",
+    "-webkit-background-clip",
+    "background-origin",
+    "background-attachment",
     "outline",
     "outline-width",
     "outline-color",
     "outline-style",
     "outline-offset",
     "border-image",
+    "border-image-width",
+    "border-image-outset",
     "filter",
     "backdrop-filter",
     "mix-blend-mode",
     "background-blend-mode",
     "isolation",
+    "box-decoration-break",
     "clip-path",
     "mask",
     "mask-image",
+    "mask-mode",
     "padding-top",
     "padding-right",
     "padding-bottom",
@@ -8173,10 +11452,14 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "list-style-image",
     "ruby-align",
     "text-underline-offset",
+    "font-size-adjust",
+    "text-underline-position",
     "accent-color",
     "caret-color",
     "font",
     "all",
+    "inset-block",
+    "inset-inline",
     "inset-block-start",
     "inset-block-end",
     "inset-inline-start",
@@ -8337,7 +11620,7 @@ fn page_specificity(selector: Option<&str>, page: &PageContext<'_>) -> Option<(u
         let mut matches = name.is_empty() || page.name == Some(name);
         let mut specificity = (u8::from(!name.is_empty()), 0u8, 0u8);
         for pseudo in pieces {
-            let (hit, first_like) = match pseudo.to_ascii_lowercase().as_str() {
+            let (hit, first_like) = match &*ascii_lower(pseudo) {
                 "first" => (page.first, true),
                 // 空きページは区間の規則のままにするので、当たらない。
                 "blank" => (false, true),
@@ -8381,7 +11664,7 @@ fn parse_page_rule(selector: Option<String>, body: &str) -> PageRule {
         };
         decl_text.push_str(decls_part);
         if let Some(name) = box_name.strip_prefix('@') {
-            for (k, v, _) in parse_decls(&inner) {
+            for (k, v, _) in parse_decls(inner) {
                 if k == "content" && rule.margin_boxes.len() < 16 {
                     rule.margin_boxes.push((name.to_string(), v));
                 }
@@ -8429,10 +11712,59 @@ fn parse_page_rule(selector: Option<String>, body: &str) -> PageRule {
     rule
 }
 
+/// `margin` の値。`auto` は、長さとしては 0。
+fn parse_length_or_auto(v: &str, em: f32, ctx: &ResolveContext) -> Option<f32> {
+    if v.eq_ignore_ascii_case("auto") {
+        Some(0.0)
+    } else {
+        parse_length(v, em, ctx)
+    }
+}
+
+/// `%` で書いていない辺の `margin_pct`（値の型を小さくするための印）。
+pub(crate) const NOT_PERCENT: f32 = f32::NEG_INFINITY;
+
 /// `10%` のように、`%` だけの長さの値（単位が `%` の 1 つの数）。
 fn pure_percent(v: &str) -> Option<f32> {
     let n: f32 = v.trim().strip_suffix('%')?.trim().parse().ok()?;
     n.is_finite().then_some(n)
+}
+
+/// `%` だけの値の 100 倍。ほかは 0。655.35% で切る。
+fn percent_100(v: &str) -> u16 {
+    // `as` は範囲に収める。
+    pure_percent(v).map_or(0, |p| (p * 100.0).round() as u16)
+}
+
+/// [`ComputedStyle::size_pct`] の `0%`。
+pub(crate) const ZERO_PERCENT: u16 = u16::MAX;
+
+/// 大きさの宣言の `%` を控える。
+fn note_size_spec(style: &mut ComputedStyle, prop: &str, v: &str) {
+    let vertical = is_vertical_mode(style.writing_mode);
+    let at = |inline: bool| usize::from(inline == vertical);
+    let slot = match prop {
+        "width" => 0,
+        "height" => 1,
+        "max-width" => 2,
+        "max-height" => 3,
+        "inline-size" => at(true),
+        "block-size" => at(false),
+        "max-inline-size" => 2 + at(true),
+        "max-block-size" => 2 + at(false),
+        "min-width" => 4,
+        "min-height" => 5,
+        "min-inline-size" => 4 + at(true),
+        "min-block-size" => 4 + at(false),
+        _ => return,
+    };
+    // 655.35% より大きい値は、そこで切る（`as` は範囲に収める）。
+    style.size_pct[slot] = match pure_percent(v) {
+        // 0 は指定なしの印なので、`0%` は別の値で控える。
+        Some(0.0) => ZERO_PERCENT,
+        Some(p) => ((p * 100.0).round() as u16).min(ZERO_PERCENT - 1),
+        None => 0,
+    };
 }
 
 /// `margin` の宣言を、辺ごとの「書かれたか」と「`%` の値」に控える。`margin_*` の px は、`%` を
@@ -8440,18 +11772,18 @@ fn pure_percent(v: &str) -> Option<f32> {
 /// （`margin`・`margin-block` など）と同じ並べ方にする。
 fn note_margin_spec(style: &mut ComputedStyle, prop: &str, v: &str, em: f32, ctx: &ResolveContext) {
     // （辺の番号の並び, 値）。辺は上 0・右 1・下 2・左 3。
+    let auto = |token: &str| token.eq_ignore_ascii_case("auto");
+    let readable = |token: &str| auto(token) || parse_length(token, em, ctx).is_some();
     let mut put = |sides: &[usize], token: &str| {
         for &i in sides {
+            style.margin_auto = (style.margin_auto & !(1 << i)) | (u8::from(auto(token)) << i);
             style.margin_set[i] = true;
-            style.margin_pct[i] = pure_percent(token);
+            style.margin_pct[i] = pure_percent(token).unwrap_or(NOT_PERCENT);
         }
     };
     match prop {
         "margin" => {
-            let tokens: Vec<&str> = v
-                .split_whitespace()
-                .filter(|t| parse_length(t, em, ctx).is_some())
-                .collect();
+            let tokens: Vec<&str> = v.split_whitespace().filter(|t| readable(t)).collect();
             match tokens.len() {
                 1 => put(&[0, 1, 2, 3], tokens[0]),
                 2 => {
@@ -8472,29 +11804,14 @@ fn note_margin_spec(style: &mut ComputedStyle, prop: &str, v: &str, em: f32, ctx
                 _ => {}
             }
         }
-        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "margin-block-start"
-        | "margin-block-end"
-            if parse_length(v, em, ctx).is_some() =>
-        {
-            let sides: &[usize] = match prop {
-                "margin-top" => &[0],
-                "margin-right" => &[1],
-                "margin-bottom" => &[2],
-                "margin-left" => &[3],
-                "margin-block-start" => &[0, 1],
-                _ => &[2, 3],
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" if readable(v) => {
+            let side = match prop {
+                "margin-top" => 0,
+                "margin-right" => 1,
+                "margin-bottom" => 2,
+                _ => 3,
             };
-            put(sides, v);
-        }
-        "margin-block" => {
-            let tokens: Vec<String> = split_value_tokens(v)
-                .into_iter()
-                .filter(|t| parse_length(t, em, ctx).is_some())
-                .collect();
-            if let Some(first) = tokens.first() {
-                put(&[0, 1], first);
-                put(&[2, 3], tokens.get(1).unwrap_or(first));
-            }
+            put(&[side], v);
         }
         _ => {}
     }
@@ -8540,7 +11857,7 @@ fn split_value_tokens(v: &str) -> Vec<String> {
 
 /// Parse an angle to degrees (deg/grad/rad/turn, bare = deg).
 fn parse_angle(v: &str) -> Option<f32> {
-    let v = v.trim().to_ascii_lowercase();
+    let v = ascii_lower(v.trim());
     for (unit, factor) in [
         ("deg", 1.0f32),
         ("grad", 0.9),
@@ -8561,6 +11878,7 @@ fn parse_percent_or_number(v: &str) -> Option<f32> {
     } else {
         v.parse::<f32>().ok()
     }
+    .filter(|n| n.is_finite())
 }
 
 /// Format a counter value under a `@counter-style` (or a
@@ -8673,6 +11991,9 @@ pub fn format_counter(style: &CounterStyle, value: i64) -> String {
     }
 }
 
+/// 1 つの宣言で当てる counter の数の上限。
+pub(crate) const MAX_COUNTERS_PER_DECLARATION: usize = 64;
+
 /// Parse `counter-reset` / `counter-increment` / `counter-set`
 /// value: `name [integer] ...` or `none`.
 fn parse_counter_list(v: &str, default: i32) -> Vec<(String, i32)> {
@@ -8683,7 +12004,8 @@ fn parse_counter_list(v: &str, default: i32) -> Vec<(String, i32)> {
     let tokens = split_value_tokens(v);
     let mut out = Vec::new();
     let mut i = 0;
-    while i < tokens.len() && out.len() < 64 {
+    // 1 つ多く読んで、切ったことが分かるようにする（`apply_counters` が知らせる）。
+    while i < tokens.len() && out.len() <= MAX_COUNTERS_PER_DECLARATION {
         let name = tokens[i].clone();
         i += 1;
         let value = if i < tokens.len() {
@@ -8734,7 +12056,7 @@ fn parse_feature_settings(v: &str) -> Vec<(String, u32)> {
             }
             let value = tokens
                 .get(1)
-                .map(|t| match t.to_ascii_lowercase().as_str() {
+                .map(|t| match &*ascii_lower(t) {
                     "on" => 1,
                     "off" => 0,
                     other => other.parse().unwrap_or(1),
@@ -8759,7 +12081,7 @@ fn parse_shadows(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Ve
             let mut color = current;
             let mut inset = false;
             for token in split_value_tokens(part.trim()) {
-                let t = token.to_ascii_lowercase();
+                let t = ascii_lower(&token);
                 if t == "inset" {
                     inset = true;
                 } else if let Some(px) = parse_length(&t, em, ctx) {
@@ -8797,9 +12119,25 @@ fn parse_shadows(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Ve
         .collect()
 }
 
+/// 1 つのグラデーションの色の止まりの上限。手で書くグラデーションはまず超えない。
+pub(crate) const MAX_GRADIENT_STOPS: usize = 1024;
+
 /// Parse a gradient function value, when the value contains one.
 fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
-    let lower = v.to_ascii_lowercase();
+    // 勾配の無い値（`url()` など）では、`image-set()` を探す手間を足さない。
+    let found = parse_layer_gradient(v, em, ctx)?;
+    if !ascii_lower(v).contains("image-set(") {
+        return Some(found);
+    }
+    // `image-set()` の中の勾配は候補なので、その層では描かない。
+    split_top_level(v, ',')
+        .iter()
+        .filter(|layer| !image_set::holds_gradient(layer))
+        .find_map(|layer| parse_layer_gradient(layer.trim_start(), em, ctx))
+}
+
+fn parse_layer_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
+    let lower = ascii_lower(v);
     let (kind_name, start) = [
         "repeating-linear-gradient(",
         "repeating-radial-gradient(",
@@ -8844,10 +12182,11 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
             from_deg: 0.0,
         }
     };
+    let mut center_px = (0.0, 0.0);
     let mut stops: Vec<(Option<f32>, [u8; 4])> = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let part = part.trim();
-        let part_lower = part.to_ascii_lowercase();
+        let part_lower = ascii_lower(part);
         if index == 0 {
             // Direction / shape preamble.
             let mut consumed = false;
@@ -8874,7 +12213,9 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
                     from_deg = parse_angle(angle_token).unwrap_or(0.0);
                 }
                 if let Some(at_pos) = part_lower.find(" at ") {
-                    center = parse_position(&part_lower[at_pos + 4..]);
+                    let at = parse_position(&part_lower[at_pos + 4..], em, ctx, true)?;
+                    center = (at.fx, at.fy);
+                    center_px = (at.px, at.py);
                 }
                 kind = if kind_name.contains("conic") {
                     GradientKind::Conic {
@@ -8971,7 +12312,7 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
     }
     // Positions are non-decreasing.
     let mut last = f32::MIN;
-    let stops: Vec<(f32, Color)> = stops
+    let mut stops: Vec<(f32, Color)> = stops
         .into_iter()
         .map(|(pos, color)| {
             let pos = pos.unwrap_or(0.0).max(last);
@@ -8979,47 +12320,186 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
             (pos, Color::from(color))
         })
         .collect();
+    // 上限を超えた分は、終わりの色を残して間を切る。間引くと絵が変わらないとは言えないので、切って
+    // 知らせる。
+    let cut = stops.len() > MAX_GRADIENT_STOPS;
+    if cut {
+        let end = stops[stops.len() - 1];
+        stops.truncate(MAX_GRADIENT_STOPS - 1);
+        stops.push(end);
+    }
     Some(Gradient {
         kind,
         stops,
         repeating,
+        cut,
+        center_px,
     })
 }
 
-/// Parse a position (`left top`, `25% 75%`, `center`, ...) into
-/// box fractions.
-fn parse_position(v: &str) -> (f32, f32) {
-    let mut x: Option<f32> = None;
-    let mut y: Option<f32> = None;
-    for token in v.split_whitespace() {
-        match token.to_ascii_lowercase().as_str() {
-            "left" => x = Some(0.0),
-            "right" => x = Some(1.0),
-            "top" => y = Some(0.0),
-            "bottom" => y = Some(1.0),
-            "center" => {
-                if x.is_none() {
-                    x = Some(0.5);
-                } else if y.is_none() {
-                    y = Some(0.5);
-                }
-            }
-            other => {
-                if let Some(pct) = other.strip_suffix('%') {
-                    if let Ok(n) = pct.parse::<f32>() {
-                        if x.is_none() {
-                            x = Some(n / 100.0);
-                        } else if y.is_none() {
-                            y = Some(n / 100.0);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (x.unwrap_or(0.5), y.unwrap_or(0.5))
+/// CSS の位置の値（`background-position` など）。横と縦を、残りの長さに対する割合と、
+/// それに足す長さ（px）で持つ。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BoxPosition {
+    pub(crate) fx: f32,
+    pub(crate) fy: f32,
+    pub(crate) px: f32,
+    pub(crate) py: f32,
 }
 
+impl BoxPosition {
+    pub(crate) const CENTER: Self = Self::fractions(0.5, 0.5);
+    pub(crate) const TOP_LEFT: Self = Self::fractions(0.0, 0.0);
+
+    const fn fractions(fx: f32, fy: f32) -> Self {
+        Self {
+            fx,
+            fy,
+            px: 0.0,
+            py: 0.0,
+        }
+    }
+}
+
+/// 位置の値の字句。`Value` は（割合, 長さ）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PositionToken {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+    Value(f32, f32),
+}
+
+fn position_token(t: &str, em: f32, ctx: &ResolveContext) -> Option<PositionToken> {
+    Some(match t {
+        "left" => PositionToken::Left,
+        "right" => PositionToken::Right,
+        "top" => PositionToken::Top,
+        "bottom" => PositionToken::Bottom,
+        "center" => PositionToken::Center,
+        _ => {
+            // 単位の無い数は 0 だけ。割合の混ざる `min()` などは、一次式にならないので読まない。
+            if t.parse::<f32>().is_ok_and(|n| n != 0.0)
+                || (t.contains('%') && ["min(", "max(", "clamp("].iter().any(|f| t.contains(f)))
+            {
+                return None;
+            }
+            // 式は割合の一次式なので、基準を 0 と 100 にした値から、長さと割合を分ける。
+            let px = parse_length_pct(t, em, ctx, 0.0)?;
+            let at_hundred = parse_length_pct(t, em, ctx, 100.0)?;
+            PositionToken::Value((at_hundred - px) / 100.0, px)
+        }
+    })
+}
+
+/// `<position>` を読む。`edge_offsets` は「right 10px bottom 20px」の形（3 つか 4 つの値）も
+/// 読むか。読めない値は `None`（呼んだ側は宣言ごと捨てる）。
+fn parse_position(
+    v: &str,
+    em: f32,
+    ctx: &ResolveContext,
+    edge_offsets: bool,
+) -> Option<BoxPosition> {
+    use PositionToken::{Bottom, Center, Left, Right, Top, Value};
+    let tokens = split_value_tokens(&ascii_lower(v.trim()))
+        .iter()
+        .map(|t| position_token(t, em, ctx))
+        .collect::<Option<Vec<_>>>()?;
+    let center = (0.5, 0.0);
+    let horizontal = |t| match t {
+        Left => Some((0.0, 0.0)),
+        Right => Some((1.0, 0.0)),
+        Center => Some(center),
+        Value(f, px) => Some((f, px)),
+        Top | Bottom => None,
+    };
+    let vertical = |t| match t {
+        Top => Some((0.0, 0.0)),
+        Bottom => Some((1.0, 0.0)),
+        Center => Some(center),
+        Value(f, px) => Some((f, px)),
+        Left | Right => None,
+    };
+    let (x, y) = match tokens[..] {
+        [one @ (Top | Bottom)] => (center, vertical(one)?),
+        [one] => (horizontal(one)?, center),
+        [a, b] => {
+            // キーワードだけなら、「top left」のように縦を先に書ける。
+            let swapped = matches!(
+                (a, b),
+                (Top | Bottom, Left | Right | Center) | (Center, Left | Right)
+            );
+            let (a, b) = if swapped { (b, a) } else { (a, b) };
+            (horizontal(a)?, vertical(b)?)
+        }
+        [_, _, _] | [_, _, _, _] if edge_offsets => {
+            // キーワードと、その辺からの距離の組を 2 つ。
+            let mut groups: Vec<(PositionToken, Option<(f32, f32)>)> = Vec::new();
+            for token in tokens {
+                if let Value(f, px) = token {
+                    let last = groups.last_mut()?;
+                    if last.1.is_some() || last.0 == Center {
+                        return None;
+                    }
+                    last.1 = Some((f, px));
+                } else {
+                    groups.push((token, None));
+                }
+            }
+            let [a, b] = groups[..] else {
+                return None;
+            };
+            let swapped = matches!(a.0, Top | Bottom) || matches!(b.0, Left | Right);
+            let (h, v) = if swapped { (b, a) } else { (a, b) };
+            let from_edge = |(edge, offset): (PositionToken, Option<(f32, f32)>), near, far| {
+                let (f, px) = offset.unwrap_or_default();
+                if edge == near {
+                    Some((f, px))
+                } else if edge == far {
+                    Some((1.0 - f, -px))
+                } else {
+                    (edge == Center).then_some(center)
+                }
+            };
+            (from_edge(h, Left, Right)?, from_edge(v, Top, Bottom)?)
+        }
+        _ => return None,
+    };
+    Some(BoxPosition {
+        fx: x.0,
+        fy: y.0,
+        px: x.1,
+        py: y.1,
+    })
+}
+
+/// `transform-origin` を (横の割合, 縦の割合, 横の長さ, 縦の長さ) にする。3 つ目の値（z の長さ）は
+/// 読み飛ばす。
+fn parse_transform_origin(v: &str, em: f32, ctx: &ResolveContext) -> Option<(f32, f32, f32, f32)> {
+    let mut tokens = split_value_tokens(v.trim());
+    if tokens.len() == 3 {
+        let z = tokens.pop()?;
+        if z.contains('%') {
+            return None;
+        }
+        parse_length(&z, em, ctx)?;
+    }
+    let p = parse_position(&tokens.join(" "), em, ctx, false)?;
+    Some((p.fx, p.fy, p.px, p.py))
+}
+
+/// 中心の位置の 1 方向を、切り抜きの座標にする。割合と長さの両方があるときは、座標は割合で持ち、
+/// 長さを 2 つ目に返す。
+fn clip_center(fraction: f32, px: f32) -> (ClipCoord, f32) {
+    let coord = |value, percent| ClipCoord { value, percent };
+    if fraction == 0.0 && px != 0.0 {
+        (coord(px, false), 0.0)
+    } else {
+        (coord(fraction * 100.0, true), px)
+    }
+}
 /// Parse a `transform` function list.
 fn parse_transform(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TransformFn> {
     if v.trim().eq_ignore_ascii_case("none") {
@@ -9212,9 +12692,43 @@ fn parse_filter(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Vec
     out
 }
 
+/// 値の 1 枚目（コンマの前）の、括弧と引用符の外の語。
+fn first_layer_words(v: &str) -> impl Iterator<Item = &str> {
+    let (mut depth, mut quote) = (0usize, None);
+    let mut start = 0;
+    let mut words = Vec::new();
+    for (i, c) in v.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                words.push(&v[start..i]);
+                start = v.len();
+                break;
+            }
+            (None, c) if depth == 0 && c.is_ascii_whitespace() => {
+                words.push(&v[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    words.push(&v[start..]);
+    words.into_iter().filter(|w| !w.is_empty())
+}
+
 /// Parse `clip-path` basic shapes.
-fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
-    let v = v.trim().to_ascii_lowercase();
+fn parse_clip_path(
+    v: &str,
+    em: f32,
+    ctx: &ResolveContext,
+    // 円と楕円の中心が割合と長さの両方のときの、長さ。
+    center_px: &mut (f32, f32),
+) -> Option<ClipPath> {
+    let v = ascii_lower(v.trim());
     let coord = |t: &str| -> ClipCoord {
         if let Some(pct) = t.strip_suffix('%') {
             ClipCoord {
@@ -9235,12 +12749,17 @@ fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
             .map(|s| s.to_string())
     };
     if let Some(arg) = inner("inset") {
+        // 角の丸みは、4 隅と縦横で同じ長さだけを読む。
         let (sides_part, radius) = match arg.split_once(" round ") {
-            Some((sides, radius)) => (
-                sides.to_string(),
-                parse_length(radius.split_whitespace().next().unwrap_or("0"), em, ctx)
-                    .unwrap_or(0.0),
-            ),
+            Some((sides, radius)) => {
+                let mut values = radius.split(|c: char| c == '/' || c.is_ascii_whitespace());
+                let first = values.by_ref().find(|t| !t.is_empty()).unwrap_or("0");
+                let same = values.all(|t| t.is_empty() || t == first);
+                let length = (same && !first.ends_with('%'))
+                    .then(|| parse_length(first, em, ctx))
+                    .flatten();
+                (sides.to_string(), length.unwrap_or(0.0).max(0.0))
+            }
             None => (arg.clone(), 0.0),
         };
         let vals: Vec<ClipCoord> = sides_part.split_whitespace().map(coord).collect();
@@ -9261,9 +12780,12 @@ fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
     }
     if let Some(arg) = inner("circle") {
         let (radius_part, center) = match arg.split_once(" at ") {
-            Some((r, c)) => (r.trim().to_string(), parse_position(c)),
-            None => (arg.trim().to_string(), (0.5, 0.5)),
+            Some((r, c)) => (r.trim().to_string(), parse_position(c, em, ctx, true)?),
+            None => (arg.trim().to_string(), BoxPosition::CENTER),
         };
+        let (cx, px) = clip_center(center.fx, center.px);
+        let (cy, py) = clip_center(center.fy, center.py);
+        *center_px = (px, py);
         let radius = if radius_part.is_empty()
             || matches!(
                 radius_part.as_str(),
@@ -9276,38 +12798,25 @@ fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
         } else {
             coord(radius_part.split_whitespace().next().unwrap_or("50%"))
         };
-        return Some(ClipPath::Circle {
-            radius,
-            cx: ClipCoord {
-                value: center.0 * 100.0,
-                percent: true,
-            },
-            cy: ClipCoord {
-                value: center.1 * 100.0,
-                percent: true,
-            },
-        });
+        return Some(ClipPath::Circle { radius, cx, cy });
     }
     if let Some(arg) = inner("ellipse") {
         let (radii_part, center) = match arg.split_once(" at ") {
-            Some((r, c)) => (r.trim().to_string(), parse_position(c)),
-            None => (arg.trim().to_string(), (0.5, 0.5)),
+            Some((r, c)) => (r.trim().to_string(), parse_position(c, em, ctx, true)?),
+            None => (arg.trim().to_string(), BoxPosition::CENTER),
         };
         let radii: Vec<ClipCoord> = radii_part.split_whitespace().map(coord).collect();
         if radii.len() < 2 {
             return None;
         }
+        let (cx, px) = clip_center(center.fx, center.px);
+        let (cy, py) = clip_center(center.fy, center.py);
+        *center_px = (px, py);
         return Some(ClipPath::Ellipse {
             rx: radii[0],
             ry: radii[1],
-            cx: ClipCoord {
-                value: center.0 * 100.0,
-                percent: true,
-            },
-            cy: ClipCoord {
-                value: center.1 * 100.0,
-                percent: true,
-            },
+            cx,
+            cy,
         });
     }
     if let Some(arg) = inner("polygon") {
@@ -9358,10 +12867,123 @@ mod tests {
     use super::*;
     use crate::html::ElemRef;
 
+    #[test]
+    fn only_rules_of_the_book_and_the_reader_say_a_table_may_be_named() {
+        let named = |css: &str| StyleSheet::parse_with_ua(css, false).selector_relations();
+        assert!(!named("p { color: red }").table_display);
+        assert!(named(".a { display: table }").table_display);
+        assert!(named(".a { display: var(--d) }").table_display);
+    }
+
+    #[test]
+    fn what_a_single_rule_leaves_out_is_told() {
+        let selectors = |n: usize| format!("{} {{ color: red }}", vec!["p"; n].join(","));
+        let parts = |n: usize| format!("{} {{ color: red }}", vec!["p"; n].join(" "));
+        let in_is = |n: usize| format!(":is({}) {{ color: red }}", vec!["p"; n].join(","));
+        let nested = |n: usize| {
+            let selector = "p:is(".repeat(n) + "p" + &")".repeat(n);
+            format!("{selector} {{ color: red }}")
+        };
+        let inside = |n: usize| format!("div {{ {} }}", selectors(n));
+        let decls = |n: usize| format!("p {{ {} }}", "color: red; ".repeat(n));
+        type Sheet<'a> = &'a dyn Fn(usize) -> String;
+        let cases: [(&str, Sheet<'_>, usize); 6] = [
+            ("selectors", &selectors, MAX_SELECTORS_PER_RULE),
+            ("parts", &parts, MAX_SELECTOR_PARTS),
+            ("in :is", &in_is, MAX_SELECTORS_PER_RULE),
+            ("parentheses", &nested, MAX_SELECTOR_NESTING),
+            ("nested rule", &inside, MAX_SELECTORS_PER_RULE),
+            ("declarations", &decls, MAX_DECLS_PER_RULE),
+        ];
+        for (what, css, max) in cases {
+            assert!(!StyleSheet::parse(&css(max)).left_out(), "{what} at {max}");
+            assert!(
+                StyleSheet::parse(&css(max + 1)).left_out(),
+                "{what} past {max}"
+            );
+        }
+    }
+
+    /// 初期化の CSS は、80 個を超える要素を 1 つの規則に並べる。最後の要素まで効き、知らせも出ない。
+    #[test]
+    fn a_long_reset_list_reaches_its_last_element() {
+        let names = "html,body,div,span,applet,object,iframe,h1,h2,h3,h4,h5,h6,p,blockquote,pre,a,\
+                     abbr,acronym,address,big,cite,code,del,dfn,em,img,ins,kbd,q,s,samp,small,strike,\
+                     strong,sub,sup,tt,var,b,u,i,center,dl,dt,dd,ol,ul,li,fieldset,form,label,legend,\
+                     table,caption,tbody,tfoot,thead,tr,th,td,article,aside,canvas,details,embed,figure,\
+                     figcaption,footer,header,hgroup,menu,nav,output,ruby,section,summary,time,mark,\
+                     audio,video";
+        assert!(names.split(',').count() > 80);
+        let sheet = StyleSheet::parse(&format!("{names} {{ text-indent: 3em }}"));
+        assert!(!sheet.left_out());
+        let root = ComputedStyle::default();
+        let style = sheet.resolve_path(&[elem("video", None)], &ctx());
+        assert_ne!(style.text_indent, root.text_indent);
+    }
+
+    /// シートのセレクタの合計の上限を超えた規則は、知らせて外す。
+    #[test]
+    fn selectors_past_the_total_of_a_sheet_are_told() {
+        let rule = format!(
+            "{} {{ color: red }}",
+            vec!["p"; MAX_SELECTORS_PER_RULE].join(",")
+        );
+        let fits = MAX_SELECTORS_PER_SHEET / MAX_SELECTORS_PER_RULE;
+        assert!(!StyleSheet::parse(&rule.repeat(fits)).left_out());
+        assert!(StyleSheet::parse(&rule.repeat(fits + 1)).left_out());
+    }
+
+    /// `inset()` の `round` は、4 隅と縦横で同じ長さのときだけ角を丸める。
+    #[test]
+    fn an_inset_rounds_only_equal_circular_corners() {
+        let ctx = ctx();
+        let radius = |v: &str| match parse_clip_path(v, 16.0, &ctx, &mut (0.0, 0.0)) {
+            Some(ClipPath::Inset { radius, .. }) => radius,
+            other => panic!("{v}: {other:?}"),
+        };
+        for v in [
+            "inset(0 round 8px)",
+            "inset(0 round 8px 8px 8px 8px)",
+            "inset(0 round 8px / 8px)",
+            "inset(0 round 8px/8px)",
+        ] {
+            assert_eq!(radius(v), 8.0, "{v}");
+        }
+        for v in [
+            "inset(0 round 8px 0)",
+            "inset(0 round 8px / 4px)",
+            "inset(0 round 50%)",
+            "inset(0 round -8px)",
+        ] {
+            assert_eq!(radius(v), 0.0, "{v}");
+        }
+    }
+
     fn elem(tag: &str, class: Option<&str>) -> ElemRef {
         let mut e = ElemRef::bare(tag);
         e.class = class.map(crate::html::Tag::from);
         e
+    }
+
+    /// 紙の版面の UA の指定は、同じ詳細度の既定の UA の指定より後に当たる。
+    #[test]
+    fn the_paper_sheet_wins_over_the_default_one() {
+        let sheet = StyleSheet::parse_paper("");
+        let ctx = ctx();
+        for (tag, scale, margin) in [
+            ("h1", 2.0, 0.67),
+            ("h2", 1.5, 0.83),
+            ("h3", 1.17, 1.0),
+            ("h4", 1.0, 1.33),
+            ("h5", 0.83, 1.67),
+            ("h6", 0.67, 2.33),
+        ] {
+            let style = sheet.resolve_path(&[elem(tag, None)], &ctx);
+            let size = ctx.root_font_size * scale;
+            assert!((style.font_size - size).abs() < 0.01, "{tag}");
+            let top = style.margin_top;
+            assert!((top - size * margin).abs() < 0.01, "{tag}: {top}");
+        }
     }
 
     fn ctx() -> ResolveContext<'static> {
@@ -9376,6 +12998,11 @@ mod tests {
             abs_scale: 1.0,
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
+            media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
         }
     }
 
@@ -9594,6 +13221,36 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_long_value_counts_as_more_match_work() {
+        let css = StyleSheet::parse(".a{color:red} [title*=a]{color:red}");
+        let spent = |len: usize| {
+            let parsed = crate::html::parse_chapter(
+                &format!(
+                    "<html><body><p class=\"a {0}\" title=\"{0}\">x</p></body></html>",
+                    "b".repeat(len)
+                ),
+                "c.xhtml",
+            );
+            const LIMIT: u64 = 1_000_000;
+            let left = Cell::new(LIMIT);
+            let ctx = ResolveContext {
+                match_work: Some(&left),
+                ..ctx()
+            };
+            let block = &parsed.blocks[0];
+            css.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx);
+            LIMIT - left.get()
+        };
+        // ふつうの長さの値は数を変えない。長い値は、読んだ長さの分だけ増える。
+        assert_eq!(spent(10), spent(60));
+        assert!(
+            spent(8_000) >= spent(60) + 2 * (8_000 / 64),
+            "{}",
+            spent(8_000)
+        );
+    }
+
+    #[test]
     fn nth_child_of_work_grows_linearly_with_the_siblings() {
         // 1 つの段落の照合は、自分と前の兄弟を 1 回ずつ S に当てはめるだけで済む。
         // 兄弟ごとに前の兄弟の一覧を作り直すと、1 回の照合が兄弟の数の 2 乗になる。
@@ -9707,7 +13364,7 @@ mod tests {
         // 40 * 0.9 * 2 * 0.5 = 36
         assert_eq!(style.font_size, 36.0);
         assert_eq!(style.color, [51, 51, 51, 255]);
-        assert_eq!(style.line_height, Some(1.7));
+        assert_eq!(style.line_height, Some(LineHeight::Number(1.7)));
         assert_eq!(style.text_indent, Some(40.0));
     }
 
@@ -9726,6 +13383,19 @@ mod tests {
             p
         }];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [0, 128, 0, 255]);
+    }
+
+    #[test]
+    fn only_references_are_mapped() {
+        let map = |css: &str| map_urls(css, true, |url| Some(format!("/d/{url}"))).into_owned();
+        assert_eq!(map("@import \"a\";"), "@import \"/d/a\";");
+        assert_eq!(map("@importx \"a\";"), "@importx \"a\";");
+        let namespace = "@namespace svg url(http://www.w3.org/2000/svg);";
+        assert_eq!(map(namespace), namespace);
+        assert_eq!(
+            map(&format!("{namespace} p {{ a: url(b) }}")),
+            format!("{namespace} p {{ a: url(\"/d/b\") }}")
+        );
     }
 
     #[test]
@@ -9923,6 +13593,51 @@ mod tests {
     }
 
     #[test]
+    fn font_face_metric_descriptors_are_read_as_ratios() {
+        let metrics = |descriptors: &str| {
+            let css = format!("@font-face {{ font-family: a; src: url(a); {descriptors} }}");
+            StyleSheet::font_faces_of(&css).remove(0).metrics
+        };
+        assert_eq!(metrics(""), [None; 4]);
+        assert_eq!(
+            metrics(
+                "size-adjust: 50%; ascent-override: 120%; descent-override: 0%; \
+                 line-gap-override: normal"
+            ),
+            [Some(0.5), Some(1.2), Some(0.0), None]
+        );
+        assert_eq!(
+            metrics("size-adjust: -1%; ascent-override: 12px; descent-override: inf%"),
+            [None; 4]
+        );
+    }
+
+    #[test]
+    fn a_unicode_range_descriptor_keeps_every_item_up_to_the_limit() {
+        let face = |value: &str| {
+            let css =
+                format!("@font-face {{ font-family: a; src: url(a); unicode-range: {value} }}");
+            StyleSheet::font_faces_of(&css).remove(0).unicode_ranges
+        };
+        let many: Vec<String> = (0..300).map(|i| format!("U+{:X}", 0x100 + i)).collect();
+        assert_eq!(face(&many.join(", ")).len(), 300);
+        assert_eq!(face("u+41, U+4??, U+100-1FF").len(), 3);
+        // 1 つでも文法に合わない項目があれば、記述子ごと無い物にする。
+        for value in [
+            "U+41, x",
+            "U+41,",
+            "U+42-41",
+            "U+110000",
+            "U+1??????",
+            "U+4?4",
+            "U++41",
+            "U+41-5?",
+        ] {
+            assert_eq!(face(value), [], "{value}");
+        }
+    }
+
+    #[test]
     fn font_face_unicode_range_and_display() {
         let css = StyleSheet::parse(
             "@font-face { font-family: Sub; src: url(sub.woff2);
@@ -9972,10 +13687,425 @@ mod tests {
     }
 
     /// 値を 1 つのプロパティに書いた `p` の、計算済みのスタイル。
+    /// 一番上の背景の層。層が無ければ初期値。
+    fn top_background(style: &ComputedStyle) -> BackgroundLayer<'_> {
+        style
+            .backgrounds
+            .as_deref()
+            .and_then(|b| b.layer(0))
+            .unwrap_or(BackgroundLayer {
+                picture: &BackgroundPicture::None,
+                size: None,
+                position: BoxPosition::TOP_LEFT,
+                repeat: BackgroundRepeat::BOTH,
+                clip: BackgroundBox::Border,
+                origin: BackgroundBox::Padding,
+                blend: None,
+            })
+    }
+
+    fn top_url(style: &ComputedStyle) -> Option<&str> {
+        match top_background(style).picture {
+            BackgroundPicture::Url(url) => Some(url),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn css_wide_keywords_reach_the_border_shorthand() {
+        let css = StyleSheet::parse(
+            "div { border: 3px solid red; } \
+             p.a { border: inherit; } \
+             p.b { border: 5px solid; border: initial; } \
+             p.c { border: 5px solid; border: unset; } \
+             p.d { border: 5px solid; border: revert; }",
+        );
+        let width = |class: &str| {
+            let path = vec![
+                elem("body", None),
+                elem("div", None),
+                elem("p", Some(class)),
+            ];
+            css.resolve_path(&path, &ctx()).border_width
+        };
+        assert_eq!(width("a"), 3.0);
+        for class in ["b", "c", "d"] {
+            assert_eq!(width(class), 0.0, "{class}");
+        }
+    }
+
+    #[test]
+    fn a_background_shorthand_keeps_the_blend_modes() {
+        for background in ["url(a.png), red", "red", "none"] {
+            let style = style_with(&format!(
+                "background-blend-mode: multiply; background: {background}"
+            ));
+            let backgrounds = style.backgrounds.as_deref().expect("a blend mode");
+            assert_eq!(backgrounds.blends.len(), 1, "{background}");
+        }
+        assert!(style_with("background: #fff").backgrounds.is_none());
+    }
+
+    #[test]
+    fn blend_modes_and_positions_follow_the_lists() {
+        let style = style_with(
+            "background-image: url(a.png), url(a.png), url(a.png); \
+             background-blend-mode: multiply, normal; \
+             background-position: right; background-position: left, bogus;",
+        );
+        let backgrounds = style.backgrounds.as_deref().expect("layers");
+        let layers: Vec<_> = (0..).map_while(|at| backgrounds.layer(at)).collect();
+        let blends: Vec<_> = layers.iter().map(|l| l.blend.is_some()).collect();
+        assert_eq!(blends, [true, false, true]);
+        // 読めない値のある並びは、宣言ごと捨てる。
+        assert!(layers.iter().all(|l| l.position.fx == 1.0));
+    }
+
+    #[test]
+    fn background_values_are_read_per_layer_and_repeated_when_short() {
+        let style = style_with(
+            "background-size: cover; background-position: right, left; \
+             background-repeat: no-repeat, repeat-x; \
+             background-image: url(a.png), linear-gradient(red, blue), none, url(b.png)",
+        );
+        let backgrounds = style.backgrounds.as_deref().expect("layers");
+        let layers: Vec<_> = (0..).map_while(|at| backgrounds.layer(at)).collect();
+        assert_eq!(layers.len(), 4);
+        assert!(matches!(layers[0].picture, BackgroundPicture::Url(u) if u == "a.png"));
+        assert!(matches!(layers[1].picture, BackgroundPicture::Gradient(_)));
+        assert_eq!(*layers[2].picture, BackgroundPicture::None);
+        assert!(layers.iter().all(|l| l.size == Some(BackgroundSize::Cover)));
+        let fx: Vec<_> = layers.iter().map(|l| l.position.fx).collect();
+        assert_eq!(fx, [1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(Some(layers[2].repeat), BackgroundRepeat::parse("no-repeat"));
+        assert_eq!(Some(layers[3].repeat), BackgroundRepeat::parse("repeat-x"));
+    }
+
+    #[test]
+    fn background_layers_are_capped() {
+        let many = vec!["url(a.png)"; MAX_BACKGROUND_LAYERS + 5].join(", ");
+        for declaration in ["background", "background-image"] {
+            let style = style_with(&format!("{declaration}: {many}"));
+            let backgrounds = style.backgrounds.as_deref().expect("layers");
+            assert_eq!(backgrounds.pictures.len(), MAX_BACKGROUND_LAYERS);
+        }
+    }
+
+    #[test]
+    fn css_wide_keywords_reach_each_background_list() {
+        let css = StyleSheet::parse(
+            "div { background: url(a.png) right / cover no-repeat; } \
+             p { background-image: inherit; background-size: inherit; }",
+        );
+        let path = vec![elem("body", None), elem("div", None), elem("p", None)];
+        let style = css.resolve_path(&path, &ctx());
+        assert_eq!(top_url(&style), Some("a.png"));
+        assert_eq!(top_background(&style).size, Some(BackgroundSize::Cover));
+        assert_eq!(top_background(&style).repeat, BackgroundRepeat::BOTH);
+        let dropped = style_with("background: url(a.png); background-image: initial");
+        assert!(!dropped.has_background_picture());
+    }
+
     fn style_with(decls: &str) -> ComputedStyle {
         let css = StyleSheet::parse(&format!("p {{ {decls} }}"));
         let path = vec![elem("body", None), elem("p", None)];
         css.resolve_path(&path, &ctx())
+    }
+
+    #[test]
+    fn each_table_value_of_display_is_told_apart() {
+        for (value, display) in [
+            ("table", Display::Table),
+            ("inline-table", Display::InlineTable),
+            ("table-row-group", Display::TableRowGroup),
+            ("table-header-group", Display::TableHeaderGroup),
+            ("table-footer-group", Display::TableFooterGroup),
+            ("table-row", Display::TableRow),
+            ("table-cell", Display::TableCell),
+            ("table-column-group", Display::TableColumnGroup),
+            ("table-column", Display::TableColumn),
+            ("table-caption", Display::TableCaption),
+        ] {
+            assert_eq!(style_with(&format!("display: {value}")).display, display);
+            let css = StyleSheet::parse(&format!(
+                "@supports (display: {value}) {{ p {{ text-indent: 1px }} }}"
+            ));
+            let path = vec![elem("body", None), elem("p", None)];
+            assert_eq!(
+                css.resolve_path(&path, &ctx()).text_indent,
+                Some(1.0),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_elements_get_their_display_from_the_default_sheet() {
+        let css = StyleSheet::parse("");
+        for (tag, display) in [
+            ("table", Display::Table),
+            ("thead", Display::TableHeaderGroup),
+            ("tbody", Display::TableRowGroup),
+            ("tfoot", Display::TableFooterGroup),
+            ("tr", Display::TableRow),
+            ("td", Display::TableCell),
+            ("th", Display::TableCell),
+            ("caption", Display::TableCaption),
+            ("col", Display::TableColumn),
+            ("colgroup", Display::TableColumnGroup),
+        ] {
+            let path = vec![elem("body", None), elem(tag, None)];
+            assert_eq!(css.resolve_path(&path, &ctx()).display, display, "{tag}");
+        }
+        let book = StyleSheet::parse("table { display: block }");
+        let path = vec![elem("body", None), elem("table", None)];
+        assert_eq!(book.resolve_path(&path, &ctx()).display, Display::Block);
+    }
+
+    #[test]
+    fn a_shift_outside_a_table_does_not_reach_into_its_cells() {
+        let css = StyleSheet::parse(".up { vertical-align: super }");
+        let mut path = vec![
+            elem("body", None),
+            elem("span", Some("up")),
+            elem("span", None),
+        ];
+        assert!(css.resolve_path(&path, &ctx()).baseline_shift != 0.0);
+        for tag in ["table", "tr", "td", "th", "caption"] {
+            path = vec![
+                elem("body", None),
+                elem("span", Some("up")),
+                elem(tag, None),
+            ];
+            assert_eq!(css.resolve_path(&path, &ctx()).baseline_shift, 0.0, "{tag}");
+        }
+        path = vec![elem("body", None), elem("td", None), elem("sub", None)];
+        let in_cell = css.resolve_path(&path, &ctx()).baseline_shift;
+        path = vec![elem("body", None), elem("p", None), elem("sub", None)];
+        assert_eq!(in_cell, css.resolve_path(&path, &ctx()).baseline_shift);
+    }
+
+    #[test]
+    fn rows_and_columns_are_not_skipped_by_content_visibility() {
+        let css = StyleSheet::parse("* { content-visibility: hidden }");
+        for tag in ["tr", "tbody", "col"] {
+            let path = vec![elem("body", None), elem(tag, None)];
+            assert!(!css.resolve_path(&path, &ctx()).content_hidden, "{tag}");
+        }
+        for value in ["table-row", "table-row-group", "table-column"] {
+            let css = StyleSheet::parse(&format!(
+                "div {{ display: {value}; content-visibility: hidden }}"
+            ));
+            let path = vec![elem("body", None), elem("div", None)];
+            assert!(!css.resolve_path(&path, &ctx()).content_hidden, "{value}");
+        }
+        for tag in ["table", "td", "th", "caption", "div"] {
+            let css = StyleSheet::parse(&format!("{tag} {{ content-visibility: hidden }}"));
+            let path = vec![elem("div", None), elem(tag, None)];
+            assert!(css.resolve_path(&path, &ctx()).content_hidden, "{tag}");
+        }
+    }
+
+    #[test]
+    fn text_decoration_resets_what_it_does_not_say() {
+        let style = style_with("text-decoration: underline dotted red 2px");
+        assert!(style.underline);
+        assert_eq!(style.decoration_style, Some(DecorationStyle::Dotted));
+        assert_eq!(style.decoration_color, Some([255, 0, 0, 255]));
+        assert_eq!(style.decoration_thickness, Some(2.0));
+        let style =
+            style_with("text-decoration: underline wavy red 2px; text-decoration: line-through");
+        assert_eq!((style.underline, style.line_through), (false, true));
+        assert_eq!(style.decoration_style, None);
+        assert_eq!(style.decoration_color, None);
+        assert_eq!(style.decoration_thickness, None);
+        let style = style_with("text-decoration: underline wavy red; text-decoration: none");
+        assert_eq!(style.decoration_style, None);
+        assert_eq!(style.decoration_color, None);
+        let style = style_with("text-decoration-line: underline; text-decoration-line: overline");
+        assert_eq!((style.underline, style.overline), (false, true));
+        let css = StyleSheet::parse(
+            "body { text-decoration: underline dashed } p { text-decoration: line-through }",
+        );
+        let style = css.resolve_path(&[elem("body", None), elem("p", None)], &ctx());
+        assert_eq!((style.underline, style.line_through), (true, true));
+        assert_eq!(style.decoration_style, Some(DecorationStyle::Dashed));
+    }
+
+    #[test]
+    fn font_shorthand_resets_what_it_does_not_say() {
+        let style = style_with(
+            "font-style: italic; font-weight: bold; line-height: 3; font-variant: small-caps; \
+             font-stretch: condensed; font: 20px serif",
+        );
+        assert!(!style.italic && !style.small_caps);
+        assert_eq!(style.font_weight, 400);
+        assert_eq!(style.line_height, None);
+        assert_eq!(style.font_stretch, 100.0);
+        let style = style_with("font: italic bolder condensed 20px/2 serif");
+        assert!(style.italic);
+        assert_eq!(style.font_weight, 700);
+        assert_eq!(style.font_stretch, 75.0);
+        assert_eq!(style.line_height, Some(LineHeight::Number(2.0)));
+    }
+
+    #[test]
+    fn background_shorthand_resets_what_it_does_not_say() {
+        let style =
+            style_with("background-color: red; background-image: url(a.png); background: none");
+        assert_eq!(style.background_color, None);
+        assert!(!style.has_background_picture());
+        let style = style_with(
+            "background-repeat: no-repeat; background-size: cover; \
+             background-position: right bottom; background: url(b.png)",
+        );
+        let initial = style_with("");
+        assert_eq!(
+            top_background(&style).repeat,
+            top_background(&initial).repeat
+        );
+        assert_eq!(top_background(&style).size, top_background(&initial).size);
+        assert_eq!(
+            top_background(&style).position,
+            top_background(&initial).position
+        );
+        let style = style_with(
+            "background: url(a.png) no-repeat left top, url(b.png) repeat-x left bottom, red",
+        );
+        assert_eq!(top_url(&style), Some("a.png"));
+        assert_eq!(top_background(&style).position, BoxPosition::TOP_LEFT);
+        assert_eq!(
+            Some(top_background(&style).repeat),
+            BackgroundRepeat::parse("no-repeat")
+        );
+        assert_eq!(style.background_color, Some([255, 0, 0, 255]));
+        let style = style_with("background: url(b.png) right bottom / contain no-repeat");
+        let bottom_right = BoxPosition {
+            fx: 1.0,
+            fy: 1.0,
+            px: 0.0,
+            py: 0.0,
+        };
+        assert_eq!(top_background(&style).position, bottom_right);
+        assert_eq!(
+            Some(top_background(&style).repeat),
+            BackgroundRepeat::parse("no-repeat")
+        );
+        assert_eq!(
+            top_background(&style).size,
+            Some(BackgroundSize::parse("contain"))
+        );
+    }
+
+    #[test]
+    fn list_style_shorthand_reads_type_position_and_image() {
+        let style = style_with("list-style-type: square; list-style: inside");
+        assert_eq!(style.list_style_type.as_deref(), Some("disc"));
+        assert_eq!(
+            style.list_style_position,
+            ListStylePosition::parse("inside")
+        );
+        let style = style_with("list-style: url(m.png) cjk-decimal");
+        assert!(style.list_style_image.is_some());
+        assert_eq!(style.list_style_type.as_deref(), Some("cjk-decimal"));
+        let style = style_with("list-style-image: url(m.png); list-style: none");
+        assert_eq!(style.list_style_image, None);
+        assert_eq!(style.list_style_type.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn line_and_column_shorthands_reset_what_they_do_not_say() {
+        let style = style_with("outline-color: red; outline: 1px solid");
+        assert_eq!(style.outline_color, None);
+        let style = style_with("column-count: 3; columns: 10em");
+        assert_eq!(style.column_count, None);
+        let style = style_with("column-width: 10em; columns: 2");
+        assert_eq!(style.column_width, None);
+        let style = style_with("border-image: url(a.png) 30% round; border: 1px solid");
+        assert_eq!(style.border_image_source, None);
+        let style = style_with("text-align-last: right; text-align: center");
+        assert_eq!(style.text_align_last, None);
+        let style = style_with("gap: 10px 20px");
+        assert_eq!(style.column_gap, Some(20.0));
+        let style = style_with("text-emphasis: filled sesame; text-emphasis: red");
+        assert!(!style.text_emphasis);
+        let style = style_with("text-emphasis: red sesame");
+        assert!(style.text_emphasis);
+        assert_eq!(style.emphasis_color, Some([255, 0, 0, 255]));
+        let style = style_with("font-variant-numeric: oldstyle-nums; font-variant: small-caps");
+        assert!(style.small_caps && style.font_variant_numeric.is_empty());
+    }
+
+    #[test]
+    fn flex_and_grid_shorthands_reset_what_they_do_not_say() {
+        let flex = |s: &ComputedStyle| (s.flex_grow, s.flex_shrink, s.flex_basis);
+        assert_eq!(flex(&style_with("flex: auto")), (1.0, 1.0, None));
+        assert_eq!(flex(&style_with("flex: 10px")), (1.0, 1.0, Some(10.0)));
+        assert_eq!(
+            flex(&style_with("flex-basis: 100px; flex: 2")),
+            (2.0, 1.0, Some(0.0))
+        );
+        assert_eq!(flex(&style_with("flex: 2 3 0")), (2.0, 3.0, Some(0.0)));
+        assert_eq!(flex(&style_with("flex: 2; flex: none")), (0.0, 0.0, None));
+        let style = style_with("flex-direction: column; flex-wrap: wrap; flex-flow: wrap");
+        assert_eq!(style.flex_direction, FlexDirection::Row);
+        let style = style_with("flex-wrap: wrap; flex-flow: column");
+        assert!(!style.flex_wrap);
+        let style = style_with("grid-column: 1 / 4; grid-column: 2");
+        assert_eq!(
+            (
+                style.grid_column_start,
+                style.grid_column_end,
+                style.grid_column_span
+            ),
+            (Some(2), None, 1)
+        );
+        let style = style_with("grid-template-areas: \"a\"; grid-template: 10px 20px / 30px");
+        assert_eq!(style.grid_template_rows.len(), 2);
+        assert_eq!(style.grid_template_columns.len(), 1);
+        assert!(style.grid_template_areas.is_empty());
+        let style = style_with("grid: 10px 20px / 1fr 2fr");
+        assert_eq!(style.grid_template_rows.len(), 2);
+        assert_eq!(style.grid_template_columns.len(), 2);
+    }
+
+    #[test]
+    fn grid_with_auto_flow_drops_the_template_written_before() {
+        let style = style_with("grid-template: 10px 20px / 30px; grid: auto-flow / 1fr");
+        assert!(style.grid_template_rows.is_empty());
+        assert!(style.grid_template_columns.is_empty());
+    }
+
+    #[test]
+    fn text_decoration_of_a_child_keeps_the_lines_of_its_ancestors() {
+        let css = StyleSheet::parse(
+            "body { text-decoration: underline wavy red 3px } \
+             p { text-decoration: none } span { text-decoration: line-through }",
+        );
+        for tag in ["p", "span"] {
+            let style = css.resolve_path(&[elem("body", None), elem(tag, None)], &ctx());
+            assert!(style.underline, "{tag}");
+            assert_eq!(style.line_through, tag == "span");
+            assert_eq!(style.decoration_style, Some(DecorationStyle::parse("wavy")));
+            assert_eq!(style.decoration_color, parse_color("red"));
+            assert_eq!(style.decoration_thickness, Some(3.0));
+        }
+    }
+
+    #[test]
+    fn list_style_keeps_the_case_of_a_counter_style_name() {
+        let style = style_with("list-style: inside MyMarks");
+        assert_eq!(style.list_style_type.as_deref(), Some("MyMarks"));
+        let style = style_with("list-style-type: MyMarks");
+        assert_eq!(style.list_style_type.as_deref(), Some("MyMarks"));
+        let style = style_with("list-style: Upper-Roman");
+        assert_eq!(style.list_style_type.as_deref(), Some("upper-roman"));
+        let style = style_with("list-style: none inside");
+        assert_eq!(style.list_style_type.as_deref(), Some("none"));
+        assert_eq!(
+            style.list_style_position,
+            ListStylePosition::parse("inside")
+        );
     }
 
     #[test]
@@ -10124,7 +14254,7 @@ mod tests {
         assert_eq!(initial.text_wrap, TextWrap::Wrap);
         assert_eq!(initial.justify_items, ItemAlignment::Stretch);
         assert_eq!(initial.justify_self, ItemAlignment::Auto);
-        assert_eq!(initial.background_repeat, BackgroundRepeat::Repeat);
+        assert!(initial.backgrounds.is_none());
         assert_eq!(initial.border_image_repeat, BorderImageRepeat::Stretch);
         assert_eq!(initial.grid_auto_flow, GridAutoFlow::default());
         assert_eq!(initial.border_styles, [None; 4]);
@@ -10230,13 +14360,14 @@ mod tests {
         assert!(style.direction_rtl);
         assert!(style.break_all);
         assert_eq!(style.hyphens, Some(Hyphens::None));
-        assert!(style.hanging_punctuation);
+        assert!(style.edges.has(EdgeRules::HANG_FIRST));
+        assert!(!style.edges.has(EdgeRules::HANG_END));
         assert_eq!(style.text_align_last, Some(TextAlign::Center));
         assert_eq!(style.text_wrap, TextWrap::Nowrap);
         assert!(style.italic);
         assert_eq!(style.font_weight, 700);
         assert_eq!(style.font_stretch, 75.0);
-        assert_eq!(style.line_height, Some(2.0));
+        assert_eq!(style.line_height, Some(LineHeight::Number(2.0)));
         assert_eq!(style.word_spacing, 3.0);
         assert!(style.baseline_shift > 0.0);
         assert_eq!(style.float, Float::Left);
@@ -10291,32 +14422,52 @@ mod tests {
     }
 
     #[test]
+    fn the_underline_offset_auto_is_equal_to_itself_and_bad_values_are_ignored() {
+        let written = style_with("text-underline-offset: auto;").text_underline_offset;
+        assert_eq!(written, style_with("").text_underline_offset);
+        let kept = style_with("text-underline-offset: 3px; text-underline-offset: bogus;");
+        assert_eq!(kept.text_underline_offset, 3.0);
+        for value in ["under under", "left right", "under bogus"] {
+            let style = style_with(&format!("text-underline-position: {value};"));
+            assert_eq!(style.edges.position(), 0, "{value}");
+        }
+        let style = style_with("text-underline-position: left under;");
+        assert_eq!(style.edges.position(), EdgeRules::POSITION);
+    }
+
+    #[test]
     fn background_size_reads_lengths_and_keywords() {
         assert_eq!(
-            style_with("background-size: cover;").background_size,
+            top_background(&style_with(
+                "background-image: url(a.png); background-size: cover;"
+            ))
+            .size,
             Some(BackgroundSize::Cover)
         );
         assert_eq!(
-            style_with("background-size: 50% 20px;").background_size,
+            top_background(&style_with(
+                "background-image: url(a.png); background-size: 50% 20px;"
+            ))
+            .size,
             Some(BackgroundSize::Explicit {
                 width: Some(SizeValue::Percent(50.0)),
                 height: Some(SizeValue::Px(20.0)),
             })
         );
         assert_eq!(
-            style_with("background-size: 30px auto;").background_size,
+            top_background(&style_with(
+                "background-image: url(a.png); background-size: 30px auto;"
+            ))
+            .size,
             Some(BackgroundSize::Explicit {
                 width: Some(SizeValue::Px(30.0)),
                 height: None,
             })
         );
-        // 一括指定の `/` の後ろは、小文字にせず最初の語だけを読む。
+        // 一括指定の `/` の後ろも、キーワードは大文字小文字を区別しない。
         assert_eq!(
-            style_with("background: url(a.png) center / COVER;").background_size,
-            Some(BackgroundSize::Explicit {
-                width: None,
-                height: None,
-            })
+            top_background(&style_with("background: url(a.png) center / COVER;")).size,
+            Some(BackgroundSize::Cover)
         );
     }
 
@@ -10464,9 +14615,7 @@ mod tests {
         assert_eq!(user.rules.len(), 1);
         let style = with_user("", "@media screen { p { text-indent: 2em } }", None);
         assert!(style.text_indent.is_some_and(|indent| indent > 0.0));
-        assert!(with_user("", "p { background-image: url(x.png) }", None)
-            .background_image
-            .is_none());
+        assert!(!with_user("", "p { background-image: url(x.png) }", None).has_background_picture());
     }
 
     #[test]
@@ -10486,6 +14635,125 @@ mod tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    /// 規則の本数の上限の後ろの `@font-face` は、全部の解析は読まず、字体だけの読みは読む。
+    #[test]
+    fn a_font_face_past_the_limit_of_rules_is_read_for_the_fonts() {
+        let face = "@font-face { font-family: A; src: url(a.ttf) }";
+        let rules = "p { color: red }".repeat(MAX_RULES + 1);
+        assert_eq!(
+            StyleSheet::font_faces_of(&format!("{rules}{face}")).len(),
+            1
+        );
+        assert!(StyleSheet::parse(&format!("{rules}{face}"))
+            .font_faces
+            .is_empty());
+        assert_eq!(
+            StyleSheet::parse(&format!("{face}{rules}"))
+                .font_faces
+                .len(),
+            1
+        );
+    }
+
+    /// CSS の大きさの上限にかかる `@font-face` は、どちらの読みでも同じになる。
+    #[test]
+    fn a_font_face_across_the_css_limit_reads_the_same_either_way() {
+        let face = "@font-face { font-family: A; src: url(a.ttf); font-weight: 700 }";
+        for short in [
+            0,
+            1,
+            2,
+            10,
+            face.len() / 2,
+            face.len() - 1,
+            face.len(),
+            face.len() + 1,
+        ] {
+            let css = format!("{}{face}", " ".repeat(MAX_CSS_BYTES - short));
+            let whole = format!("{:?}", StyleSheet::parse(&css).font_faces);
+            let faces = format!("{:?}", StyleSheet::font_faces_of(&css));
+            assert_eq!(faces, whole, "{short}");
+        }
+    }
+
+    /// くじで並べた CSS で、`@font-face` だけを読んだ結果が、全部を解析した結果と同じになる。
+    #[test]
+    fn reading_only_the_font_faces_finds_what_the_whole_parser_finds() {
+        // 開く字と閉じる字の片方だけの物も混ぜて、閉じない括弧、引用符、コメントを作る。
+        const PIECES: &[&str] = &[
+            "@font-face {",
+            "@font-face{",
+            "@FONT-FACE /* { */ {",
+            "@font-face-x {",
+            "@media screen {",
+            "@media print {",
+            "@supports (display: block) {",
+            "@supports (display: nope) {",
+            "@supports not (display: block) {",
+            "@layer a {",
+            "@layer a, b;",
+            "@scope (.a) {",
+            "@container (min-width: 1px) {",
+            "@page {",
+            "@import \"x.css\";",
+            "@namespace svg url(x);",
+            "p {",
+            "& q {",
+            "{",
+            "}",
+            "}",
+            "}",
+            "font-family: A;",
+            "font-family: B;",
+            "src: url(a.ttf);",
+            "src: url(\"b}.ttf\"), url(c.ttf);",
+            "font-weight: 700;",
+            "unicode-range: U+41;",
+            "content: \"}@font-face{\";",
+            "content: '{';",
+            "/* } */",
+            "/*",
+            "*/",
+            "\"",
+            "'",
+            "\\{",
+            "\\\"",
+            "\\",
+            "(",
+            ")",
+            ";",
+            " ",
+            "\n",
+            "あ",
+        ];
+        const HEAD: &str = "@font-face { font-family: A; src: url(a.ttf); ";
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut draw = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let css: String = (0..draw(40))
+                .map(|_| match draw(8) {
+                    0 => HEAD,
+                    _ => PIECES[draw(PIECES.len())],
+                })
+                .collect();
+            let whole = format!("{:?}", StyleSheet::parse(&css).font_faces);
+            let faces = StyleSheet::font_faces_of(&css);
+            assert_eq!(format!("{faces:?}"), whole, "{css:?}");
+            let (kept, rules) = StyleSheet::font_face_rules(&css);
+            assert_eq!(format!("{kept:?}"), whole, "{css:?}");
+            let again = StyleSheet::font_faces_of(&rules);
+            assert_eq!(format!("{again:?}"), whole, "{css:?} {rules:?}");
+            found += faces.len();
+        }
+        assert!(found > 300, "{found}");
+    }
     use crate::html::ElemRef;
 
     fn elem(tag: &str, class: Option<&str>) -> ElemRef {
@@ -10506,13 +14774,18 @@ mod security_tests {
             abs_scale: 1.0,
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
+            media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
         }
     }
 
     /// 章を読み、関係の一覧を全部引ける、最初の `tag` 要素を取り出す。
     fn parsed_elem(xhtml: &str, tag: &str) -> ElemRef {
         let (_, elems, _) =
-            crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", SelectorRelations::all());
+            crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", SelectorRelations::all(), false);
         elems
             .find_for_test(tag)
             .expect("the element is in the chapter")
@@ -10520,6 +14793,280 @@ mod security_tests {
 
     fn path(tag: &str) -> Vec<ElemRef> {
         vec![ElemRef::bare(tag)]
+    }
+
+    #[test]
+    fn the_default_rules_are_parsed_once_and_shared() {
+        let one = StyleSheet::parse("p { color: red }");
+        let other = StyleSheet::parse("div { color: blue }");
+        assert_eq!(one.rules.len(), 1);
+        let shared = |sheet: &StyleSheet| std::sync::Arc::clone(sheet.ua.as_ref().unwrap());
+        assert!(std::sync::Arc::ptr_eq(&shared(&one), &shared(&other)));
+    }
+
+    #[test]
+    fn default_rules_ignore_the_books_namespaces() {
+        let weight = |css: &str| {
+            StyleSheet::parse(css)
+                .resolve_path(&path("h1"), &ctx())
+                .font_weight
+        };
+        assert_eq!(weight("p { color: red }"), 700);
+        assert_eq!(weight("@namespace url(urn:other);"), 700);
+    }
+
+    #[test]
+    fn default_rules_do_not_reach_other_vocabularies_elements() {
+        let color = |css: &str, namespace: &str| {
+            let mut a = ElemRef::bare("a");
+            a.set_namespace(Some(namespace.to_string()));
+            StyleSheet::parse(css).resolve_path(&[a], &ctx()).color
+        };
+        let plain = color("", "http://www.w3.org/1999/xhtml");
+        let none = StyleSheet::parse("").resolve_path(&path("p"), &ctx()).color;
+        assert_ne!(plain, none);
+        for css in ["p {}", "@namespace url(http://www.w3.org/1999/xhtml);"] {
+            assert_eq!(color(css, "http://www.w3.org/1999/xhtml"), plain, "{css}");
+            assert_eq!(color(css, "http://www.w3.org/2000/svg"), none, "{css}");
+        }
+    }
+
+    /// XHTML でない語彙の本（DTBook など）でも、既定の見た目はそのまま当たる。
+    #[test]
+    fn default_rules_reach_elements_of_other_book_vocabularies() {
+        for namespace in [
+            "http://www.daisy.org/z3986/2005/dtbook/",
+            "urn:not-known",
+            "http://www.w3.org/1999/xhtml/",
+        ] {
+            let mut h1 = ElemRef::bare("h1");
+            h1.set_namespace(Some(namespace.to_string()));
+            let style = StyleSheet::parse("").resolve_path(&[h1], &ctx());
+            assert_eq!(style.font_weight, 700, "{namespace}");
+        }
+        let mut a = ElemRef::bare("a");
+        a.set_namespace(Some("http://www.w3.org/1998/Math/MathML".to_string()));
+        let none = StyleSheet::parse("").resolve_path(&path("p"), &ctx()).color;
+        assert_eq!(StyleSheet::parse("").resolve_path(&[a], &ctx()).color, none);
+    }
+
+    #[test]
+    fn a_default_rule_for_a_pseudo_element_takes_effect() {
+        let mut ua = StyleSheet::default();
+        ua.parse_into("q::before { content: \"x\" }", Origin::Ua);
+        let mut css = StyleSheet::parse("");
+        css.ua = Some(std::sync::Arc::new(ua));
+        let parent = ComputedStyle::default();
+        let style =
+            css.resolve_pseudo_with_parent(&[&ElemRef::bare("q")], &parent, &ctx(), "before");
+        assert_eq!(style.and_then(|s| s.content).as_deref(), Some("\"x\""));
+    }
+
+    #[test]
+    fn rules_under_one_condition_share_it() {
+        let sheet = StyleSheet::parse(
+            "@media screen { p { color: red } q { color: red } }
+             @scope (.a) { p { color: red } q { color: red } }",
+        );
+        let rules = &sheet.rules;
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[0].conditions.as_ptr(), rules[1].conditions.as_ptr());
+        let scope = |i: usize| rules[i].scope.as_deref().map(std::ptr::from_ref);
+        assert!(scope(2).is_some() && scope(2) == scope(3));
+    }
+
+    #[test]
+    fn a_very_long_query_does_not_match() {
+        let long = "x".repeat(5000);
+        let color = |css: String| {
+            StyleSheet::parse(&css)
+                .resolve_path(&path("p"), &ctx())
+                .color
+        };
+        let none = color(String::new());
+        for at in [
+            format!("@media screen, {long}"),
+            format!("@container (min-width: 0px), {long}"),
+        ] {
+            assert_eq!(color(format!("{at} {{ p {{ color: red }} }}")), none);
+        }
+    }
+
+    #[test]
+    fn long_layer_names_keep_their_rules_and_take_bounded_room() {
+        let long = "x".repeat(3000);
+        let css = format!(
+            "@layer {long} {{ p {{ color: red }} }} @layer b {{ p {{ color: blue }} }}
+             @layer c {{ @layer {long} {{ q {{ color: red }} }} }}"
+        );
+        let sheet = StyleSheet::parse(&css);
+        assert_eq!(sheet.rules.len(), 3);
+        // 名前の無い層として順に並ぶので、後の層が勝つ。
+        let blue = StyleSheet::parse("p { color: blue }").resolve_path(&path("p"), &ctx());
+        assert_eq!(sheet.resolve_path(&path("p"), &ctx()).color, blue.color);
+        assert!(sheet.layer_order.iter().all(|name| name.len() <= 1024));
+        let many = format!("@layer {long}{} {{ }}", ".a".repeat(300));
+        let stored: usize = StyleSheet::parse(&many)
+            .layer_order
+            .iter()
+            .map(String::len)
+            .sum();
+        assert!(stored < 4096, "{stored}");
+    }
+
+    #[test]
+    fn dotted_layer_names_are_read_in_linear_time() {
+        crate::test_scaling::assert_not_quadratic("層の名前の部品の数", 16_000, |n| {
+            let css = format!("@layer a{} {{ p {{ color: red }} }}", ".a".repeat(n));
+            let start = crate::test_scaling::Stopwatch::start();
+            let sheet = StyleSheet::parse(&css);
+            let took = start.elapsed();
+            assert_eq!(sheet.rules.len(), 1);
+            took
+        });
+    }
+
+    #[test]
+    fn conditions_count_against_the_matching_work() {
+        let spent = |css: &str| {
+            let work = std::cell::Cell::new(100);
+            let context = ResolveContext {
+                match_work: Some(&work),
+                ..ctx()
+            };
+            StyleSheet::parse(css).resolve_path(&path("p"), &context);
+            100 - work.get()
+        };
+        // 条件が当てはまらない規則は照合まで進まないので、増える分は条件の評価。
+        for under in ["@container style(--a: 1)", "@media (max-width: 1px)"] {
+            assert!(spent(&format!("{under} {{ p {{ color: red }} }}")) > spent(""));
+        }
+    }
+
+    #[test]
+    fn a_layer_statement_places_the_parent_layer_first() {
+        let color = |css: &str| {
+            StyleSheet::parse(css)
+                .resolve_path(&path("p"), &ctx())
+                .color
+        };
+        // `a` は 1 行目で `c` より先に並ぶので、`c` が勝つ。
+        let css = "@layer a.b; @layer a.b { p { color: red } }
+                   @layer c { p { color: blue } } @layer a { p { color: red } }";
+        assert_eq!(color(css), color("p { color: blue }"));
+    }
+
+    #[test]
+    fn media_answers_follow_the_page_they_are_asked_about() {
+        let css = StyleSheet::parse("@media (MIN-WIDTH: 1000px) { p { color: red } }");
+        let red = |width: f32| {
+            let context = ResolveContext {
+                page_width: width,
+                ..ctx()
+            };
+            css.resolve_path(&path("p"), &context).color == [255, 0, 0, 255]
+        };
+        assert!(red(1200.0) && !red(800.0) && red(1200.0));
+    }
+
+    #[test]
+    fn a_query_is_read_up_to_its_ceiling() {
+        let color = |len: usize| {
+            let tail = "and (min-width:1px)";
+            let query = format!(
+                "screen{}{tail}",
+                " ".repeat(len - "screen".len() - tail.len())
+            );
+            let css = format!("@media {query}{{ p {{ color: red }} }}");
+            StyleSheet::parse(&css)
+                .resolve_path(&path("p"), &ctx())
+                .color
+        };
+        assert_eq!(color(4096), [255, 0, 0, 255]);
+        assert_ne!(color(4097), [255, 0, 0, 255]);
+    }
+
+    /// 長い親の下に短い子の規則がたくさんある、ふつうの形の入れ子は 1 本も落とさない。
+    #[test]
+    fn many_short_rules_under_a_long_parent_are_all_read() {
+        let parent = ".article .body .section .paragraph .emphasis .term .note .figure .caption x";
+        for parent in [parent.to_string(), format!("{parent}, {parent}y")] {
+            let children = (0..2000).fold(String::new(), |mut css, i| {
+                css.push_str(&format!("& .c{i} {{color:red}}"));
+                css
+            });
+            let sheet = StyleSheet::parse(&format!("{parent} {{ {children} }}"));
+            assert_eq!(sheet.rules.len(), 2000);
+        }
+    }
+
+    #[test]
+    fn a_nested_rule_matches_and_weighs_as_is_of_its_parent() {
+        let color = |css: &str| {
+            let mut p = ElemRef::bare("p");
+            p.class = Some("x".into());
+            let mut outer = ElemRef::bare("div");
+            outer.class = Some("a".into());
+            StyleSheet::parse(css)
+                .resolve_path(&[outer, p], &ctx())
+                .color
+        };
+        let red = [255, 0, 0, 255];
+        for css in [
+            "p.x { color: blue } .a { & p { color: red } }",
+            ".a { p { color: red } } p { color: blue }",
+            ".a { > p { color: red } }",
+            "#no, .a { & > p { color: red } } .a p.x { color: blue }",
+            ".a { && p { color: red } } .a p { color: blue }",
+            "p { &.x { color: red } } .x { color: blue }",
+            "p { :not(& + q) { color: red } }",
+            ".a { p { @media screen { color: red } } } p { color: blue }",
+            ".a { @scope { p { color: red } } }",
+        ] {
+            assert_eq!(color(css), red, "{css}");
+        }
+    }
+
+    #[test]
+    fn nested_rules_share_their_parent() {
+        let sheet = StyleSheet::parse(".a { color: red; @media screen { color: blue } }");
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(
+            sheet.rules[0].selectors.as_ptr(),
+            sheet.rules[1].selectors.as_ptr()
+        );
+    }
+
+    #[test]
+    fn nesting_does_not_multiply_the_parsed_size() {
+        let refs = "&&&&&&&&";
+        let mut css = "color: red".to_string();
+        for _ in 0..6 {
+            css = format!("{refs} {{ {css} }}");
+        }
+        let css = format!("p {{ {css} }}");
+        assert!(StyleSheet::parse(&css).rules.is_empty());
+        // 大きい親のセレクタを、中の規則が何度も使い回す形。
+        let parent = ".a".repeat(50_000);
+        let body = "@media screen { color: red }".repeat(200);
+        let sheet = StyleSheet::parse(&format!("p{parent} {{ {body} }}"));
+        assert!(sheet.rules.len() < 20, "{}", sheet.rules.len());
+        // ふつうの入れ子は、今までどおり当たる。
+        let nested = StyleSheet::parse(".c { & p { color: red } @media screen { color: blue } }");
+        assert_eq!(nested.rules.len(), 2);
+    }
+
+    /// 回帰の見張り。クラスの列を伸ばし直す前の実装でも通る。
+    #[test]
+    fn many_classes_in_one_compound_are_read_in_linear_time() {
+        crate::test_scaling::assert_not_quadratic("複合のクラスの数", 25_000, |n| {
+            let css = format!("{} {{ color: red }}", ".a".repeat(n));
+            let start = crate::test_scaling::Stopwatch::start();
+            let sheet = StyleSheet::parse(&css);
+            let took = start.elapsed();
+            assert_eq!(sheet.rules.len(), 1);
+            took
+        });
     }
 
     #[test]
@@ -10583,7 +15130,9 @@ mod security_tests {
         let sheet = StyleSheet::parse("p { font-size: 1e999px; line-height: 0; margin: 1e30px; }");
         let style = sheet.resolve_path(&path("p"), &ctx());
         assert!(style.font_size.is_finite() && style.font_size <= 1600.0);
-        assert!(style.line_height.is_none_or(|n| (0.5..=10.0).contains(&n)));
+        assert!(style
+            .line_height
+            .is_none_or(|lh| (0.0..=10.0).contains(&lh.ratio(style.font_size))));
         assert!(style.margin_top.is_finite());
         let sheet = StyleSheet::parse("p { font-size: 99999px; }");
         let style = sheet.resolve_path(&path("p"), &ctx());
@@ -10699,6 +15248,25 @@ mod security_tests {
     }
 
     #[test]
+    fn length_expressions_split_at_the_last_top_level_operator() {
+        let ctx = ctx();
+        let px = |v: &str| parse_length(v, 10.0, &ctx);
+        for (value, expected) in [
+            ("calc(10px - 3px - 2px)", Some(5.0)),
+            ("calc(2px + 3px * 4)", Some(14.0)),
+            ("calc((2px + 3px) * 4)", Some(20.0)),
+            ("calc(24px / 2 / 3)", Some(4.0)),
+            ("CALC(2EM + 1PX)", Some(21.0)),
+            ("max(calc(1em - 4px), -2px)", Some(6.0)),
+            ("-3px", Some(-3.0)),
+            ("calc(１px + 2px)", None),
+            ("calc(2px +)", None),
+        ] {
+            assert_eq!(px(value), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn calc_var_and_colour_functions() {
         let sheet = StyleSheet::parse(
             ":root { --accent: #b03060; --pad: calc(0.5em + 10px); }              p { color: var(--accent); padding: var(--pad);                  width: calc(100% - 200px);                  background-color: color-mix(in srgb, red 50%, blue); }              span { color: hsl(120 100% 25%); }              em { color: oklch(0.7 0.1 180); }",
@@ -10729,7 +15297,11 @@ mod security_tests {
         assert_eq!(style.inset[3], Some(10.0));
         assert_eq!(style.z_index, 3);
         assert_eq!(style.transform.len(), 2);
-        assert!(style.background_gradient.is_some());
+        let backgrounds = style.backgrounds.as_deref().expect("layers");
+        assert!(matches!(
+            backgrounds.pictures[..],
+            [BackgroundPicture::Gradient(_)]
+        ));
         assert_eq!(style.box_shadow.len(), 2);
         assert!(style.box_shadow[1].inset);
         assert_eq!(style.filter.len(), 2);
@@ -10916,5 +15488,150 @@ pub fn format_counter_named(value: i64, name: &str, custom: Option<&CounterStyle
         "square" => "▪".to_string(),
         "none" => String::new(),
         _ => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod probe_tests {
+    use super::*;
+
+    fn with_env<T>(run: impl FnOnce(&DeclEnv<'_>, &ComputedStyle) -> T) -> T {
+        let sheet = StyleSheet::default();
+        let ctx = ResolveContext {
+            root_font_size: 16.0,
+            rem_font_size: 16.0,
+            page_width: 600.0,
+            page_height: 800.0,
+            font_size_cap: 800.0,
+            line_height: 1.8,
+            root_line_height: 1.8,
+            abs_scale: 1.0,
+            color_scheme: crate::ColorScheme::Light,
+            match_work: None,
+            media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
+        };
+        let parent = ComputedStyle::default();
+        let env = DeclEnv {
+            em: 16.0,
+            parent_font: 16.0,
+            ctx: &ctx,
+            parent: &parent,
+            parent_lh: 1.8,
+            sheet: &sheet,
+            flow: None,
+        };
+        let initial = ComputedStyle {
+            font_size: 16.0,
+            text_indent: Some(0.0),
+            ..ComputedStyle::default()
+        };
+        run(&env, &initial)
+    }
+
+    /// `later` が、先に当てた `earlier` の跡を残さないか。
+    pub(crate) fn erases(name: &str, earlier: &str, later: &str) -> bool {
+        with_env(|env, initial| {
+            let mut both = initial.clone();
+            apply_declaration(&mut both, name, earlier, env);
+            apply_declaration(&mut both, name, later, env);
+            let mut alone = initial.clone();
+            apply_declaration(&mut alone, name, later, env);
+            format!("{both:?}") == format!("{alone:?}")
+        })
+    }
+
+    /// 当てる前に物理の名前に読み替えるので、比べに来ない名前。
+    fn is_logical(name: &str) -> bool {
+        ["margin-", "padding-", "border-", "inset-"]
+            .iter()
+            .any(|group| {
+                name.strip_prefix(group)
+                    .is_some_and(|rest| rest.starts_with("block") || rest.starts_with("inline"))
+            })
+    }
+
+    /// `style` の性質 `name` を初期値に戻す。
+    fn reset(style: &mut ComputedStyle, name: &str, initial: &ComputedStyle, env: &DeclEnv<'_>) {
+        // `initial` を読まない当て方の性質は、初期値を書いて戻す。
+        const INITIALS: &[(&str, &str)] = &[
+            ("grid-auto-columns", "auto"),
+            ("grid-auto-rows", "auto"),
+            ("ruby-align", "space-around"),
+        ];
+        // `text-emphasis` のまとめ書きは、形と色だけを決める。表の写しは印の位置も戻すので、
+        // 中身の 2 つを戻す。
+        if name == "text-emphasis" {
+            for longhand in ["text-emphasis-style", "text-emphasis-color"] {
+                wide::apply(style, longhand, wide::Wide::Initial, initial, initial);
+            }
+            return;
+        }
+        if let Some((_, value)) = INITIALS.iter().find(|(known, _)| *known == name) {
+            apply_declaration(style, name, value, env);
+        } else if !wide::apply(style, name, wide::Wide::Initial, initial, initial) {
+            apply_declaration(style, name, "initial", env);
+        }
+    }
+
+    /// 読めない値が指定を変える当て方は、前の値を消すものに限る。足し込む当て方や、一部だけを
+    /// 消す当て方が入ると、効いていない宣言を勝ちと言ってしまう。性質が前に持っていた値が残るかは、
+    /// その性質を初期値に戻してから当てた結果と比べて見る。戻し方が欄の一部にしか届かない性質が
+    /// あるので、比べる指定に自分の名前がある性質は、その値を先に当てた結果とも比べる。
+    #[test]
+    fn an_unread_value_that_changes_a_style_erases_the_earlier_one() {
+        let probes = super::parse_decls(explain::PROBE_DECLS);
+        let mut wrong: Vec<&str> = SUPPORTED_PROPERTIES
+            .iter()
+            .copied()
+            .filter(|name| !is_logical(name))
+            .filter(|name| {
+                let own = probes.iter().find(|(probe, _, _)| &**probe == *name);
+                with_env(|env, initial| {
+                    let set = probe_base(initial, env);
+                    let mut over_set = (*set).clone();
+                    apply_declaration(&mut over_set, name, UNREAD, env);
+                    let mut over_reset = (*set).clone();
+                    reset(&mut over_reset, name, initial, env);
+                    apply_declaration(&mut over_reset, name, UNREAD, env);
+                    format!("{over_set:?}") != format!("{set:?}")
+                        && (format!("{over_set:?}") != format!("{over_reset:?}")
+                            || own.is_some_and(|(_, value, _)| !erases(name, value, UNREAD)))
+                })
+            })
+            .collect();
+        wrong.sort_unstable();
+        // `column-gap` は `KEEPS_EARLIER` で扱う。残りの 3 つは前の値に足す当て方で、跡は書き込む
+        // 先が決まらない名前として扱い、勝ちを言わない。
+        assert_eq!(wrong, ["column-gap", "rotate", "scale", "translate"]);
+        for name in ["translate", "rotate", "scale"] {
+            assert!(explain::written(name).iter().all(|w| !w.certain), "{name}");
+        }
+    }
+
+    /// 比べる指定は、扱う性質の全部が初期値でない。性質を足した時の抜けを見つける。
+    #[test]
+    fn the_probe_base_sets_every_supported_property() {
+        with_env(|env, initial| {
+            let set = probe_base(initial, env);
+            let before = format!("{set:?}");
+            let missing: Vec<&str> = SUPPORTED_PROPERTIES
+                .iter()
+                .copied()
+                // `font-size` は読み方で確かめ、`background-attachment` は組版が読まないので、
+                // 比べる指定を持たない。
+                .filter(|name| !["font-size", "background-attachment"].contains(name))
+                .filter(|name| !is_logical(name))
+                .filter(|name| {
+                    let mut back = (*set).clone();
+                    reset(&mut back, name, initial, env);
+                    format!("{back:?}") == before
+                })
+                .collect();
+            assert_eq!(missing, Vec::<&str>::new());
+        });
     }
 }

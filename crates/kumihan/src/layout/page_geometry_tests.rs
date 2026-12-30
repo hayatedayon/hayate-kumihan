@@ -1,7 +1,8 @@
 //! 余白の合成（`PageGeometry`）と、ページの箱を基準にする長さ。
 
 use super::PageGeometry;
-use crate::book::{Book, Chapter};
+use crate::book::Inner;
+use crate::book::{Book, ChapterPart};
 use crate::display::{ClipPath, DisplayItem, Page, Rect};
 use crate::{Engine, LayoutSettings, ScrollMode, WritingMode};
 
@@ -16,7 +17,7 @@ fn page(width: f32, height: f32, margin: f32) -> LayoutSettings {
 
 fn compose(s: &LayoutSettings, vertical: bool, rule: Option<[f32; 4]>) -> PageGeometry {
     let rule = rule.map_or([None; 4], |rule| rule.map(Some));
-    PageGeometry::compose(s, vertical, rule, crate::DEFAULT_MARGIN)
+    PageGeometry::compose(s, vertical, rule)
 }
 
 fn insets(g: PageGeometry) -> [f32; 4] {
@@ -107,12 +108,13 @@ fn every_item_moves_by_the_difference_of_the_margins() {
         <div class=\"cols\"><p>段組の文章を長く続けて書いて、二つの段に分けます。</p></div>\
         <div class=\"abs\">位置</div><p><math><mi>x</mi><mo>=</mo><mn>1</mn></math></p>\
         <aside epub:type=\"footnote\" id=\"n\"><p>注の本文</p></aside>";
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!(
                 "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>"
-            ),
+            )
+            .into(),
             linear: true,
             ..Default::default()
         }],
@@ -121,7 +123,8 @@ fn every_item_moves_by_the_difference_of_the_margins() {
             .abs { position: absolute; top: 2em; left: 3em } td { border: 1px solid }"
             .into(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let (_, engine, mut settings) = book_and_engine("");
     let mut session = engine.session(book).unwrap();
     for mode in [WritingMode::Horizontal, WritingMode::Vertical] {
@@ -165,7 +168,7 @@ fn the_content_rectangle_moves_with_the_page() {
     page.translate(5.0, -5.0);
     assert_eq!(page.content_rect(), Rect::new(45.0, 5.0, 540.0, 860.0));
     assert_eq!(
-        Page::new(100.0, 200.0).content_rect(),
+        Page::new((100.0, 200.0)).content_rect(),
         Rect::new(0.0, 0.0, 100.0, 200.0)
     );
     let scroll = session
@@ -188,15 +191,15 @@ fn the_same_margin_on_both_sides_gives_the_same_area_as_twice_the_margin() {
 /// `vh` と `vw` は、余白を引く前のページの大きさを指す。
 #[test]
 fn viewport_units_read_the_page_whatever_the_margins() {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: "<html><body><p><span style=\"font-size:5vw\">あ</span><span style=\"font-size:5vh\">い</span></p></body></html>".into(),
+            xhtml: "<html><body><p><span style=\"font-size:5vw\">あ</span><span style=\"font-size:5vh\">い</span></p></body></html>".to_string().into(),
             linear: true,
             ..Default::default()
         }],
         ..Default::default()
-    };
+    }.into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -228,16 +231,19 @@ fn viewport_units_read_the_page_whatever_the_margins() {
 
 /// テスト用の字体だけで、1 章の本を組むエンジンと設定。
 fn book_and_engine(css: &str) -> (Book, Engine, LayoutSettings) {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: "<html><body><p>あいうえお</p></body></html>".into(),
+            xhtml: "<html><body><p>あいうえお</p></body></html>"
+                .to_string()
+                .into(),
             linear: true,
             ..Default::default()
         }],
         css: format!("p {{ margin: 0; text-indent: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -271,8 +277,8 @@ fn a_percentage_in_the_page_rule_is_of_the_side_it_is_on() {
             &sheet,
             &settings,
             vertical,
-            &super::RunShared::for_call(None),
-            &std::cell::Cell::new(u64::MAX),
+            &super::RunShared::for_call(None, Default::default()),
+            &super::RunState::new(&super::RunLimits::default()),
         );
         assert_eq!(insets(geometry), [90.0, 30.0, 180.0, 90.0]);
     }
@@ -331,7 +337,9 @@ fn a_scroll_ends_with_the_margins_of_its_text() {
 #[test]
 fn a_vertical_scroll_moves_the_clip_with_its_text() {
     let (mut book, engine, mut settings) = book_and_engine("div { overflow: hidden }");
-    book.chapters[0].xhtml = "<html><body><div><p>あいうえお</p></div></body></html>".into();
+    book.chapters[0].xhtml = "<html><body><div><p>あいうえお</p></div></body></html>"
+        .to_string()
+        .into();
     settings.writing_mode = Some(WritingMode::Vertical);
     let page = engine
         .session(book)

@@ -10,16 +10,20 @@ use crate::css::OverflowWrap;
 
 /// 字の語を、行の途中でどう分けてよいか（`word-break: break-all` と `overflow-wrap`）。
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) enum WordWrap {
     Normal,
     BreakWord,
     Anywhere,
     BreakAll,
+    /// `line-break: anywhere`。`break-all` と違い、禁則もどの字の並びの決まりも掛けない。
+    LineAnywhere,
 }
 
 impl WordWrap {
-    pub(super) fn of(break_all: bool, overflow_wrap: OverflowWrap) -> Self {
+    pub(super) fn of(line_anywhere: bool, break_all: bool, overflow_wrap: OverflowWrap) -> Self {
         match overflow_wrap {
+            _ if line_anywhere => Self::LineAnywhere,
             _ if break_all => Self::BreakAll,
             OverflowWrap::BreakWord => Self::BreakWord,
             OverflowWrap::Anywhere => Self::Anywhere,
@@ -28,12 +32,27 @@ impl WordWrap {
     }
 }
 
+impl WordWrap {
+    /// 語の区切りを見ずに、どの字の間でも折り返すか。
+    pub(super) fn breaks_in_words(self) -> bool {
+        matches!(self, Self::BreakAll | Self::LineAnywhere)
+    }
+}
+
+/// UTF-8 でこのバイトから始まる字に、[`in_spaced_script`] の字がありうるか。欧文（`0xD3` まで）と
+/// 仮名と漢字とハングル（`0xE3`〜`0xE9`、`0xEB`〜`0xEE`）には無い。
+fn may_lead_spaced(byte: u8) -> bool {
+    matches!(byte, 0xd4..=0xe2 | 0xea | 0xef..=0xff)
+}
+
 /// 空白などで語を分けて書き、語の途中で折り返さない文字の字か。
+#[inline]
 fn is_spaced_script_letter(c: char) -> bool {
     in_spaced_script(c) && c.is_alphanumeric()
 }
 
 /// 分かち書きする文字の区画の字か（記号と数字も含む）。
+#[inline]
 pub(super) fn in_spaced_script(c: char) -> bool {
     matches!(u32::from(c),
         // アルメニア・ヘブライ・アラビア・シリア・ターナ・ンコ・サマリア・マンダ
@@ -53,7 +72,8 @@ pub(super) fn in_spaced_script(c: char) -> bool {
 /// 分かち書きする文字の語を含む `text` の字形に、切らない印を付ける。`text` は整形した文字列で、
 /// `base_offset` はその先頭の字の位置。そういう字が無ければ、何も確保せずに戻る。
 pub(super) fn mark_spaced_words(glyphs: &mut [Glyph], text: &str, base_offset: usize) {
-    if !text.chars().any(is_spaced_script_letter) {
+    // 欧文だけ、仮名と漢字だけの並びは、字にほどかずに戻る。
+    if !text.bytes().any(may_lead_spaced) || !text.chars().any(is_spaced_script_letter) {
         return;
     }
     // 字ごとの「この字の前で切らない」。UAX #14 の切れ目から切れ目までの区切りに分かち書きの字が
@@ -74,12 +94,13 @@ pub(super) fn mark_spaced_words(glyphs: &mut [Glyph], text: &str, base_offset: u
     for g in glyphs {
         let at = index(g);
         // 同じ字の範囲の字形（1 つの字の形を分けて描くもの）は、切らない。
-        g.joined = previous.is_some_and(|(before, ch)| {
+        let joins = previous.is_some_and(|(before, ch)| {
             before == at
                 || (!ch.is_whitespace()
                     && !g.ch.is_whitespace()
                     && joined.get(at.max(before)).copied().unwrap_or(false))
         });
+        g.marks.set_joined(joins);
         previous = Some((at, g.ch));
     }
 }
@@ -98,8 +119,17 @@ fn text_glyphs(item: &Item) -> Option<&[Glyph]> {
         Item::Glyph(g) if !g.ch.is_whitespace() || is_word_joiner(g.ch) => {
             Some(std::slice::from_ref(g))
         }
-        Item::Sideways(glyphs) if !glyphs.is_empty() => Some(glyphs),
+        Item::Sideways(glyphs, _) if !glyphs.is_empty() => Some(glyphs),
         _ => None,
+    }
+}
+
+/// [`join_chain`] の項目の字形。`text_glyphs` が返すと分かっているので、空白かは調べ直さない。
+fn chain_glyphs(item: &Item) -> &[Glyph] {
+    match item {
+        Item::Glyph(g) => std::slice::from_ref(g),
+        Item::Sideways(glyphs, _) => glyphs,
+        _ => &[],
     }
 }
 
@@ -108,43 +138,85 @@ fn text_glyphs(item: &Item) -> Option<&[Glyph]> {
 pub(super) fn join_across_items(items: &mut [Item], vertical: bool) {
     let mut start = 0;
     while start < items.len() {
-        let len = items[start..]
-            .iter()
-            .take_while(|i| text_glyphs(i).is_some())
-            .count();
+        // 並びの長さと、分かち書きする文字の字があるかを 1 回で調べる。
+        let mut len = 0;
+        let mut spaced = false;
+        for glyphs in items[start..].iter().map_while(text_glyphs) {
+            len += 1;
+            spaced |= glyphs
+                .iter()
+                .any(|g| !g.marks.annotation() && is_spaced_script_letter(g.ch));
+        }
         if len > 1 {
-            join_chain(&mut items[start..start + len], vertical);
+            join_chain(&mut items[start..start + len], vertical, spaced);
         }
         start += len.max(1);
     }
+    if vertical {
+        join_slash_digits(items);
+    }
 }
 
-fn join_chain(chain: &mut [Item], vertical: bool) {
-    let breaks = spaced_breaks(chain);
+/// 縦中横の数字と `/` の間では折り返さない（日付や分数）。
+fn join_slash_digits(items: &mut [Item]) {
+    // 縦中横はまれなので、その項目の前後だけを調べる。
+    for i in 0..items.len() {
+        let Item::Tcy { glyphs, .. } = &items[i] else {
+            continue;
+        };
+        let slash = |item: Option<&Item>| matches!(item, Some(Item::Glyph(g)) if g.ch == '/');
+        let before =
+            i > 0 && glyphs.first().is_some_and(|d| d.ch.is_numeric()) && slash(items.get(i - 1));
+        let after = slash(items.get(i + 1));
+        for at in [before.then_some(i), after.then_some(i + 1)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(g) = items[at].first_glyph_mut() {
+                g.marks.set_joined(true);
+            }
+        }
+    }
+}
+
+/// 隣り合う字 `a`・`b` が欧文の語の続きで、間で行を折り返さないか。
+pub(super) fn continues_latin_word(a: &Glyph, b: &Glyph, vertical: bool) -> bool {
+    // 縦書きでは、横倒しにする字の並びを語にする（立てる字は 1 字ずつ折れる）。
+    let word = |c: char| is_word_letter(c) || is_word_joiner(c);
+    // 本文の大半は語の字かで外れるので、それを先に見る。
+    word(a.ch)
+        && word(b.ch)
+        && (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
+        // 引用符どうしは字ごと。改行できない空白の前後では、要素が無くても折れない。
+        && !(is_word_joiner(a.ch)
+            && is_word_joiner(b.ch)
+            && !a.ch.is_whitespace()
+            && !b.ch.is_whitespace())
+        // URL などは `/` の後の字の前で折り返せる。
+        && !super::breaks_after_slash(a.ch, b.ch)
+}
+
+/// `chain` は [`text_glyphs`] が返す項目だけの並び。`has_spaced` は、分かち書きする文字の字があるか。
+fn join_chain(chain: &mut [Item], vertical: bool, has_spaced: bool) {
+    let breaks = has_spaced.then(|| spaced_breaks(chain));
     for i in 1..chain.len() {
         let (before, after) = chain.split_at_mut(i);
         let (Some(a), Some(b)) = (
-            text_glyphs(&before[i - 1]).and_then(<[Glyph]>::last),
-            text_glyphs(&after[0]).and_then(<[Glyph]>::first),
+            chain_glyphs(&before[i - 1]).last(),
+            chain_glyphs(&after[0]).first(),
         ) else {
             continue;
         };
-        if b.joined || a.wrap == WordWrap::BreakAll || b.wrap == WordWrap::BreakAll {
+        if b.marks.joined() || a.wrap.breaks_in_words() || b.wrap.breaks_in_words() {
             continue;
         }
-        // 欧文の語。縦書きの欧文は 1 字ずつ組み、要素が無くても字の間で折れるので、横書きだけ。
-        let word = |c: char| is_word_letter(c) || is_word_joiner(c);
-        let latin = !vertical
-            && word(a.ch)
-            && word(b.ch)
-            // 引用符どうしは字ごと。改行できない空白の前後では、要素が無くても折れない。
-            && !(is_word_joiner(a.ch)
-                && is_word_joiner(b.ch)
-                && !a.ch.is_whitespace()
-                && !b.ch.is_whitespace());
+        // 本文の大半はここで外れる。関数は展開されないので、呼ぶ前に 1 字目を見る。
+        let latin =
+            (is_word_letter(a.ch) || is_word_joiner(a.ch)) && continues_latin_word(a, b, vertical);
         // 分かち書きする文字。2 つの字の範囲の間に、UAX #14 の切れ目が無いこと。
-        let spaced = !a.annotation
-            && !b.annotation
+        let spaced = breaks.is_some()
+            && !a.marks.annotation()
+            && !b.marks.annotation()
             && (in_spaced_script(a.ch) || in_spaced_script(b.ch))
             && breaks.as_ref().is_some_and(|breaks| {
                 let (low, high) = (
@@ -156,40 +228,55 @@ fn join_chain(chain: &mut [Item], vertical: bool) {
             });
         if latin || spaced {
             if let Some(g) = after[0].first_glyph_mut() {
-                g.joined = true;
+                g.marks.set_joined(true);
             }
         }
     }
 }
 
 /// 分かち書きする文字を含む並びの、本文の順の文字列で折り返せる所（字の位置。小さい順）。
-/// そういう字が無ければ `None`。
-fn spaced_breaks(chain: &[Item]) -> Option<Vec<u32>> {
+fn spaced_breaks(chain: &[Item]) -> Vec<u32> {
     let glyphs = || {
         chain
             .iter()
             .filter_map(text_glyphs)
             .flatten()
-            .filter(|g| !g.annotation)
+            .filter(|g| !g.marks.annotation())
     };
-    if !glyphs().any(|g| is_spaced_script_letter(g.ch)) {
-        return None;
-    }
     let mut chars: Vec<(u32, char)> = glyphs().map(|g| (g.char_offset, g.ch)).collect();
     chars.sort_by_key(|&(at, _)| at);
     chars.dedup_by_key(|&mut (at, _)| at);
-    let text: String = chars.iter().map(|&(_, c)| c).collect();
-    let offsets: Vec<(usize, u32)> = text
-        .char_indices()
-        .zip(&chars)
-        .map(|((byte, _), &(at, _))| (byte, at))
-        .collect();
-    Some(
-        unicode_linebreak::linebreaks(&text)
-            .filter_map(|(byte, _)| {
-                let i = offsets.binary_search_by_key(&byte, |&(b, _)| b).ok()?;
-                Some(offsets[i].1)
-            })
-            .collect(),
-    )
+    let mut text = String::with_capacity(chars.iter().map(|&(_, c)| c.len_utf8()).sum());
+    text.extend(chars.iter().map(|&(_, c)| c));
+    // 切れ目はバイトの位置の小さい順に来るので、字を前から 1 度だけたどって字の位置に直す。
+    let mut rest = chars.iter();
+    let mut next = rest.next();
+    let mut start = 0;
+    unicode_linebreak::linebreaks(&text)
+        .filter_map(|(byte, _)| {
+            while let Some(&(_, c)) = next.filter(|_| start < byte) {
+                start += c.len_utf8();
+                next = rest.next();
+            }
+            next.filter(|_| start == byte).map(|&(at, _)| at)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 先頭のバイトで読み飛ばす字に、分かち書きする文字の字は無い。
+    #[test]
+    fn every_spaced_script_character_has_a_lead_byte_that_is_looked_at() {
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let lead = c.encode_utf8(&mut [0; 4]).as_bytes()[0];
+            assert!(
+                !in_spaced_script(c) || may_lead_spaced(lead),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
 }

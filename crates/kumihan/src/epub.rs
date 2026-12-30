@@ -4,8 +4,14 @@
 //! plus the book's CSS text and image resources. CSS interpretation
 //! lives in [`crate::css`]; this module only extracts raw material.
 
-use crate::book::{BookParts, ChapterPart};
+use crate::book::prepare::{self, scan_epub_types, SheetRead};
+use crate::book::{
+    resolve_toc, BookParts, ChapterMarks, ChapterPart, PICTURE_CHAPTERS_SINCE,
+    UNREADABLE_CHAPTERS_SINCE,
+};
 use crate::data_url::sha1;
+use crate::formats::{is_picture_media, picture_xhtml};
+use crate::resource::{Heads, Held};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -15,49 +21,21 @@ use crate::book::*;
 use crate::html::*;
 use crate::image::image_dimensions;
 use crate::info::Protection;
-use crate::location::CharOffset;
+use crate::overlay_data::{OverlayBudget, OverlayBuilder, OverlayData, TextAt};
 use crate::package::*;
 
-/// All `epub:type` values in a document, deduplicated in
-/// document order (capped). A lightweight attribute scan; the
-/// full parse keeps per-element types in `ElemRef`.
-fn scan_epub_types(xhtml: &str) -> Vec<String> {
-    let mut types: Vec<String> = Vec::new();
-    let mut rest = xhtml;
-    while let Some(pos) = rest.find("epub:type") {
-        rest = &rest[pos + "epub:type".len()..];
-        let trimmed = rest.trim_start();
-        let Some(after_eq) = trimmed.strip_prefix('=') else {
-            continue;
-        };
-        let after_eq = after_eq.trim_start();
-        let Some(quote) = after_eq.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            continue;
-        };
-        let Some(end) = after_eq[1..].find(quote) else {
-            break;
-        };
-        for value in after_eq[1..1 + end].split_whitespace() {
-            if types.len() >= 256 {
-                return types;
-            }
-            if value.len() <= 128 && !types.iter().any(|t| t == value) {
-                types.push(value.to_string());
-            }
-        }
-        rest = &after_eq[1 + end..];
-    }
-    types
+/// The renditions that `META-INF/container.xml` of an EPUB declares, to choose
+/// one with [`OpenOptions::with_rendition_index`](crate::OpenOptions::with_rendition_index).
+///
+/// Only the container is needed, so the list is returned even when the package
+/// document of the default rendition cannot be read, where [`open_info`](crate::open_info)
+/// and opening the book fail. No rendition is marked as selected. A `.txt` or
+/// `.text` file has none and gives an empty list. The first 64 are listed.
+pub fn list_epub_renditions(path: &Path) -> Result<Vec<PublicationRendition>> {
+    crate::book::guard(|| list_epub_renditions_unguarded(path))
 }
 
-/// List the renditions of an EPUB without opening one.
-/// Aozora text files have a single implicit rendition and
-/// return an empty list.
-pub fn list_renditions(path: &Path) -> Result<Vec<PublicationRendition>> {
-    crate::book::guard(|| list_renditions_unguarded(path))
-}
-
-fn list_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRendition>> {
+fn list_epub_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRendition>> {
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("text"))
@@ -69,19 +47,39 @@ fn list_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRendition>> {
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
     }
-    let container = read_entry(&mut zip, "META-INF/container.xml")?;
+    let container = read_xml_entry(&mut zip, "META-INF/container.xml")?;
     let mut renditions = parse_container(&container);
+    renditions.truncate(MAX_RENDITIONS);
     enrich_renditions(&mut zip, &mut renditions);
     Ok(renditions)
 }
 
 /// Page size declared by an XHTML viewport meta or an SVG
-/// viewBox/width/height, when present.
+/// viewBox/width/height, when present. The SVG counts only when it is all the
+/// page shows: a figure among text does not say how large the page is.
 fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
     let mut reader = quick_xml::Reader::from_str(xhtml);
+    let mut svg_size = None;
+    // 開いている `svg` の深さと、`head` などの中にいる深さ。
+    let (mut svg, mut unseen) = (0usize, 0usize);
     loop {
         match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
+            Ok(
+                event @ (quick_xml::events::Event::Start(_) | quick_xml::events::Event::Empty(_)),
+            ) => {
+                let opens = matches!(event, quick_xml::events::Event::Start(_));
+                let (quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) =
+                    event
+                else {
+                    continue;
+                };
+                if opens {
+                    match e.name().as_ref() {
+                        "svg" => svg += 1,
+                        "head" | "script" | "style" => unseen += 1,
+                        _ => {}
+                    }
+                }
                 match e.name().as_ref() {
                     "meta" if attr(&e, "name").as_deref() == Some("viewport") => {
                         if let Some(content) = attr(&e, "content") {
@@ -98,7 +96,10 @@ fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
                                 .filter_map(|p| p.parse().ok())
                                 .collect();
                             if parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0 {
-                                return Some((parts[2].round() as u32, parts[3].round() as u32));
+                                svg_size.get_or_insert((
+                                    parts[2].round() as u32,
+                                    parts[3].round() as u32,
+                                ));
                             }
                         }
                         let parse_dim = |v: Option<String>| {
@@ -109,14 +110,112 @@ fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
                         if let (Some(w), Some(h)) =
                             (parse_dim(attr(&e, "width")), parse_dim(attr(&e, "height")))
                         {
-                            return Some((w, h));
+                            svg_size.get_or_insert((w, h));
                         }
                     }
+                    "img" if svg == 0 => return None,
                     _ => {}
                 }
             }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
+            Ok(event) if svg == 0 && unseen == 0 && shows_a_letter(&event) => return None,
+            Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
+                "svg" => svg = svg.saturating_sub(1),
+                "head" | "script" | "style" => unseen = unseen.saturating_sub(1),
+                _ => {}
+            },
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return svg_size,
             _ => {}
+        }
+    }
+}
+
+/// `event` が、見える字を持つ字のまとまり（字、CDATA、文字参照）か。空白とゼロ幅の字は見えない。
+/// 参照は解いた字で見て、知らない名前は字が見えるとする。
+fn shows_a_letter(event: &quick_xml::events::Event<'_>) -> bool {
+    use quick_xml::events::Event;
+    fn invisible(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}')
+    }
+    match event {
+        Event::Text(text) => !text.chars().all(invisible),
+        Event::CData(data) => !data.chars().all(invisible),
+        // `nbsp` と数値の参照は、字の並びを作らずに答える。
+        Event::GeneralRef(name) => match &**name {
+            "nbsp" => false,
+            name => match name.strip_prefix('#') {
+                Some(number) => {
+                    crate::xml_text::character_reference(number).is_none_or(|c| !invisible(c))
+                }
+                None => !crate::xml_text::XmlText::default()
+                    .decoded(format!("&{name};"))
+                    .chars()
+                    .all(invisible),
+            },
+        },
+        _ => false,
+    }
+}
+
+/// `<img src>` か SVG の `<image href>` の、本の中を指す参照。
+fn local_image_reference(e: &quick_xml::events::BytesStart<'_>) -> Option<(&'static str, String)> {
+    let (name, reference) = match e.name().as_ref() {
+        "img" => ("src", attr(e, "src")?),
+        "image" => ("href", attr(e, "href").or_else(|| attr(e, "xlink:href"))?),
+        _ => return None,
+    };
+    let reference = decode_entities(&reference);
+    let lower = reference.to_ascii_lowercase();
+    let local =
+        !lower.starts_with("data:") && !lower.contains("://") && !reference.trim().is_empty();
+    local.then_some((name, reference))
+}
+
+/// ページの最初の画像の要素と、大きさの決め方。
+pub(crate) enum PageImageElement {
+    /// SVG の `image`。`stretched` は、その `svg` か `image` が `preserveAspectRatio="none"`。
+    Svg { stretched: bool },
+    /// `img`。`width`・`height` は属性があるか。
+    Img { width: bool, height: bool },
+}
+
+/// 最初の `img` か SVG の `image`。
+pub(crate) fn page_image_element(xhtml: &str) -> Option<PageImageElement> {
+    use quick_xml::events::Event;
+
+    let none = |e: &quick_xml::events::BytesStart<'_>| {
+        attr(e, "preserveAspectRatio").is_some_and(|v| v.trim() == "none")
+    };
+    let mut reader = quick_xml::Reader::from_str(xhtml);
+    reader.config_mut().check_end_names = false;
+    // 開いている `svg` が引き伸ばすか。
+    let mut stretched: Vec<bool> = Vec::new();
+    loop {
+        let (e, empty) = match reader.read_event() {
+            Ok(Event::Start(e)) => (e, false),
+            Ok(Event::Empty(e)) => (e, true),
+            Ok(Event::End(e)) => {
+                if e.name().as_ref() == "svg" {
+                    stretched.pop();
+                }
+                continue;
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => continue,
+        };
+        if local_image_reference(&e).is_some() {
+            return Some(if e.name().as_ref() == "img" {
+                PageImageElement::Img {
+                    width: attr(&e, "width").is_some(),
+                    height: attr(&e, "height").is_some(),
+                }
+            } else {
+                PageImageElement::Svg {
+                    stretched: none(&e) || stretched.last() == Some(&true),
+                }
+            });
+        }
+        if e.name().as_ref() == "svg" && !empty {
+            stretched.push(none(&e));
         }
     }
 }
@@ -125,28 +224,114 @@ fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
 /// page document, resolved against the page href. External and
 /// data: references are skipped.
 fn first_page_image_href(xhtml: &str, page_href: &str) -> Option<String> {
+    let base = crate::html::Base::of_chapter(page_href, xhtml);
     let mut reader = quick_xml::Reader::from_str(xhtml);
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
-                let reference = match e.name().as_ref() {
-                    "img" => attr(&e, "src"),
-                    "image" => attr(&e, "href").or_else(|| attr(&e, "xlink:href")),
-                    _ => None,
-                };
-                if let Some(reference) = reference {
-                    let reference = decode_entities(&reference);
-                    let lower = reference.to_ascii_lowercase();
-                    if !lower.starts_with("data:")
-                        && !lower.contains("://")
-                        && !reference.trim().is_empty()
-                    {
+                if let Some((name, mut reference)) = local_image_reference(&e) {
+                    if let Some(base) = &base {
+                        reference = base.attribute(name, &reference, false).into_owned();
+                    }
+                    // 本の外の `<base>` の下の参照は、本の画像ではない。
+                    if !crate::book::is_outside_url(&reference) {
                         return Some(resolve(page_href, &reference));
                     }
                 }
             }
             Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
             _ => {}
+        }
+    }
+}
+
+/// 画像を 1 枚置くだけでは中身が失われるページか。見える字（SVG の `<text>` を含む）があるか、
+/// 画像が 2 枚以上あれば `true`。読み切れない文書も、字を失わないほうに倒して `true`。
+/// `head`・`script`・`style`、SVG の `title`・`desc`・`metadata`、`hidden` か
+/// `style` で隠した要素の中の字と、`noscript`・`audio`・`video`・`object` の代わりの字は数えない。
+/// SVG の図形（`a` と `defs` の中の物は除く）と `foreignObject` があるページも `true`。
+fn page_has_more_than_image(xhtml: &str) -> bool {
+    use quick_xml::events::Event;
+
+    // 閉じていないタグを探して遡る深さの上限。壊れた文書で手間が文の長さの 2 乗にならないようにする。
+    const MAX_UNCLOSED: usize = 64;
+    let mut reader = quick_xml::Reader::from_str(xhtml);
+    reader.config_mut().check_end_names = false;
+    // 開いている要素と、その中で効く指定。祖先のぶんは子へ引き継ぎ、遡って調べ直さない。
+    #[derive(Clone, Copy, Default)]
+    struct Within {
+        /// 中の字が見えない。
+        hidden: bool,
+        /// `svg` の中。
+        svg: bool,
+        /// `a` や `defs` などの中。
+        undrawn: bool,
+    }
+    let mut open: Vec<(String, Within)> = Vec::new();
+    let mut images = 0usize;
+    // `a` の中の図形は押せる所を示すだけ、`defs` などの中の図形は描かれない。
+    let draws = |name: &str, within: Within| {
+        let shape = matches!(
+            name,
+            "rect" | "path" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
+        );
+        (shape || name == "foreignObject") && within.svg && !within.undrawn
+    };
+    loop {
+        // 取り消されたら、途中の答えは呼んだ側が捨てる。
+        if crate::cancel::is_cancelled() {
+            return true;
+        }
+        let within = open.last().map(|(_, within)| *within).unwrap_or_default();
+        let hidden = within.hidden;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                images += usize::from(local_image_reference(&e).is_some());
+                let name = e.name().as_ref().to_string();
+                if !hidden && draws(&name, within) {
+                    return true;
+                }
+                let svg = within.svg || name == "svg";
+                let hides = match svg {
+                    true => crate::fixed_links::hides_in_svg(&name, &e),
+                    false => crate::fixed_links::hides(&name, &e),
+                };
+                let hidden = hidden || hides;
+                let within = Within {
+                    hidden,
+                    svg,
+                    undrawn: within.undrawn
+                        || matches!(
+                            name.as_str(),
+                            "a" | "defs" | "clipPath" | "mask" | "pattern" | "marker" | "symbol"
+                        ),
+                };
+                open.push((name, within));
+            }
+            Ok(Event::Empty(e)) => {
+                if !hidden && draws(e.name().as_ref(), within) {
+                    return true;
+                }
+                images += usize::from(local_image_reference(&e).is_some());
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name();
+                if let Some(back) = open
+                    .iter()
+                    .rev()
+                    .take(MAX_UNCLOSED)
+                    .position(|(open, _)| open == name.as_ref())
+                {
+                    open.truncate(open.len() - back - 1);
+                }
+            }
+            Ok(event) if !hidden && shows_a_letter(&event) => return true,
+            Ok(Event::Eof) => return images > 1,
+            Err(_) => return true,
+            _ => {}
+        }
+        if images > 1 {
+            return true;
         }
     }
 }
@@ -181,7 +366,11 @@ fn read_declared_font<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) 
     (buf.len() as u64 <= declared).then_some(buf)
 }
 
+#[cfg(test)]
+mod base_element_tests;
 /// How much the reading of fonts has expanded, for the tests.
+#[cfg(test)]
+mod style_font_tests;
 #[cfg(test)]
 pub(crate) mod tests_expanded {
     thread_local! {
@@ -197,9 +386,10 @@ pub(crate) mod tests_expanded {
 
 /// The EPUB reader proper: the same for a file and for bytes in memory.
 pub(crate) fn open_epub_archive<R: Read + Seek>(
-    source: R,
+    mut source: R,
     options: &OpenOptions,
 ) -> Result<BookParts> {
+    let holds = source.seek(std::io::SeekFrom::End(0))?;
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -231,7 +421,10 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         unique_id,
         overlay_durations,
     } = parse_package(&opf)?;
-    let encryption = read_entry(&mut zip, "META-INF/encryption.xml").ok();
+    let media = manifest
+        .values()
+        .any(|item| crate::resource::is_media(&item.media));
+    let encryption = read_xml_entry(&mut zip, "META-INF/encryption.xml").ok();
     let encrypted = encryption
         .as_deref()
         .map(|xml| encrypted_paths(xml, &opf_path))
@@ -241,12 +434,32 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         .map(|xml| parse_encryption(xml, &opf_path))
         .unwrap_or_default();
 
+    // 保護と表紙の印は、資源を読む前に決める。書誌だけ読む道と同じ順で頭を見るので、
+    // 見る量が上限に着いても答えが割れない。
+    let mut heads = Heads::new();
+    let protection = protection_of(
+        &encrypted,
+        &opf_path,
+        &manifest,
+        spine.iter().map(|(idref, ..)| idref.as_str()),
+        fixed_layout,
+        |name, kind| heads.plain(&mut zip, name, kind) != Some(true),
+    )?;
+    let cover_sealed = cover_is_sealed(
+        &mut heads,
+        &mut zip,
+        &encrypted,
+        &opf_path,
+        &manifest,
+        cover_id.as_deref(),
+    );
+
     let mut warnings = Warnings::default();
 
     // Collect CSS text; scan it for writing-mode. manifest に書かれた順に
     // 集める（CSS は後に書いたものが勝つので、順が表示を決める）。
     let ManifestCss {
-        all: css_all,
+        all: mut css_all,
         files: mut css_files,
         vertical: mut css_vertical,
         unread,
@@ -273,6 +486,13 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                 continue;
             }
             if item.href.contains("://") {
+                continue;
+            }
+            // 暗号のままのバイト列は持たない。一覧に載っていても中身が字体なら持つ。
+            crate::cancel::check()?;
+            if encrypted.contains(&full) && heads.plain(&mut zip, &full, Held::Font) == Some(false)
+            {
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(&full));
                 continue;
             }
             // Fonts are counted in the order of the manifest, and one that
@@ -310,9 +530,29 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         }
     }
 
+    // シートの `data:` の字体。CSS は名前に置き換えた物を持つ。
+    let mut data_fonts =
+        crate::chapter_fonts::DataFonts::new(total_font_bytes, options.font_byte_limit());
+    let mut renamed = false;
+    for (href, css) in &mut css_files {
+        let before = css.len();
+        data_fonts.take(href, css);
+        renamed |= css.len() != before;
+    }
+    if renamed {
+        css_all.clear();
+        for (_, css) in &css_files {
+            css_all.push_str(css);
+            css_all.push('\n');
+        }
+    }
+    data_fonts.add_to(&mut fonts, &mut warnings);
+
     // Collect image resources.
-    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
     let mut total_image_bytes = 0usize;
+    // 項目が言う大きさを先に取る量の残り。
+    let mut reserve = options.image_byte_limit() as u64;
     for item in manifest.values() {
         let item = effective_item(&manifest, item);
         if item.media.starts_with("image/") {
@@ -320,7 +560,13 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
             if images.contains_key(&full) {
                 continue;
             }
-            if let Some(buf) = read_resource(&mut zip, &full) {
+            crate::cancel::check()?;
+            if encrypted.contains(&full) && heads.plain(&mut zip, &full, Held::Image) == Some(false)
+            {
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(&full));
+                continue;
+            }
+            if let Some(buf) = read_resource_shared(&mut zip, &full, holds, &mut reserve) {
                 total_image_bytes += buf.len();
                 if total_image_bytes > options.image_byte_limit() {
                     return Err(Error::limit_exceeded("total image size"));
@@ -341,7 +587,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     for (idref, ..) in &spine {
         if manifest.contains_key(idref) {
             let item = effective_item(&manifest, &manifest[idref]);
-            if !is_chapter_media(&item.media) {
+            if !is_chapter_media(&item.media) && !is_picture_media(&item.media) {
                 let href = resolve(&opf_path, &item.href);
                 warnings.push(BookWarningKind::ResourceUnsupported, Some(&href));
             }
@@ -361,31 +607,74 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         if chapters.len() >= options.chapter_limit() {
             return Err(Error::limit_exceeded("chapter count"));
         }
-        let read = read_entry(&mut zip, &entry.href);
-        if read.is_err() {
-            let kind = match unread_kind(&mut zip, &entry.href, MAX_ENTRY_BYTES) {
-                BookWarningKind::ResourceMissing => BookWarningKind::ChapterMissing,
-                other => other,
-            };
-            warnings.push(kind, Some(&entry.href));
-        }
-        if let Ok(xhtml) = read {
-            total_chapter_bytes += xhtml.len();
-            if total_chapter_bytes > options.chapter_byte_limit() {
-                return Err(Error::limit_exceeded("total chapter size"));
+        let read = if !entry.picture {
+            read_entry(&mut zip, &entry.href)
+        } else if zip.index_for_name(&entry.href).is_some() {
+            // 絵の中身は上で画像として読んである。
+            Ok(picture_xhtml(&entry.href))
+        } else {
+            Err(Error::missing("spine image"))
+        };
+        // 読めない章も章の列に残し、番号がずれないようにする。
+        let (xhtml, unreadable) = match read {
+            Ok(xhtml) => (xhtml, None),
+            Err(error) => {
+                let kind = match unread_kind(&mut zip, &entry.href, MAX_ENTRY_BYTES) {
+                    BookWarningKind::ResourceMissing => BookWarningKind::ChapterMissing,
+                    other => other,
+                };
+                warnings.push(kind, Some(&entry.href));
+                // 開いた後に読み直すことは無いので、一時の失敗の種類は残さない。
+                let kind = match error.kind() {
+                    crate::ErrorKind::Io => crate::ErrorKind::Corrupt,
+                    kind => kind,
+                };
+                (String::new(), Some(kind))
             }
-            let semantic_types = scan_epub_types(&xhtml);
-            chapters.push(ChapterPart {
-                href: entry.href,
-                xhtml,
-                semantic_types,
-                linear: entry.linear,
-                spine_index: entry.spine_index,
-                idref: Some(entry.idref),
-                continued: false,
-                itemref_id: entry.itemref_id,
-            });
+        };
+        total_chapter_bytes += xhtml.len();
+        if total_chapter_bytes > options.chapter_byte_limit() {
+            return Err(Error::limit_exceeded("total chapter size"));
         }
+        let (semantic_types, types_left_out) = scan_epub_types(&xhtml);
+        if types_left_out {
+            warnings.push(
+                BookWarningKind::LimitReached(crate::Limit::MetadataEntries),
+                None,
+            );
+        }
+        // 絵の章の本文は `href` から作るので、項目の印は持たない。読めない章に印を付けると、
+        // 読めた時と保存の鍵が同じになる。
+        let entry_stamp = (!entry.picture && unreadable.is_none())
+            .then(|| zip.index_for_name(&entry.href))
+            .flatten()
+            .and_then(|at| zip.by_index_data(at).ok())
+            .map(|found| (found.crc32(), found.size()));
+        let added_in = if unreadable.is_some() {
+            UNREADABLE_CHAPTERS_SINCE
+        } else if entry.picture {
+            PICTURE_CHAPTERS_SINCE
+        } else {
+            0
+        };
+        let marks = ChapterMarks {
+            entry_stamp,
+            unreadable,
+            svg_text: entry.svg,
+            picture: entry.picture,
+            added_in,
+        };
+        chapters.push(ChapterPart {
+            marks,
+            href: entry.href,
+            xhtml: xhtml.into(),
+            semantic_types,
+            linear: entry.linear,
+            spine_index: entry.spine_index,
+            idref: Some(entry.idref),
+            continued: false,
+            itemref_id: entry.itemref_id,
+        });
     }
 
     // Per-chapter stylesheets: linked sheets and <style>
@@ -393,204 +682,41 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     // A chapter that declares none falls back to the book-wide
     // CSS (None). Sheets pulled in here join css_files so
     // @font-face resolution sees them too.
-    let mut chapter_css: Vec<Option<String>> = Vec::with_capacity(chapters.len());
-    {
-        let mut raw_cache: HashMap<String, Option<String>> = css_files
-            .iter()
-            .map(|(href, css)| (href.clone(), Some(css.clone())))
-            .collect();
-        // 章が読む CSS の合計（異なるファイルごとに 1 回数える）と、章ごとにつないだ
-        // CSS の合計。どちらも上限を超えたら、それ以降の章は本全体の CSS だけで組む。
-        let mut linked_css_bytes = 0usize;
-        let mut chapter_css_bytes = 0usize;
-        // 同じ参照の並びを持つ章は、つないだ CSS も同じになる。全部の章が同じ大きな CSS を
-        // `<link>` する本で、章ごとに読み直し・つなぎ直し・空白の除去を繰り返さないよう、
-        // 1 度つないだ結果を覚えておく。
-        let mut joined_cache: HashMap<(Option<String>, Vec<StyleRef>), JoinedChapterCss> =
-            HashMap::new();
-        for (chapter_index, chapter) in chapters.iter().enumerate() {
-            crate::cancel::check()?;
-            // 1 つ多く読んで、上限で切ったかを知る。
-            let mut refs = style_refs(&chapter.xhtml, MAX_CHAPTER_STYLE_REFS + 1);
-            let too_many = BookWarningKind::LimitReached(crate::Limit::StyleSheets);
-            if refs.len() > MAX_CHAPTER_STYLE_REFS {
-                refs.truncate(MAX_CHAPTER_STYLE_REFS);
-                warnings.push(too_many, Some(&chapter.href));
-            }
-            let past_budget = BookWarningKind::LimitReached(crate::Limit::CssBytes);
-            if refs.is_empty() || chapter_css_bytes >= MAX_TOTAL_CHAPTER_CSS_BYTES {
-                if !refs.is_empty() {
-                    warnings.push(past_budget, Some(&chapter.href));
-                }
-                chapter_css.push(None);
-                continue;
-            }
-            // 相対の指し先は章のあるフォルダから解く。`<style>` の中の `@import` は、
-            // 読み込みの循環を見分けるために章のファイル名そのものも使う。
-            let scope = if refs.iter().any(|r| matches!(r, StyleRef::Inline { .. })) {
-                Some(chapter.href.clone())
-            } else {
-                chapter
-                    .href
-                    .rfind('/')
-                    .map(|pos| chapter.href[..pos].to_string())
-            };
-            let cache_key = (scope, refs);
-            if let Some(known) = joined_cache.get(&cache_key) {
-                css_vertical |= known.vertical;
-                if known.too_deep {
-                    warnings.push(too_many, Some(&chapter.href));
-                }
-                match known.source {
-                    Some(source)
-                        if chapter_css_bytes.saturating_add(known.len)
-                            <= MAX_TOTAL_CHAPTER_CSS_BYTES =>
-                    {
-                        chapter_css_bytes += known.len;
-                        let copy = chapter_css[source].clone();
-                        chapter_css.push(copy);
-                    }
-                    _ => {
-                        warnings.push(past_budget, Some(&chapter.href));
-                        chapter_css.push(None);
-                    }
-                }
-                continue;
-            }
-            let refs = &cache_key.1;
-            let mut joined = String::new();
-            let mut too_deep = false;
-            for style_ref in refs {
-                let (css_text, base_href, media) = match style_ref {
-                    StyleRef::Inline { css, media } => {
-                        (css.clone(), chapter.href.clone(), media.clone())
-                    }
-                    StyleRef::Link { href, media } => {
-                        if is_external_sheet(href) {
-                            continue;
-                        }
-                        let media = media.clone();
-                        let full = resolve(&chapter.href, href);
-                        let text = load_linked_sheet(
-                            &mut zip,
-                            &mut raw_cache,
-                            &mut css_files,
-                            &mut linked_css_bytes,
-                            &full,
-                        );
-                        match text {
-                            Some(css) => (css, full, media),
-                            None => continue,
-                        }
-                    }
-                };
-                let mut load = |href: &str| -> Option<String> {
-                    load_linked_sheet(
-                        &mut zip,
-                        &mut raw_cache,
-                        &mut css_files,
-                        &mut linked_css_bytes,
-                        href,
-                    )
-                };
-                let mut visited = vec![base_href.clone()];
-                let expanded = expand_css_imports(
-                    &css_text,
-                    &base_href,
-                    0,
-                    &mut visited,
-                    &mut load,
-                    &mut too_deep,
-                );
-                match media {
-                    Some(media) if !media.trim().is_empty() => {
-                        joined.push_str(&format!("@media {} {{\n{}\n}}\n", media.trim(), expanded));
-                    }
-                    _ => {
-                        joined.push_str(&expanded);
-                        joined.push('\n');
-                    }
-                }
-                if joined.len() > MAX_TOTAL_CSS_BYTES {
-                    warnings.push(past_budget, Some(&chapter.href));
-                    truncate_to_char_boundary(&mut joined, MAX_TOTAL_CSS_BYTES);
-                    break;
-                }
-            }
-            if too_deep {
-                warnings.push(too_many, Some(&chapter.href));
-            }
-            let vertical_here = crate::direction::declares_vertical(&joined);
-            css_vertical |= vertical_here;
-            let len = joined.len();
-            // 章ごとの写しは章の数だけ持つので、合計が上限を超える章は持たない。
-            if chapter_css_bytes.saturating_add(len) > MAX_TOTAL_CHAPTER_CSS_BYTES {
-                warnings.push(past_budget, Some(&chapter.href));
-                chapter_css.push(None);
-                joined_cache.insert(
-                    cache_key,
-                    JoinedChapterCss {
-                        len,
-                        vertical: vertical_here,
-                        too_deep,
-                        source: None,
-                    },
-                );
-                continue;
-            }
-            chapter_css_bytes += len;
-            chapter_css.push(Some(joined));
-            joined_cache.insert(
-                cache_key,
-                JoinedChapterCss {
-                    len,
-                    vertical: vertical_here,
-                    too_deep,
-                    source: Some(chapter_index),
-                },
-            );
-        }
+    let prepared = prepare::chapter_css(
+        &chapters,
+        &mut css_files,
+        &mut data_fonts,
+        &mut warnings,
+        &mut |href| read_sheet(&mut zip, href),
+        true,
+    )?;
+    css_vertical |= prepared.vertical;
+    data_fonts.add_to(&mut fonts, &mut warnings);
+    let chapter_css = prepared.chapter_css;
+    let font_orders = prepared.font_orders;
 
-        // Sheets that were linked or imported but could not be read.
-        let mut skipped: Vec<String> = raw_cache
-            .iter()
-            .filter(|(_, css)| css.is_none())
-            .map(|(href, _)| href.clone())
-            .collect();
-        skipped.sort_unstable();
-        for href in &skipped {
-            let kind = match unread_kind(&mut zip, href, MAX_ENTRY_BYTES) {
-                BookWarningKind::ResourceUnreadable
-                    if zip.by_name(href).is_ok_and(|file| {
-                        linked_css_bytes as u64 + file.size() > MAX_TOTAL_CHAPTER_CSS_BYTES as u64
-                    }) =>
-                {
-                    BookWarningKind::LimitReached(crate::Limit::CssBytes)
-                }
-                BookWarningKind::LimitReached(limit) => BookWarningKind::LimitReached(limit),
-                _ => BookWarningKind::StyleSheetSkipped,
-            };
-            warnings.push(kind, Some(href));
-        }
-    }
-
-    let cover = manifest.cover_item(cover_id.as_deref()).map(|item| {
+    let cover = manifest.cover_item(cover_id.as_deref()).and_then(|item| {
         let item = cover_effective_item(&manifest, item);
         let mut cover = Cover::new(resolve(&opf_path, &item.href), item.media.clone());
-        cover.encrypted = encrypted.contains(&cover.href);
-        cover
+        if zip.index_for_name(&cover.href).is_none() {
+            warnings.push(BookWarningKind::ResourceMissing, Some(&cover.href));
+            return None;
+        }
+        cover.encrypted = cover_sealed;
+        Some(cover)
     });
 
+    let chapter_hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
     let (toc, landmarks, page_list) = load_toc(
         &mut zip,
         &opf_path,
         &manifest,
         spine_toc.as_deref(),
-        &chapters,
+        &chapter_hrefs,
         &mut warnings,
     );
-    let guide = resolve_guide(guide_raw, &opf_path, &chapters);
-    let media_overlays = load_media_overlays(
+    let guide = resolve_guide(guide_raw, &opf_path, &chapter_hrefs);
+    let (media_overlays, overlays_cut) = load_media_overlays(
         &mut zip,
         &opf_path,
         &manifest,
@@ -650,7 +776,19 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                             .as_ref()
                             .and_then(|img| Some((img.width?, img.height?)))
                     });
+                let has_more_than_image = !item.media.starts_with("image/")
+                    && image.is_some()
+                    && chapter_index
+                        .is_some_and(|ci| page_has_more_than_image(&chapters[ci].xhtml));
+                // 混在の本の流し込みの項目は、1 枚の紙に切らず、アプリが章として組む。
+                let says = |name: &str| properties.split_whitespace().any(|prop| prop == name);
+                let reflowable = says("rendition:layout-reflowable")
+                    || (rendition.layout.as_deref() == Some("reflowable")
+                        && !says("rendition:layout-pre-paginated"));
                 Some(FixedLayoutPage {
+                    has_more_than_image,
+                    reflowable,
+                    stretched: Default::default(),
                     spine_index,
                     chapter_index,
                     href,
@@ -660,6 +798,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                     height: declared.map(|d| d.1),
                     image,
                     page_spread,
+                    text_map: None,
                 })
             })
             .collect()
@@ -667,14 +806,13 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         Vec::new()
     };
 
+    for page in &fixed_layout_pages {
+        if let Some(chapter) = page.chapter_index.and_then(|i| chapters.get_mut(i)) {
+            chapter.marks.svg_text |= !page.reflowable && !chapter.marks.picture;
+        }
+    }
+
     fill_identifier(&mut zip, &mut metadata);
-    let protection = protection_of(
-        &encrypted,
-        &opf_path,
-        &manifest,
-        spine.iter().map(|(idref, ..)| idref.as_str()),
-        fixed_layout,
-    );
 
     let mut content_features: Vec<String> = manifest
         .values()
@@ -685,6 +823,9 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     let vertical =
         crate::direction::is_vertical(css_vertical, rtl_spine, metadata.language.as_deref());
     Ok(BookParts {
+        media,
+        layered_css: false,
+        font_orders,
         title,
         chapters,
         vertical,
@@ -693,7 +834,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         css_files,
         chapter_css,
         fonts,
-        images: shared_images(images),
+        images,
         toc,
         metadata,
         cover,
@@ -703,11 +844,11 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         guide,
         rendition,
         media_overlays,
+        overlays_cut,
         spine_cfi_step,
         fixed_layout_pages,
         renditions,
         selected_rendition,
-        unknown_annotations: Vec::new(),
         content_features,
         format: Some(crate::formats::Format::Epub),
         protection,
@@ -724,56 +865,112 @@ pub(crate) fn fill_identifier<R: Read + Seek>(
     if metadata.identifier.is_some() {
         return;
     }
-    let Ok(xml) = read_entry(zip, "META-INF/metadata.xml") else {
+    let Ok(xml) = read_xml_entry(zip, "META-INF/metadata.xml") else {
         return;
     };
     let mut reader = quick_xml::Reader::from_str(&xml);
-    let mut in_identifier = false;
+    let mut capture: Option<String> = None;
+    let mut xml_text = crate::xml_text::XmlText::capped(MAX_METADATA_VALUE_BYTES);
+    let mut text = String::new();
     loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => {
-                in_identifier = e.name().as_ref().ends_with("identifier");
-            }
-            Ok(quick_xml::events::Event::Text(t)) if in_identifier => {
-                let value = decode_entities(&t).trim().to_string();
-                if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
-                    metadata.identifier = Some(value);
-                    return;
+        let event = reader.read_event().unwrap_or(quick_xml::events::Event::Eof);
+        let closes = match &event {
+            quick_xml::events::Event::Start(e) => {
+                if e.name().as_ref().ends_with("identifier") {
+                    capture = Some(e.name().as_ref().to_string());
+                    text.clear();
                 }
+                false
             }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => return,
-            _ => {}
+            quick_xml::events::Event::End(e) => capture.as_deref() == Some(e.name().as_ref()),
+            quick_xml::events::Event::Eof => true,
+            // 値を読んでいない間の字は写さない。文書型宣言の実体は、いつでも覚える。
+            other => {
+                if capture.is_some() || matches!(other, quick_xml::events::Event::DocType(_)) {
+                    xml_text.push(&mut text, other);
+                }
+                false
+            }
+        };
+        if capture.take_if(|_| closes).is_some() {
+            let value = text.trim();
+            if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
+                metadata.identifier = Some(value.to_string());
+                return;
+            }
+        }
+        if matches!(event, quick_xml::events::Event::Eof) {
+            return;
         }
     }
 }
 
-/// `Drm` when a document of the spine is among the `encrypted` paths, or, in a
-/// fixed-layout book, whose pages are pictures, an image of the manifest is.
+/// `Drm` when a document of the spine is among the `encrypted` paths and is
+/// `sealed`, that is, does not start like a plain one, or, in a fixed-layout
+/// book, whose pages are pictures, an image of the manifest is. `sealed` is only
+/// asked about listed paths.
 pub(crate) fn protection_of<'a>(
     encrypted: &std::collections::HashSet<String>,
     opf_path: &str,
     manifest: &Manifest,
     spine: impl Iterator<Item = &'a str>,
     fixed_layout: bool,
-) -> Protection {
+    mut sealed: impl FnMut(&str, Held) -> bool,
+) -> Result<Protection> {
     if encrypted.is_empty() {
-        return Protection::Unprotected;
+        return Ok(Protection::Unprotected);
     }
-    let is_encrypted = |item: &ManifestItem| encrypted.contains(&resolve(opf_path, &item.href));
-    let mut pages = spine
+    let mut is_encrypted = |item: &ManifestItem| {
+        let path = resolve(opf_path, &item.href);
+        let kind = if item.media.starts_with("image/") {
+            Held::Image
+        } else {
+            Held::Document
+        };
+        encrypted.contains(&path) && sealed(&path, kind)
+    };
+    let pages = spine
         .filter_map(|idref| manifest.get(idref))
         .map(|item| effective_item(manifest, item));
-    let pictures = || {
-        manifest
-            .values()
-            .map(|item| effective_item(manifest, item))
-            .any(|item| item.media.starts_with("image/") && is_encrypted(item))
-    };
-    if pages.any(is_encrypted) || (fixed_layout && pictures()) {
-        Protection::Drm
-    } else {
-        Protection::Unprotected
+    let pictures = manifest
+        .values()
+        .filter(|_| fixed_layout)
+        .map(|item| effective_item(manifest, item))
+        .filter(|item| item.media.starts_with("image/"));
+    for item in pages.chain(pictures) {
+        crate::cancel::check()?;
+        if is_encrypted(item) {
+            return Ok(Protection::Drm);
+        }
     }
+    Ok(Protection::Unprotected)
+}
+
+/// `href` を画像として載せる項目が、一覧表にあるか。開く道が持つ画像はこれだけ。
+pub(crate) fn is_listed_image(opf_path: &str, manifest: &Manifest, href: &str) -> bool {
+    manifest
+        .values()
+        .map(|item| effective_item(manifest, item))
+        .filter(|item| item.media.starts_with("image/"))
+        .any(|item| resolve(opf_path, &item.href) == href)
+}
+
+/// 表紙が暗号のままか。暗号の一覧に載っていて、頭が画像のものでないとき。
+pub(crate) fn cover_is_sealed<R: Read + Seek>(
+    heads: &mut Heads,
+    zip: &mut zip::ZipArchive<R>,
+    encrypted: &std::collections::HashSet<String>,
+    opf_path: &str,
+    manifest: &Manifest,
+    cover_id: Option<&str>,
+) -> bool {
+    let Some(item) = manifest.cover_item(cover_id) else {
+        return false;
+    };
+    let href = resolve(opf_path, &cover_effective_item(manifest, item).href);
+    encrypted.contains(&href)
+        && !(is_listed_image(opf_path, manifest, &href)
+            && heads.plain(zip, &href, Held::Image) == Some(true))
 }
 
 /// The archive paths that `encryption.xml` encrypts with an algorithm that is
@@ -807,6 +1004,74 @@ pub(crate) fn encrypted_paths(xml: &str, opf_path: &str) -> std::collections::Ha
         }
     }
     paths
+}
+
+/// SMIL の `audio` の行き先。本の外の URL は、書かれたまま残す。
+fn audio_name(smil_href: &str, src: &str) -> String {
+    if crate::book::is_outside_url(src) {
+        src.to_string()
+    } else {
+        resolve(smil_href, src)
+    }
+}
+
+/// 字体の難読化を解く鍵と、頭から解くバイト数。
+pub(crate) type ObfuscationKey = (Arc<[u8]>, u64);
+
+/// 資源を後から読むときに要る、本の一覧表と暗号の一覧の中身。
+pub(crate) struct ResourceFacts {
+    /// 暗号化されていて、解けない項目。
+    pub(crate) sealed: std::collections::HashSet<String>,
+    /// 項目の種類。
+    pub(crate) types: HashMap<String, String>,
+    /// 難読化した項目の、鍵と解くバイト数。
+    pub(crate) keys: HashMap<String, ObfuscationKey>,
+}
+
+/// パッケージ文書 `opf_path` と `encryption.xml` を読む。
+pub(crate) fn resource_facts<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    opf_path: &str,
+) -> Result<ResourceFacts> {
+    let opf = read_xml_entry(zip, opf_path)?;
+    let package = parse_package(&opf)?;
+    let types = package
+        .manifest
+        .values()
+        .map(|item| (resolve(opf_path, &item.href), item.media.clone()))
+        .collect();
+    let mut facts = ResourceFacts {
+        sealed: Default::default(),
+        types,
+        keys: HashMap::new(),
+    };
+    // 暗号の一覧があるのに読めなければ、何が暗号か分からないので、渡さない。
+    if zip.index_for_name("META-INF/encryption.xml").is_none() {
+        return Ok(facts);
+    }
+    let encryption = read_xml_entry(zip, "META-INF/encryption.xml")?;
+    facts.sealed = encrypted_paths(&encryption, opf_path);
+    let (mut idpf, mut adobe) = (None, None);
+    for (path, algorithm) in parse_encryption(&encryption, opf_path) {
+        let made = match algorithm {
+            Obfuscation::Idfp => &mut idpf,
+            Obfuscation::Adobe => &mut adobe,
+        };
+        let key = made.get_or_insert_with(|| {
+            let uid = package.unique_id.as_deref()?;
+            let (key, count) = obfuscation_key(algorithm, uid)?;
+            Some((key.into(), count as u64))
+        });
+        match key {
+            Some(key) => {
+                facts.keys.insert(path, key.clone());
+            }
+            None => {
+                facts.sealed.insert(path);
+            }
+        }
+    }
+    Ok(facts)
 }
 
 /// Font obfuscation algorithms from META-INF/encryption.xml.
@@ -862,7 +1127,17 @@ fn parse_encryption(xml: &str, opf_path: &str) -> HashMap<String, Obfuscation> {
 /// Undo font obfuscation in place, per EPUB 3.3 § Font
 /// Obfuscation. `unique_id` is the package unique identifier.
 fn deobfuscate_font(bytes: &mut [u8], algo: Obfuscation, unique_id: &str) {
-    let (key, count): (Vec<u8>, usize) = match algo {
+    let Some((key, count)) = obfuscation_key(algo, unique_id) else {
+        return;
+    };
+    for (i, byte) in bytes.iter_mut().take(count).enumerate() {
+        *byte ^= key[i % key.len()];
+    }
+}
+
+/// 難読化を解く鍵と、頭から解くバイト数。識別子から鍵を作れなければ `None`。
+fn obfuscation_key(algo: Obfuscation, unique_id: &str) -> Option<(Vec<u8>, usize)> {
+    Some(match algo {
         Obfuscation::Idfp => {
             let uid: String = unique_id.chars().filter(|c| !c.is_whitespace()).collect();
             (sha1(uid.as_bytes()).to_vec(), 1040)
@@ -877,36 +1152,39 @@ fn deobfuscate_font(bytes: &mut [u8], algo: Obfuscation, unique_id: &str) {
                 .filter(|c| !c.is_whitespace() && *c != '-')
                 .collect();
             if !cleaned.len().is_multiple_of(2) || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
-                return;
+                return None;
             }
             let key: Vec<u8> = (0..cleaned.len())
                 .step_by(2)
                 .filter_map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).ok())
                 .collect();
             if key.is_empty() {
-                return;
+                return None;
             }
             (key, 1024)
         }
-    };
-    for (i, byte) in bytes.iter_mut().take(count).enumerate() {
-        *byte ^= key[i % key.len()];
-    }
+    })
 }
 
 /// Load the table of contents (EPUB 3 nav first, NCX fallback),
 /// plus landmarks and page-list from the nav document.
-fn load_toc<R: Read + Seek>(
+pub(crate) fn load_toc<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     opf_path: &str,
     manifest: &Manifest,
     spine_toc: Option<&str>,
-    chapters: &[Chapter],
+    chapter_hrefs: &[&str],
     warnings: &mut Warnings,
 ) -> (Vec<TocEntry>, Vec<TocEntry>, Vec<TocEntry>) {
     let source = read_toc_source(zip, opf_path, manifest, spine_toc);
     if let Some(href) = &source.unreadable {
         warnings.push(BookWarningKind::TocUnreadable, Some(href));
+    }
+    if source.base_left_out {
+        warnings.push(
+            BookWarningKind::LimitReached(crate::Limit::BaseReferences),
+            Some(&source.nav_base),
+        );
     }
     if [&source.toc, &source.landmarks, &source.page_list]
         .iter()
@@ -917,9 +1195,9 @@ fn load_toc<R: Read + Seek>(
             None,
         );
     }
-    let toc = resolve_entries(source.toc, &source.toc_base, chapters);
-    let landmarks = resolve_entries(source.landmarks, &source.nav_base, chapters);
-    let page_list = resolve_entries(source.page_list, &source.nav_base, chapters);
+    let toc = resolve_toc(source.toc, &source.toc_base, chapter_hrefs);
+    let landmarks = resolve_toc(source.landmarks, &source.nav_base, chapter_hrefs);
+    let page_list = resolve_toc(source.page_list, &source.nav_base, chapter_hrefs);
     // An entry of the contents that names no chapter leads nowhere. Landmarks
     // and page lists often name documents outside the reading order (the
     // contents page itself), so those count only when the file is not there.
@@ -941,14 +1219,18 @@ fn load_toc<R: Read + Seek>(
 }
 
 /// Resolve EPUB 2 guide references against chapters.
-fn resolve_guide(
+pub(crate) fn resolve_guide(
     raw: Vec<(String, String, String)>,
     opf_path: &str,
-    chapters: &[Chapter],
+    chapter_hrefs: &[&str],
 ) -> Vec<GuideEntry> {
     raw.into_iter()
         .map(|(kind, title, href)| {
-            let entries = resolve_entries(vec![(title.clone(), href, 0, None)], opf_path, chapters);
+            let entries = resolve_toc(
+                vec![(title.clone(), href, 0, None)],
+                opf_path,
+                chapter_hrefs,
+            );
             let entry = entries.into_iter().next();
             GuideEntry {
                 kind,
@@ -956,7 +1238,6 @@ fn resolve_guide(
                 href: entry.as_ref().map(|e| e.href.clone()).unwrap_or_default(),
                 fragment: entry.as_ref().and_then(|e| e.fragment.clone()),
                 chapter_index: entry.as_ref().and_then(|e| e.chapter_index),
-                char_offset: entry.and_then(|e| e.char_offset),
             }
         })
         .collect()
@@ -1008,6 +1289,187 @@ pub(crate) fn parse_clock_ms(value: &str) -> Option<u64> {
     }
 }
 
+const MAX_CLIPS: usize = 100_000;
+/// `seq` の入れ子で `epub:type` を控える段の数と、1 つの値の長さ。
+const MAX_OVERLAY_DEPTH: usize = 16;
+const MAX_OVERLAY_TYPE_BYTES: usize = 256;
+
+#[derive(Default)]
+struct SmilClips {
+    data: OverlayData,
+    truncated: bool,
+    broken: bool,
+}
+
+/// SMIL の `par` を区切りにする。`par` の中の `text` と `audio` は、どちらが先でもよい。
+/// `budget` が尽きれば、そこまでの区切りで終える。
+fn smil_clips(
+    smil: &str,
+    smil_href: &str,
+    chapters: &HashMap<&str, usize>,
+    budget: &mut OverlayBudget,
+) -> SmilClips {
+    let mut found = SmilBuild::default();
+    let mut reader = quick_xml::Reader::from_str(smil);
+    // 開いている `body` と `seq` の、いちばん内側の `epub:type` を持つ要素とその深さ。
+    let mut structure: (Option<u32>, usize) = (None, 0);
+    let mut open: Vec<(Option<u32>, usize)> = Vec::new();
+    // 今の `par`: `epub:type`、指す先、音声。
+    let mut in_par = false;
+    let mut par_type: Option<String> = None;
+    let mut fragment = None;
+    let mut text = TextAt::Own;
+    let mut audio = None;
+    // 区切りはたいてい同じファイルを続けて指すので、直前の名前の解決を使い回す。
+    let mut last_file: Option<(String, TextAt)> = None;
+    loop {
+        let event = reader.read_event();
+        let (element, empty) = match &event {
+            Ok(quick_xml::events::Event::Start(e)) => (Some(e), false),
+            Ok(quick_xml::events::Event::Empty(e)) => (Some(e), true),
+            Ok(quick_xml::events::Event::End(e)) => {
+                match e.name().as_ref().rsplit(':').next().unwrap_or("") {
+                    "seq" | "body" => {
+                        if let Some(around) = open.pop() {
+                            structure = around;
+                        }
+                    }
+                    "par" => {
+                        in_par = false;
+                        if let Some(audio) = audio.take() {
+                            found.push(
+                                audio,
+                                (fragment.take(), std::mem::take(&mut text)),
+                                par_type.take(),
+                                structure.0,
+                                budget,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                (None, false)
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(_) => {
+                found.broken = true;
+                break;
+            }
+            _ => (None, false),
+        };
+        if found.truncated || budget.is_spent() {
+            break;
+        }
+        let Some(e) = element else { continue };
+        let kind = || {
+            attr(e, "epub:type").map(|value| {
+                let mut value = decode_entities(&value);
+                truncate_to_char_boundary(&mut value, MAX_OVERLAY_TYPE_BYTES);
+                value
+            })
+        };
+        match e.name().as_ref().rsplit(':').next().unwrap_or("") {
+            "seq" | "body" if !empty => {
+                open.push(structure);
+                if let Some(kind) = kind().filter(|_| structure.1 < MAX_OVERLAY_DEPTH) {
+                    if let Some(node) = found.builder.node(&kind, structure.0, budget) {
+                        structure = (Some(node), structure.1 + 1);
+                    }
+                }
+            }
+            "par" if !empty => {
+                in_par = true;
+                (par_type, fragment, audio) = (kind(), None, None);
+                text = TextAt::Own;
+            }
+            "text" => {
+                let src = attr(e, "src").map(|s| decode_entities(&s));
+                let src = src.as_deref().unwrap_or("");
+                let (file, id) = src.split_once('#').unwrap_or((src, ""));
+                fragment = Some(percent_decode(id));
+                text = if file.is_empty() {
+                    TextAt::Own
+                } else {
+                    match &last_file {
+                        Some((named, at)) if named == file => *at,
+                        _ => {
+                            let at = chapters
+                                .get(resolve(smil_href, file).as_str())
+                                .map_or(TextAt::Outside, |&chapter| TextAt::Chapter(chapter));
+                            last_file = Some((file.to_string(), at));
+                            at
+                        }
+                    }
+                };
+            }
+            "audio" => {
+                let clip = SmilAudio {
+                    href: attr(e, "src")
+                        .map(|s| audio_name(smil_href, &decode_entities(&s)))
+                        .unwrap_or_default(),
+                    begin: attr(e, "clipBegin").and_then(|v| parse_clock_ms(&v)),
+                    end: attr(e, "clipEnd").and_then(|v| parse_clock_ms(&v)),
+                };
+                if in_par {
+                    audio.get_or_insert(clip);
+                } else {
+                    // `par` の外の `audio` は形が違うが、直前の `text` の区切りとして残す。
+                    found.push(clip, (fragment.clone(), text), None, structure.0, budget);
+                }
+            }
+            _ => {}
+        }
+    }
+    // 閉じていない `par` は、読めた分を区切りにする。
+    if let Some(audio) = audio {
+        found.push(audio, (fragment, text), None, structure.0, budget);
+    }
+    SmilClips {
+        data: found.builder.finish(),
+        truncated: found.truncated,
+        broken: found.broken,
+    }
+}
+
+struct SmilAudio {
+    href: String,
+    begin: Option<u64>,
+    end: Option<u64>,
+}
+
+/// 読んでいる途中の SMIL。
+#[derive(Default)]
+struct SmilBuild {
+    builder: OverlayBuilder,
+    truncated: bool,
+    broken: bool,
+}
+
+impl SmilBuild {
+    /// `own` は `par` の `epub:type`、`around` は外側の要素。
+    fn push(
+        &mut self,
+        audio: SmilAudio,
+        (fragment, text): (Option<String>, TextAt),
+        own: Option<String>,
+        around: Option<u32>,
+        budget: &mut OverlayBudget,
+    ) {
+        if self.builder.len() >= MAX_CLIPS {
+            self.truncated = true;
+            return;
+        }
+        let node = match own {
+            Some(kind) => self.builder.node(&kind, around, budget),
+            None => around,
+        };
+        let times = (audio.begin.unwrap_or(0), audio.end);
+        let fragment = fragment.as_deref().unwrap_or("");
+        self.builder
+            .clip((fragment, text), &audio.href, times, node, budget);
+    }
+}
+
 /// Load media overlays: for each manifest item with a
 /// `media-overlay` attribute, parse the SMIL document's clips.
 /// Playback is the host application's job.
@@ -1015,13 +1477,20 @@ fn load_media_overlays<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     opf_path: &str,
     manifest: &Manifest,
-    chapters: &[Chapter],
+    chapters: &[ChapterPart],
     durations: &HashMap<String, u64>,
     warnings: &mut Warnings,
-) -> Vec<MediaOverlay> {
+) -> (Vec<MediaOverlay>, bool) {
     const MAX_OVERLAYS: usize = 1_000;
-    const MAX_CLIPS: usize = 100_000;
     let mut overlays = Vec::new();
+    let mut cut = false;
+    let mut budget = OverlayBudget::new();
+    let mut chapter_of: HashMap<&str, usize> = HashMap::new();
+    for (index, chapter) in chapters.iter().enumerate() {
+        chapter_of.entry(chapter.href.as_str()).or_insert(index);
+    }
+    // 読んだ SMIL。同じ物を指す項目は、区切りを分け合う。
+    let mut read: HashMap<String, Arc<OverlayData>> = HashMap::new();
     // 決まった順: 本文の href の順。同じ href の項目は manifest に書かれた順
     // （`sort_by` は安定なので、`values()` の順が保たれる）。
     let mut items: Vec<&ManifestItem> = manifest
@@ -1033,6 +1502,7 @@ fn load_media_overlays<R: Read + Seek>(
         let past_limit = BookWarningKind::LimitReached(crate::Limit::MediaOverlays);
         if overlays.len() >= MAX_OVERLAYS {
             warnings.push(past_limit, None);
+            cut = true;
             break;
         }
         let Some(id) = item.media_overlay.as_ref() else {
@@ -1044,64 +1514,32 @@ fn load_media_overlays<R: Read + Seek>(
         };
         let smil_item = effective_item(manifest, smil_item);
         let smil_href = resolve(opf_path, &smil_item.href);
-        let Ok(smil) = read_entry(zip, &smil_href) else {
-            warnings.push(
-                unread_kind(zip, &smil_href, MAX_ENTRY_BYTES),
-                Some(&smil_href),
-            );
-            continue;
+        let data = match read.get(&smil_href) {
+            Some(data) => Arc::clone(data),
+            None => {
+                let Ok(smil) = read_xml_entry(zip, &smil_href) else {
+                    warnings.push(
+                        unread_kind(zip, &smil_href, MAX_ENTRY_BYTES),
+                        Some(&smil_href),
+                    );
+                    continue;
+                };
+                budget.charge(size_of::<OverlayData>() + smil_href.len());
+                let found = smil_clips(&smil, &smil_href, &chapter_of, &mut budget);
+                if found.truncated || budget.is_spent() {
+                    warnings.push(past_limit, Some(&smil_href));
+                    cut = true;
+                }
+                if found.broken {
+                    warnings.push(BookWarningKind::ResourceUnreadable, Some(&smil_href));
+                }
+                let data = Arc::new(found.data);
+                read.insert(smil_href.clone(), Arc::clone(&data));
+                data
+            }
         };
         let content_href = resolve(opf_path, &effective_item(manifest, item).href);
-        let chapter_index = chapters.iter().position(|c| c.href == content_href);
-        // クリップの行き先に要るのは id の文字位置だけなので、軽い解析を使う。
-        let anchors =
-            chapter_index.map(|ci| parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href));
-        let mut clips = Vec::new();
-        let mut reader = quick_xml::Reader::from_str(&smil);
-        let mut text_src: Option<String> = None;
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
-                    let name = e.name();
-                    let local = name.as_ref().rsplit(':').next().unwrap_or("");
-                    match local {
-                        "text" => text_src = attr(&e, "src").map(|s| decode_entities(&s)),
-                        "audio" => {
-                            if clips.len() >= MAX_CLIPS {
-                                warnings.push(past_limit, Some(&smil_href));
-                                break;
-                            }
-                            let fragment = text_src
-                                .as_deref()
-                                .and_then(|s| s.split_once('#'))
-                                .map(|(_, f)| percent_decode(f));
-                            let char_offset = match (&anchors, &fragment) {
-                                (Some(map), Some(frag)) => map.get(frag).copied(),
-                                _ => None,
-                            };
-                            clips.push(OverlayClip {
-                                fragment,
-                                char_offset: char_offset.map(CharOffset::new),
-                                audio_href: attr(&e, "src")
-                                    .map(|s| resolve(&smil_href, &decode_entities(&s)))
-                                    .unwrap_or_default(),
-                                clip_begin_ms: attr(&e, "clipBegin")
-                                    .and_then(|v| parse_clock_ms(&v))
-                                    .unwrap_or(0),
-                                clip_end_ms: attr(&e, "clipEnd").and_then(|v| parse_clock_ms(&v)),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(quick_xml::events::Event::Eof) => break,
-                Err(_) => {
-                    warnings.push(BookWarningKind::ResourceUnreadable, Some(&smil_href));
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let chapter_index = chapter_of.get(content_href.as_str()).copied();
         overlays.push(MediaOverlay {
             chapter_index,
             smil_href,
@@ -1109,122 +1547,28 @@ fn load_media_overlays<R: Read + Seek>(
                 .media_overlay
                 .as_ref()
                 .and_then(|id| durations.get(id).copied()),
-            clips,
+            data,
+            index: overlays.len(),
         });
-    }
-    overlays
-}
-
-/// 1 つの章から読むスタイルの指定の数の上限。
-const MAX_CHAPTER_STYLE_REFS: usize = 64;
-
-/// 章の参照の並びをつないだ結果のうち、同じ並びの章が使い回す分。
-struct JoinedChapterCss {
-    /// つないだ CSS のバイト数。
-    len: usize,
-    /// `writing-mode: vertical` を含むか。
-    vertical: bool,
-    /// `@import` を深さの上限で切ったか。
-    too_deep: bool,
-    /// つないだ CSS を持つ章の番号。上限で持てなかったときは `None`。
-    source: Option<usize>,
-}
-
-/// Whether a style sheet is named by a URL that leads out of the book. Such a
-/// sheet is never fetched, and is not something the book left out.
-fn is_external_sheet(href: &str) -> bool {
-    href.contains("://") || href.starts_with("//") || href.starts_with("data:")
-}
-
-/// Expand internal `@import` statements in a stylesheet.
-/// External imports are dropped (no network); cycles and
-/// depth are capped; a media query on the import wraps the
-/// expanded sheet in `@media`. `load` fetches a sheet by
-/// archive path.
-fn expand_css_imports(
-    css: &str,
-    base_href: &str,
-    depth: usize,
-    visited: &mut Vec<String>,
-    load: &mut dyn FnMut(&str) -> Option<String>,
-    too_deep: &mut bool,
-) -> String {
-    if !css.contains("@import") {
-        return css.to_string();
-    }
-    if depth > 8 {
-        *too_deep = true;
-        return css.to_string();
-    }
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(pos) = rest.find("@import") {
-        out.push_str(&rest[..pos]);
-        let stmt = &rest[pos..];
-        let Some(semi) = stmt.find(';') else {
-            out.push_str(stmt);
-            return out;
-        };
-        let statement = &stmt[..semi];
-        rest = &stmt[semi + 1..];
-        // Target: url(...) or a quoted string.
-        let target = extract_css_url(statement).or_else(|| {
-            let q = statement.find(['"', '\''])?;
-            let quote = statement.as_bytes()[q] as char;
-            let tail = &statement[q + 1..];
-            let end = tail.find(quote)?;
-            Some(tail[..end].to_string())
-        });
-        let Some(target) = target else { continue };
-        if is_external_sheet(&target) {
-            continue;
-        }
-        let href = resolve(base_href, &target);
-        if visited.contains(&href) {
-            continue;
-        }
-        let Some(sheet) = load(&href) else { continue };
-        visited.push(href.clone());
-        let expanded = expand_css_imports(&sheet, &href, depth + 1, visited, load, too_deep);
-        visited.pop();
-        // Trailing conditions: drop `layer [name]` and
-        // `supports(...)`; what remains is a media query.
-        let after = statement
-            .split_once(')')
-            .map(|(_, a)| a)
-            .unwrap_or("")
-            .trim();
-        let mut media = after.to_string();
-        if let Some(stripped) = media.strip_prefix("layer") {
-            media = stripped
-                .trim()
-                .split_once(char::is_whitespace)
-                .map(|(_, m)| m.trim().to_string())
-                .unwrap_or_default();
-        }
-        if media.is_empty() {
-            out.push_str(&expanded);
-        } else {
-            out.push_str(&format!("@media {media} {{\n{expanded}\n}}"));
-        }
-        out.push('\n');
-        if out.len() > MAX_TOTAL_CSS_BYTES {
+        // 上限に当たった後は、残りを読まない。
+        if budget.is_spent() {
             break;
         }
     }
-    out.push_str(rest);
-    out
+    (overlays, cut)
 }
 
-fn extract_css_url(statement: &str) -> Option<String> {
-    let start = statement.find("url(")? + 4;
-    let rest = &statement[start..];
-    let end = rest.find(')')?;
-    let url = rest[..end].trim().trim_matches(['"', '\'']);
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
+/// 章が指すシートを、アーカイブから引く。
+fn read_sheet<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> SheetRead {
+    if let Ok(css) = read_entry(zip, name) {
+        return SheetRead::Found(css);
+    }
+    match unread_kind(zip, name, MAX_ENTRY_BYTES) {
+        BookWarningKind::ResourceMissing => SheetRead::Missing,
+        kind => SheetRead::Unreadable {
+            kind,
+            size: zip.by_name(name).map_or(0, |file| file.size()),
+        },
     }
 }
 
@@ -1387,7 +1731,7 @@ mod tests {
             .inlines
             .iter()
             .filter_map(|i| match i {
-                Inline::Ruby { base, rt, .. } => Some((base.as_str(), rt.as_str())),
+                Inline::Ruby { base, rt, .. } => Some((base.as_str(), &**rt)),
                 _ => None,
             })
             .collect();
@@ -1507,7 +1851,7 @@ mod tests {
             </ol></li>
             </ol></nav>
             </body></html>"#;
-        let entries = parse_nav(nav);
+        let entries = parse_nav_document(nav).toc;
         assert_eq!(
             entries,
             vec![
@@ -1515,6 +1859,26 @@ mod tests {
                 ("第二章".to_string(), "chap2.xhtml".to_string(), 0, None),
                 ("海".to_string(), "chap2.xhtml#sea".to_string(), 1, None),
             ]
+        );
+    }
+
+    #[test]
+    fn a_contents_label_reads_html_names_once() {
+        let nav = "<nav epub:type=\"toc\"><ol><li><a href=\"a\">\
+            A&hellip;&nbsp;B &amp;hellip; &nosuch; &copy</a></li></ol></nav>";
+        let ncx = "<ncx><navMap><navPoint><navLabel><text>\
+            A&hellip;&nbsp;B &amp;hellip; &nosuch; &copy</text></navLabel>\
+            <content src=\"a\"/></navPoint></navMap></ncx>";
+        // `nbsp` は、前と同じく題の中の空白の 1 つになる。
+        let expected = "A… B &hellip; &nosuch; &copy";
+        assert_eq!(parse_nav_document(nav).toc[0].0, expected);
+        assert_eq!(
+            parse_ncx(ncx)[0]
+                .0
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            expected
         );
     }
 
@@ -1608,7 +1972,7 @@ mod manifest_order_tests {
             .iter()
             .flat_map(|p| &p.items)
             .filter_map(|i| match i {
-                crate::DisplayItem::Glyph(g) if !g.annotation => Some(g.ch),
+                crate::DisplayItem::Glyph(g) if !g.annotation() => Some(g.ch),
                 _ => None,
             })
             .collect();
@@ -1727,13 +2091,13 @@ mod manifest_order_tests {
             &[png("k1", "one.png"), png("k2", "two.png")],
             &files,
         );
-        assert_eq!(book.cover.unwrap().href, "one.png");
+        assert_eq!(book.cover.as_ref().unwrap().href, "one.png");
         let book = open_with(
             "cover-21.epub",
             &[png("k2", "two.png"), png("k1", "one.png")],
             &files,
         );
-        assert_eq!(book.cover.unwrap().href, "two.png");
+        assert_eq!(book.cover.as_ref().unwrap().href, "two.png");
     }
 }
 
@@ -1810,10 +2174,7 @@ mod open_error_tests {
         assert_eq!(book.title, "Test Series 3");
         assert_eq!(book.metadata.creators, ["Author A", "Author B"]);
         assert_eq!(book.metadata.language.as_deref(), Some("ja"));
-        assert_eq!(
-            book.metadata.han_form(),
-            Some(crate::font_order::HanForm::Ja)
-        );
+        assert_eq!(book.han_form(), Some(crate::font_order::HanForm::Ja));
         assert_eq!(book.metadata.series.as_deref(), Some("Test Series"));
         assert_eq!(book.metadata.series_index.as_deref(), Some("3"));
         assert!(book.fixed_layout);
@@ -2028,9 +2389,13 @@ mod metadata_tests {
 </package>"#;
         let path = epub_with_opf("ghost-itemref.epub", opf);
         let book = crate::open(&path).expect("opens");
-        assert_eq!(book.chapters.len(), 1);
-        assert_eq!(book.chapters[0].spine_index, 1);
-        assert_eq!(book.chapters[0].idref.as_deref(), Some("c"));
+        // 絵の項目は字の無い章になる。
+        let chapters: Vec<_> = book
+            .chapters
+            .iter()
+            .map(|c| (c.spine_index, c.idref.as_deref()))
+            .collect();
+        assert_eq!(chapters, [(0, Some("cov")), (1, Some("c"))]);
         let _ = std::fs::remove_file(path);
     }
 
@@ -2105,6 +2470,80 @@ mod metadata_tests {
         buf
     }
 
+    /// 深い入れ子のいちばん奥に図形が並んでも、調べる時間は文書の長さに比例する。
+    #[test]
+    fn text_an_svg_hides_by_an_attribute_does_not_make_a_text_page() {
+        let page = |body: &str| format!("<html><body><img src=\"p.png\"/>{body}</body></html>");
+        for hidden in [r#"display="none""#, r#"visibility="hidden""#] {
+            let in_svg = page(&format!("<svg><g {hidden}><text>字</text></g></svg>"));
+            assert!(!super::page_has_more_than_image(&in_svg), "{hidden}");
+            // HTML の要素では、この属性は何も隠さない。
+            let in_html = page(&format!("<p {hidden}>字</p>"));
+            assert!(super::page_has_more_than_image(&in_html), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn shapes_at_the_bottom_of_a_deep_tree_are_scanned_in_linear_time() {
+        let depth = 20_000;
+        let xhtml = format!(
+            "<html><body><svg>{}<a>{}</a>{}</svg></body></html>",
+            "<g>".repeat(depth),
+            "<rect/>".repeat(depth),
+            "</g>".repeat(depth),
+        );
+        let started = std::time::Instant::now();
+        assert!(!super::page_has_more_than_image(&xhtml));
+        // 2 乗なら分の桁になる。比例なら 1 秒もかからない。
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_small_figure_does_not_become_the_page_size() {
+        let figure = r#"<svg viewBox="0 0 10 20"><rect width="1" height="1"/></svg>"#;
+        let page =
+            |body: String| format!("<html><head><title>t</title></head><body>{body}</body></html>");
+        assert_eq!(
+            xhtml_page_size(&page(format!("<div>{figure}</div>"))),
+            Some((10, 20))
+        );
+        assert_eq!(xhtml_page_size(&page(format!("<p>あ</p>{figure}"))), None);
+        assert_eq!(
+            xhtml_page_size(&page(format!("{figure}<img src=\"p.png\"/>"))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_page_with_letters_by_reference_or_cdata_is_not_only_a_figure() {
+        let figure = r#"<svg viewBox="0 0 10 20"><rect width="1" height="1"/></svg>"#;
+        let size = |letters: &str| {
+            xhtml_page_size(&format!("<html><body>{letters}{figure}</body></html>"))
+        };
+        for blank in [
+            "&#160;",
+            "&nbsp;",
+            "&#x3000;",
+            "&emsp;",
+            "<![CDATA[ \n]]>",
+            "&#x200b;",
+        ] {
+            assert_eq!(size(blank), Some((10, 20)), "{blank}");
+        }
+        for letters in [
+            "<![CDATA[あ]]>",
+            "&#x3042;",
+            "&hellip;",
+            "&amp;",
+            "&nosuch;",
+        ] {
+            assert_eq!(size(letters), None, "{letters}");
+            assert!(super::page_has_more_than_image(&format!(
+                "<html><body>{letters}<img src=\"p.png\"/></body></html>"
+            )));
+        }
+    }
+
     #[test]
     fn fixed_layout_pages_carry_size_image_and_spread() {
         let container = r#"<?xml version="1.0"?>
@@ -2166,10 +2605,10 @@ mod metadata_tests {
         assert_eq!(image.media_type, "image/png");
         assert_eq!((image.width, image.height), (Some(800), Some(1200)));
         assert!(book.images.contains_key(&image.href));
-        // Image-only spine item: no chapter, size from viewport
-        // fallback, image dimensions from the PNG header.
+        // Image-only spine item: a chapter without text, size from
+        // viewport fallback, image dimensions from the PNG header.
         let second = &book.fixed_layout_pages[1];
-        assert_eq!(second.chapter_index, None);
+        assert_eq!(second.chapter_index, Some(1));
         assert_eq!(second.page_spread, Some(PageSpreadSide::Left));
         assert_eq!((second.width, second.height), (Some(1200), Some(1600)));
         let image2 = second.image.as_ref().expect("image page");
@@ -2249,6 +2688,42 @@ mod metadata_tests {
     }
 
     #[test]
+    fn renditions_are_listed_when_the_default_package_is_broken() {
+        use std::io::Write;
+        let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles>
+<rootfile full-path="broken/content.opf" media-type="application/oebps-package+xml"/>
+<rootfile full-path="other/content.opf" media-type="application/oebps-package+xml"/>
+</rootfiles>
+</container>"#;
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("META-INF/container.xml", container),
+                ("broken/content.opf", "<package><metadata></package>"),
+            ] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(data.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let path = std::env::temp_dir().join(format!(
+            "hayate-native-test-{}-broken-default.epub",
+            std::process::id()
+        ));
+        std::fs::write(&path, buf).unwrap();
+
+        let listed = list_epub_renditions(&path).expect("list");
+        let info = crate::open_info(&path);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(listed.len(), 2);
+        assert!(info.is_err(), "{info:?}");
+    }
+
+    #[test]
     fn multiple_renditions_list_and_select() {
         let container = r#"<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
@@ -2301,7 +2776,7 @@ mod metadata_tests {
         ));
         std::fs::write(&path, buf).unwrap();
 
-        let renditions = list_renditions(&path).expect("list");
+        let renditions = list_epub_renditions(&path).expect("list");
         assert_eq!(renditions.len(), 2);
         assert_eq!(renditions[0].layout.as_deref(), Some("reflowable"));
         assert_eq!(renditions[0].language.as_deref(), Some("ja"));
@@ -2481,6 +2956,239 @@ mod security_tests {
 <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
 </container>"#;
 
+    /// 章 1 つの EPUB。
+    fn one_chapter_epub(xhtml: &str) -> Vec<u8> {
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>鍵</dc:title></metadata>
+<manifest><item id="c" href="fault-key.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="c"/></spine></package>"#;
+        epub_bytes(&[
+            ("META-INF/container.xml", CONTAINER.into()),
+            ("content.opf", opf.into()),
+            ("fault-key.xhtml", xhtml.into()),
+        ])
+    }
+
+    #[test]
+    fn the_book_key_of_an_epub_takes_the_entries_without_reading_the_chapters() {
+        use crate::book::read_fault::{arm, Part};
+        let open = |xhtml: &str| open_bytes("key.epub", &one_chapter_epub(xhtml)).unwrap();
+        let first = open("<html><body><p>あい</p></body></html>");
+        let other = open("<html><body><p>うえ</p></body></html>");
+        let key = crate::cache::book_cache_key(&first);
+        assert_ne!(key, crate::cache::book_cache_key(&other));
+        let _armed = arm("fault-key.xhtml", Part::Xhtml, crate::ErrorKind::Io);
+        let (again, retry) = crate::cache::keyed_book(&first);
+        assert_eq!(again, key);
+        assert!(retry.is_none());
+    }
+
+    /// 索引の CRC と大きさが同じでも、本文を読めない章のある本は、読めた本と鍵を分ける。
+    #[test]
+    fn a_book_with_an_unreadable_chapter_has_its_own_key() {
+        let good = one_chapter_epub("<html><body><p>あい</p></body></html>");
+        let mut broken = good.clone();
+        let name = b"fault-key.xhtml";
+        let at = (0..good.len() - 30)
+            .find(|&at| good[at..].starts_with(b"PK\x03\x04") && good[at + 30..].starts_with(name))
+            .unwrap();
+        let extra = usize::from(u16::from_le_bytes([good[at + 28], good[at + 29]]));
+        broken[at + 30 + name.len() + extra] ^= 0xff;
+        let good = open_bytes("key.epub", &good).unwrap();
+        let broken = open_bytes("key.epub", &broken).unwrap();
+        assert!(good.chapter(0).unwrap().xhtml().is_ok());
+        assert!(broken.chapter(0).unwrap().xhtml().is_err());
+        assert_ne!(
+            crate::cache::book_cache_key(&good),
+            crate::cache::book_cache_key(&broken)
+        );
+    }
+
+    /// 鍵が索引の CRC に頼れるのは、章を読む時に CRC を確かめるから。CRC を 0 と書いた項目は読めない。
+    #[test]
+    fn a_chapter_whose_entry_says_a_wrong_crc_is_not_read() {
+        let mut bytes = one_chapter_epub("<html><body><p>あい</p></body></html>");
+        let name = b"fault-key.xhtml";
+        // 局所ヘッダ（署名の 14 バイト後）と中央ディレクトリ（16 バイト後）の CRC を消す。
+        let mut cleared = 0;
+        for at in 0..bytes.len() - 46 {
+            let (crc_at, name_at) = match &bytes[at..at + 4] {
+                b"PK\x03\x04" => (at + 14, at + 30),
+                b"PK\x01\x02" => (at + 16, at + 46),
+                _ => continue,
+            };
+            if bytes[name_at..].starts_with(name) {
+                bytes[crc_at..crc_at + 4].fill(0);
+                cleared += 1;
+            }
+        }
+        assert_eq!(cleared, 2);
+        let book = open_bytes("crc.epub", &bytes).unwrap();
+        // 章は列に残り、本文を読むと失敗する。
+        assert_eq!(book.chapter_len(), 1);
+        assert!(book.chapter(0).unwrap().xhtml().is_err());
+        assert!(!book.warnings().is_empty());
+    }
+
+    /// 章の `<style>` は、頭に書けば本の向きに入り、`body` の中に書けばその章の CSS にだけ入る。
+    #[test]
+    fn a_style_in_the_body_stays_in_its_chapter() {
+        const VERTICAL: &str = "<style>p { writing-mode: vertical-rl }</style>";
+        let open = |xhtml: String| open_bytes("body.epub", &one_chapter_epub(&xhtml)).unwrap();
+        let in_head = open(format!(
+            "<html><head>{VERTICAL}</head><body><p>あ</p></body></html>"
+        ));
+        let in_body = open(format!("<html><body>{VERTICAL}<p>あ</p></body></html>"));
+        assert!(in_head.vertical);
+        assert!(!in_body.vertical);
+        for book in [in_head, in_body] {
+            assert!(book.chapter_css[0]
+                .as_deref()
+                .unwrap()
+                .contains("vertical-rl"));
+        }
+        // `body` の無い文書と、根が `svg` の文書は、全部を頭に数える。
+        let no_body = open(format!("<html>{VERTICAL}<p>あ</p></html>"));
+        assert!(no_body.vertical);
+        let svg = open(format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><body/>{VERTICAL}</svg>"
+        ));
+        assert!(svg.vertical);
+    }
+
+    /// 章と、足す項目を持つ EPUB。章は `c0.xhtml` から。
+    fn epub_of(chapters: &[&str], files: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let mut manifest = String::new();
+        let mut spine = String::new();
+        for i in 0..chapters.len() {
+            manifest += &format!(
+                "<item id=\"c{i}\" href=\"c{i}.xhtml\" media-type=\"application/xhtml+xml\"/>"
+            );
+            spine += &format!("<itemref idref=\"c{i}\"/>");
+        }
+        for (i, (name, media, _)) in files.iter().enumerate() {
+            if !media.is_empty() {
+                manifest += &format!("<item id=\"f{i}\" href=\"{name}\" media-type=\"{media}\"/>");
+            }
+        }
+        let opf = format!(
+            "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">\
+             <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>頭</dc:title></metadata>\
+             <manifest>{manifest}</manifest><spine>{spine}</spine></package>"
+        );
+        let names: Vec<String> = (0..chapters.len()).map(|i| format!("c{i}.xhtml")).collect();
+        let mut entries = vec![
+            ("META-INF/container.xml", CONTAINER.into()),
+            ("content.opf", opf.into_bytes()),
+        ];
+        entries.extend(
+            names
+                .iter()
+                .zip(chapters)
+                .map(|(name, xhtml)| (name.as_str(), xhtml.as_bytes().to_vec())),
+        );
+        entries.extend(files.iter().map(|(name, _, data)| (*name, data.to_vec())));
+        epub_bytes(&entries)
+    }
+
+    const VERTICAL_SHEET: &[u8] = b"p { writing-mode: vertical-rl }";
+
+    /// DOCTYPE と XML 宣言は根の要素でないので、`svg` の文書は `body` という名の要素があっても
+    /// 全部が頭。
+    #[test]
+    fn a_declaration_in_front_of_svg_does_not_make_a_body() {
+        for before in [
+            "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"svg11.dtd\">",
+            "<?xml version=\"1.0\"?>",
+        ] {
+            let svg = format!(
+                "{before}<svg xmlns=\"http://www.w3.org/2000/svg\"><body/>\
+                 <style>p {{ writing-mode: vertical-rl }}</style></svg>"
+            );
+            let book = open_bytes("svg.epub", &epub_of(&[&svg], &[])).unwrap();
+            assert!(book.vertical, "{before}");
+        }
+    }
+
+    /// 同じシートを、前の章は本文で、後の章は頭で指す。後の章の分は本の向きに入る。
+    #[test]
+    fn the_same_sheet_in_the_head_of_a_later_chapter_counts() {
+        const LINK: &str = "<link rel=\"stylesheet\" href=\"v.css\"/>";
+        let in_body = format!("<html><body>{LINK}<p>あ</p></body></html>");
+        let in_head = format!("<html><head>{LINK}</head><body><p>い</p></body></html>");
+        let files: &[(&str, &str, &[u8])] = &[("v.css", "", VERTICAL_SHEET)];
+        let one = open_bytes("one.epub", &epub_of(&[&in_body], files)).unwrap();
+        assert!(!one.vertical);
+        let both = open_bytes("both.epub", &epub_of(&[&in_body, &in_head], files)).unwrap();
+        assert!(both.vertical);
+    }
+
+    /// `body` より後ろの `<base>` は、頭の `<link>` の指し先を変えない。本文の `<link>` には効く。
+    #[test]
+    fn a_base_in_the_body_does_not_move_the_sheets_of_the_head() {
+        let xhtml = "<html><head><link rel=\"stylesheet\" href=\"a.css\"/></head><body>\
+                     <base href=\"sub/\"/><link rel=\"stylesheet\" href=\"b.css\"/></body></html>";
+        let files: &[(&str, &str, &[u8])] = &[
+            ("a.css", "", VERTICAL_SHEET),
+            ("sub/a.css", "", b"p { color: red }"),
+            ("sub/b.css", "", b"p { color: blue }"),
+        ];
+        let book = open_bytes("base.epub", &epub_of(&[xhtml], files)).unwrap();
+        assert!(book.vertical);
+        let css = book.chapter_css[0].as_deref().unwrap();
+        assert!(
+            css.contains("vertical-rl") && css.contains("blue"),
+            "{}",
+            &**css
+        );
+    }
+
+    /// `body` の中の `@font-face` は、そのシートがマニフェストにある時だけ本の字体の宣言になる。
+    /// ほかは章ごとに 1 回知らせる。
+    #[test]
+    fn a_font_declared_in_the_body_is_told_unless_the_manifest_lists_its_sheet() {
+        use crate::BookWarningKind::ResourceUnsupported;
+        const URL: &str = "<style>@font-face { font-family: A; src: url(a.ttf) }</style>";
+        const DATA: &str =
+            "<style>@font-face { font-family: D; src: url(data:font/ttf;base64,AAEAAA==) }</style>";
+        const LINK: &str = "<link rel=\"stylesheet\" href=\"f.css\"/>";
+        const SHEET: &[u8] = b"@font-face { font-family: L; src: url(a.ttf) }";
+        let open = |head: &str, body: &str, media: &str| {
+            let xhtml = format!("<html><head>{head}</head><body>{body}<p>あ</p></body></html>");
+            let files: &[(&str, &str, &[u8])] = &[("f.css", media, SHEET)];
+            open_bytes("face.epub", &epub_of(&[&xhtml], files)).unwrap()
+        };
+        let declared = |book: &Book, family: &str| {
+            let named = format!("font-family: {family};");
+            book.css_files().iter().any(|(_, css)| css.contains(&named))
+        };
+        let told = |book: &Book| {
+            book.warnings()
+                .iter()
+                .filter(|w| w.kind == ResourceUnsupported && w.href.as_deref() == Some("c0.xhtml"))
+                .count()
+        };
+        for (style, family) in [(URL, "A"), (DATA, "D")] {
+            let in_head = open(style, "", "");
+            assert!(declared(&in_head, family) || family == "D");
+            assert_eq!(told(&in_head), 0, "{family}");
+            let in_body = open("", &format!("{style}{style}"), "");
+            assert!(!declared(&in_body, family));
+            assert_eq!(told(&in_body), 1, "{family}");
+        }
+        let listed = open("", LINK, "text/css");
+        assert!(declared(&listed, "L"));
+        assert_eq!(told(&listed), 0);
+        let unlisted = open("", LINK, "");
+        assert!(!declared(&unlisted, "L"));
+        assert_eq!(told(&unlisted), 1);
+        // 字体を宣言していない `<style>` は、逆斜線があっても知らせない。
+        let plain = "<style>@media all { p::before { content: \"\\201C\" } } \
+                     /* @font-face */</style>";
+        assert_eq!(told(&open("", plain, "")), 0);
+    }
+
     #[test]
     fn an_epub_in_memory_opens_like_the_same_file() {
         let opf = r#"<?xml version="1.0"?>
@@ -2572,6 +3280,7 @@ mod security_tests {
 #[cfg(test)]
 mod epub_feature_tests {
     use super::*;
+    use crate::location::CharOffset;
     use std::io::Write;
 
     #[test]
@@ -2673,6 +3382,9 @@ mod epub_feature_tests {
 <meta property="rendition:flow">paginated</meta>
 <meta property="rendition:viewport">width=1200, height=1600</meta>
 <meta property="media:duration" refines="#smil1">0:01:30</meta>
+<meta property="media:narrator">読み手</meta>
+<meta property="media:active-class">-epub-media-overlay-active</meta>
+<meta property="media:playback-active-class">-epub-media-overlay-playing</meta>
 </metadata>
 <manifest>
 <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
@@ -2744,7 +3456,10 @@ mod epub_feature_tests {
         assert_eq!(book.metadata.contributors, vec!["編集者"]);
         assert_eq!(book.metadata.rights.as_deref(), Some("MIT"));
         assert_eq!(book.rendition.orientation.as_deref(), Some("portrait"));
-        assert_eq!(book.rendition.spread.as_deref(), Some("both"));
+        assert_eq!(
+            book.rendition.spread,
+            Some(crate::book::RenditionSpread::Both)
+        );
         assert_eq!(book.rendition.flow.as_deref(), Some("paginated"));
         assert_eq!(
             book.rendition.viewport,
@@ -2766,11 +3481,21 @@ mod epub_feature_tests {
         let overlay = &book.media_overlays[0];
         assert_eq!(overlay.chapter_index, Some(0));
         assert_eq!(overlay.duration_ms, Some(90_000));
-        assert_eq!(overlay.clips.len(), 2);
-        assert_eq!(overlay.clips[0].clip_end_ms, Some(2500));
-        assert_eq!(overlay.clips[1].clip_begin_ms, 2500);
-        assert_eq!(overlay.clips[1].clip_end_ms, Some(5000));
-        assert!(overlay.clips[0].char_offset.is_some());
+        assert_eq!(overlay.clips().len(), 2);
+        for (property, value) in [
+            ("media:narrator", "読み手"),
+            ("media:active-class", "-epub-media-overlay-active"),
+            ("media:playback-active-class", "-epub-media-overlay-playing"),
+        ] {
+            let held = (property.to_string(), value.to_string());
+            assert!(book.metadata.meta_properties.contains(&held), "{property}");
+        }
+        assert_eq!(overlay.clips().next().unwrap().clip_end_ms, Some(2500));
+        assert_eq!(overlay.clips().nth(1).unwrap().clip_begin_ms, 2500);
+        assert_eq!(overlay.clips().nth(1).unwrap().clip_end_ms, Some(5000));
+        let fragment = overlay.clips().next().unwrap().fragment.unwrap();
+        let fragment = fragment.as_str();
+        assert!(book.anchor_offset(0, fragment).unwrap().is_some());
         // Deobfuscated font restored.
         assert_eq!(
             book.fonts.get("OEBPS/fonts/obf.ttf").map(|f| f.as_slice()),
@@ -2912,6 +3637,18 @@ line2</pre>
             _ => None,
         };
 
+        let offset = |chapter: Option<usize>, fragment: &Option<String>| match (chapter, fragment) {
+            (Some(chapter), Some(fragment)) => book.anchor_offset(chapter, fragment).unwrap(),
+            (Some(_), None) => Some(CharOffset::new(0)),
+            _ => None,
+        };
+        let entry_offset = |entry: &TocEntry| {
+            let at = book.toc_position(entry).unwrap()?;
+            let fragment_found = offset(entry.chapter_index, &entry.fragment);
+            assert_eq!(at.position.char_offset, fragment_found.unwrap_or_default());
+            fragment_found
+        };
+
         let mut resolved = 0;
         for entry in book
             .toc
@@ -2920,53 +3657,58 @@ line2</pre>
             .chain(&book.page_list)
         {
             assert_eq!(
-                entry.char_offset,
+                entry_offset(entry),
                 expected(entry.chapter_index, &entry.fragment),
                 "目次の項目 {:?} の位置",
                 entry.label
             );
-            resolved += usize::from(entry.char_offset.is_some());
+            resolved += usize::from(entry_offset(entry).is_some());
         }
         assert!(book.toc.len() > ids1.len(), "目次の項目が足りない");
         assert!(resolved >= 20, "位置が決まった項目が少ない: {resolved}");
         for guide in &book.guide {
             assert_eq!(
-                guide.char_offset,
+                offset(guide.chapter_index, &guide.fragment),
                 expected(guide.chapter_index, &guide.fragment),
                 "ガイド {:?} の位置",
                 guide.title
             );
         }
         assert_eq!(book.guide.len(), 2);
-        assert!(book.guide.iter().all(|g| g.char_offset.is_some()));
+        assert!(book
+            .guide
+            .iter()
+            .all(|g| offset(g.chapter_index, &g.fragment).is_some()));
 
         assert_eq!(book.media_overlays.len(), 2);
         let mut clips = 0;
         for overlay in &book.media_overlays {
-            for clip in &overlay.clips {
+            for clip in overlay.clips() {
                 assert_eq!(
-                    clip.char_offset,
+                    offset(overlay.chapter_index, &clip.fragment),
                     expected(overlay.chapter_index, &clip.fragment),
                     "クリップ {:?} の位置",
                     clip.fragment
                 );
-                clips += usize::from(clip.char_offset.is_some());
+                clips += usize::from(offset(overlay.chapter_index, &clip.fragment).is_some());
             }
         }
         assert!(clips >= 20, "位置が決まったクリップが少ない: {clips}");
         // 見つからない id と、コメントの中の id は位置を持たない。
         let nothing = book.media_overlays[0]
-            .clips
-            .iter()
+            .clips()
             .find(|c| c.fragment.as_deref() == Some("nothing"))
             .unwrap();
-        assert_eq!(nothing.char_offset, None);
+        assert_eq!(
+            offset(book.media_overlays[0].chapter_index, &nothing.fragment),
+            None
+        );
         let ghost = book
             .toc
             .iter()
             .find(|e| e.fragment.as_deref() == Some("ghost"))
             .unwrap();
-        assert_eq!(ghost.char_offset, None);
+        assert_eq!(offset(ghost.chapter_index, &ghost.fragment), None);
     }
 }
 
@@ -3301,9 +4043,11 @@ mod legacy_tests {
             next_siblings: true,
             has_tree: false,
             br_order: false,
+            positional: false,
+            table_display: false,
         };
         let read = |xhtml: &str| {
-            let (_, elems, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel);
+            let (_, elems, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel, false);
             elems.find_for_test("p").expect("p")
         };
         let manual_a = read("<h1>t</h1><p>x</p>");
@@ -3337,6 +4081,7 @@ line1</pre>
             xhtml,
             "OEBPS/ch1.xhtml",
             crate::css::SelectorRelations::default(),
+            false,
         );
         assert_eq!(layout_anchors, full.anchors);
         assert_eq!(blocks.len(), full.blocks.len());
@@ -3475,5 +4220,261 @@ mod ancestor_path_tests {
             "表の行が {} 個ある（タグ {tags}）",
             parsed.elems.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod smil_tests {
+    use std::sync::Arc;
+
+    use super::smil_clips;
+    use crate::book::{MediaOverlay, OverlayClip};
+    use crate::overlay_data::OverlayBudget;
+
+    fn read(body: &str) -> Vec<OverlayClip> {
+        read_within(body, &mut OverlayBudget::new())
+    }
+
+    fn read_within(body: &str, budget: &mut OverlayBudget) -> Vec<OverlayClip> {
+        let smil = format!(
+            "<smil xmlns=\"http://www.w3.org/ns/SMIL\" xmlns:epub=\"http://www.idpf.org/2007/ops\">{body}</smil>"
+        );
+        let overlay = MediaOverlay {
+            chapter_index: Some(2),
+            smil_href: "o/a.smil".to_string(),
+            duration_ms: None,
+            data: Arc::new(smil_clips(&smil, "o/a.smil", &[("o/c.xhtml", 2)].into(), budget).data),
+            index: 5,
+        };
+        overlay.clips().collect()
+    }
+
+    #[test]
+    fn a_par_takes_its_text_in_either_order() {
+        let found = read(
+            "<body><par><text src=\"c.xhtml#s1\"/><audio src=\"a.mp3\" clipEnd=\"1s\"/></par>\
+             <par><audio src=\"a.mp3\" clipBegin=\"1s\" clipEnd=\"2s\"/><text src=\"c.xhtml#s2\"/></par>\
+             <par><text src=\"c.xhtml#s3\"/></par>\
+             <par><audio src=\"a.mp3\" clipBegin=\"3s\" clipEnd=\"3s\"/><text src=\"c.xhtml#%E3%81%82\"/></par></body>",
+        );
+        let clips: Vec<_> = found
+            .iter()
+            .map(|c| (c.fragment.as_deref(), c.clip_begin_ms, c.clip_end_ms))
+            .collect();
+        assert_eq!(
+            clips,
+            [
+                (Some("s1"), 0, Some(1_000)),
+                (Some("s2"), 1_000, Some(2_000)),
+                // 始め以前の終わりは、終わりが無い扱い。
+                (Some("あ"), 3_000, None),
+            ]
+        );
+        let last = &found[2];
+        assert_eq!(&*last.audio_href, "o/a.mp3");
+        assert_eq!(
+            (last.chapter_index, last.overlay_index, last.clip_index),
+            (Some(2), 5, 2)
+        );
+    }
+
+    /// `text` の `src` がほかの章を指す区切りは、その章の区切りになる。章でないファイルを指せば、
+    /// 本文の場所を持たない。
+    #[test]
+    fn a_clip_is_in_the_chapter_its_text_names() {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let par = |src: &str, at: u64| {
+            format!("<par><text src=\"{src}\"/><audio src=\"a.mp3\" clipBegin=\"{at}s\" clipEnd=\"{}s\"/></par>", at + 1)
+        };
+        let smil = [
+            par("../c0.xhtml#a", 0),
+            par("../c1.xhtml#a", 1),
+            par("#a", 2),
+            par("../gone.xhtml#a", 3),
+            par("../c1.xhtml", 4),
+        ]
+        .concat();
+        let page = "<html><body><p id=\"a\">x</p></body></html>";
+        for (name, content) in [
+            ("META-INF/container.xml", "<container><rootfiles><rootfile full-path=\"p.opf\"/></rootfiles></container>".to_string()),
+            ("p.opf", "<package version=\"3.0\"><metadata/><manifest><item id=\"c0\" href=\"c0.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o\"/><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"o\" href=\"s/o.smil\" media-type=\"application/smil+xml\"/></manifest><spine><itemref idref=\"c0\"/><itemref idref=\"c1\"/></spine></package>".to_string()),
+            ("c0.xhtml", page.to_string()),
+            ("c1.xhtml", page.to_string()),
+            ("s/o.smil", format!("<smil><body>{smil}</body></smil>")),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let book = crate::open_bytes(&bytes, crate::Format::Epub).unwrap();
+        let chapters: Vec<_> = book.media_overlays()[0]
+            .clips()
+            .map(|clip| clip.chapter_index)
+            .collect();
+        assert_eq!(chapters, [Some(0), Some(1), Some(0), None, Some(1)]);
+        let at = |chapter| {
+            let position = crate::BookPosition::new(chapter, crate::CharOffset::new(0));
+            let found = book.overlay_clip_at_position(position).unwrap();
+            found.map(|clip| clip.clip_index)
+        };
+        assert_eq!((at(0), at(1)), (Some(2), Some(4)));
+        let clip = book
+            .overlay_clip_at_time("s/a.mp3", 1_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clip.range.unwrap().chapter_index(), 1);
+    }
+
+    /// 章ごとに `media-overlay` を持つ本。`smils[n]` は章 n が指す SMIL の番号。
+    fn narrated(smils: &[usize]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let mut add = |name: &str, content: &str| {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        };
+        add(
+            "META-INF/container.xml",
+            "<container><rootfiles><rootfile full-path=\"p.opf\"/></rootfiles></container>",
+        );
+        let (mut items, mut refs) = (String::new(), String::new());
+        for (n, smil) in smils.iter().enumerate() {
+            items += &format!(
+                "<item id=\"c{n}\" href=\"c{n}.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o{smil}\"/>"
+            );
+            refs += &format!("<itemref idref=\"c{n}\"/>");
+            add(
+                &format!("c{n}.xhtml"),
+                "<html><body><p id=\"a\">x</p></body></html>",
+            );
+        }
+        let mut written = smils.to_vec();
+        written.sort_unstable();
+        written.dedup();
+        for smil in written {
+            items += &format!(
+                "<item id=\"o{smil}\" href=\"o{smil}.smil\" media-type=\"application/smil+xml\"/>"
+            );
+            let pars: String = (0..100)
+                .map(|i| {
+                    format!(
+                        "<par><audio src=\"a.mp3\" clipBegin=\"{i}s\" clipEnd=\"{}s\"/></par>",
+                        i + 1
+                    )
+                })
+                .collect();
+            add(
+                &format!("o{smil}.smil"),
+                &format!("<smil><body>{pars}</body></smil>"),
+            );
+        }
+        add(
+            "p.opf",
+            &format!("<package version=\"3.0\"><metadata/><manifest>{items}</manifest><spine>{refs}</spine></package>"),
+        );
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn cuts(book: &crate::Book) -> usize {
+        let cut = crate::BookWarningKind::LimitReached(crate::Limit::MediaOverlays);
+        book.warnings().iter().filter(|w| w.kind == cut).count()
+    }
+
+    /// 同じ SMIL を指す項目は、読むのも持つのも 1 度にする。
+    #[test]
+    fn overlays_of_one_smil_share_its_clips() {
+        crate::overlay_data::TEST_MAX_BYTES.set(Some(6_000));
+        let book = crate::open_bytes(&narrated(&[0; 20]), crate::Format::Epub);
+        crate::overlay_data::TEST_MAX_BYTES.set(None);
+        let book = book.unwrap();
+        let overlays = book.media_overlays();
+        assert_eq!((overlays.len(), cuts(&book)), (20, 0));
+        assert!(Arc::ptr_eq(&overlays[0].data, &overlays[19].data));
+        assert_eq!(book.overlay_total_duration_ms(), Some(100_000));
+    }
+
+    /// 上限に当たったら、そこまでを残して残りを読まず、知らせは 1 つ。全体の長さは分からない。
+    #[test]
+    fn the_narration_past_the_budget_is_not_read() {
+        crate::overlay_data::TEST_MAX_BYTES.set(Some(6_000));
+        let book = crate::open_bytes(&narrated(&[0, 1, 2, 3]), crate::Format::Epub);
+        crate::overlay_data::TEST_MAX_BYTES.set(None);
+        let book = book.unwrap();
+        let kept: Vec<usize> = book
+            .media_overlays()
+            .iter()
+            .map(|overlay| overlay.clips().len())
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept[0] == 100 && kept[1] > 0 && kept[1] < 100, "{kept:?}");
+        assert_eq!(cuts(&book), 1);
+        assert_eq!(book.overlay_total_duration_ms(), None);
+        let found = book.overlay_clip_at_time("a.mp3", 0).unwrap();
+        assert!(found.is_some());
+    }
+
+    /// 区切りは名前の字の写しを持たない。持つと、区切りの数に比例して膨らむ。
+    #[test]
+    fn a_clip_holds_no_copy_of_what_others_share() {
+        let found =
+            read("<body><par><audio src=\"a.mp3\"/></par><par><audio src=\"a.mp3\"/></par></body>");
+        assert!(Arc::ptr_eq(&found[0].audio_href, &found[1].audio_href));
+    }
+
+    /// 上限に当たれば、そこまでの区切りを残す。同じ字は 1 度だけ数える。
+    #[test]
+    fn clips_past_the_budget_are_left_out() {
+        let par = "<par><text src=\"c.xhtml#a\"/><audio src=\"a.mp3\"/></par>";
+        let body = format!(
+            "<body epub:type=\"bodymatter\">{}</body>",
+            par.repeat(1_000)
+        );
+        let mut budget = OverlayBudget::new();
+        assert_eq!(read_within(&body, &mut budget).len(), 1_000);
+        assert!(!budget.is_spent());
+        crate::overlay_data::TEST_MAX_BYTES.set(Some(2_000));
+        let mut budget = OverlayBudget::new();
+        crate::overlay_data::TEST_MAX_BYTES.set(None);
+        let kept = read_within(&body, &mut budget).len();
+        assert!(budget.is_spent());
+        assert!((10..100).contains(&kept), "{kept}");
+    }
+
+    #[test]
+    fn the_types_of_a_par_and_of_what_holds_it_are_kept() {
+        let par = |kind: &str| {
+            format!("<par{kind}><text src=\"c.xhtml#a\"/><audio src=\"a.mp3\"/></par>")
+        };
+        let body = format!(
+            "<body epub:type=\"bodymatter\"><seq epub:type=\"table\">{}<seq>{}</seq></seq>\
+             <seq epub:type=\"table\">{}</seq>{}</body>",
+            par(""),
+            par(" epub:type=\"pagebreak\""),
+            par(""),
+            par(""),
+        );
+        let found = read(&body);
+        let kinds: Vec<Vec<(&str, u32)>> = found
+            .iter()
+            .map(|clip| {
+                clip.structures
+                    .iter()
+                    .map(|s| (s.epub_type.as_str(), s.element))
+                    .collect()
+            })
+            .collect();
+        let body = kinds[0][0];
+        let table = kinds[0][1];
+        assert_eq!((body.0, table.0), ("bodymatter", "table"));
+        assert_eq!(kinds[0].len(), 2);
+        // 同じ要素の中は同じ番号、別の要素は別の番号。
+        assert_eq!(kinds[1][..2], [body, table]);
+        assert_eq!(kinds[1][2].0, "pagebreak");
+        assert_eq!(kinds[2][1].0, "table");
+        assert_ne!(kinds[2][1].1, table.1);
+        assert_eq!(kinds[3], [body]);
     }
 }

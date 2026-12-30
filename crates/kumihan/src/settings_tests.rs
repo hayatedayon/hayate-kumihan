@@ -2,7 +2,7 @@
 //! 範囲の中の値は丸めても変わらず、範囲の外の値は範囲の端になり、ページ割りの鍵は丸めた値で決まる。
 
 use crate::cache::settings_cache_key;
-use crate::{earlier_default_settings, LayoutSettings, NonLinear, WritingMode};
+use crate::{earlier_default_settings, LayoutSettings, LinePitchMode, NonLinear, WritingMode};
 
 fn in_range_cases() -> Vec<LayoutSettings> {
     let mut cases = vec![LayoutSettings::default(), earlier_default_settings()];
@@ -160,7 +160,8 @@ fn the_with_methods_make_the_same_settings_as_assignment() {
         .with_color_scheme(ColorScheme::Dark)
         .with_user_css("p {}")
         .with_default_language("ko")
-        .with_hyphenation(Hyphenation::Off);
+        .with_hyphenation(Hyphenation::Off)
+        .with_line_pitch_mode(LinePitchMode::Base);
     let by_assignment = LayoutSettings {
         page_width: 700.0,
         page_height: 900.0,
@@ -177,6 +178,7 @@ fn the_with_methods_make_the_same_settings_as_assignment() {
         latin_font_family: Some("B".to_string()),
         generic_families: fonts,
         line_pitch: Some(30.0),
+        line_pitch_mode: LinePitchMode::Base,
         ruby_scale: 0.4,
         ruby_visible: false,
         letter_spacing: 1.0,
@@ -216,6 +218,7 @@ fn the_with_methods_make_the_same_settings_as_assignment() {
         latin_font_family,
         generic_families,
         line_pitch,
+        line_pitch_mode,
         ruby_scale,
         ruby_visible,
         letter_spacing,
@@ -284,7 +287,7 @@ fn the_with_methods_take_a_value_or_none_for_what_can_be_left_unset() {
     let options = options.with_max_chapters(None).with_password(None);
     assert_eq!((options.max_chapters, options.password), (None, None));
 
-    let page = Page::new(10.0, 10.0).with_background(Color::BLACK);
+    let page = Page::new((10.0, 10.0)).with_background(Color::BLACK);
     assert_eq!(page.background(), Some(Color::BLACK));
     assert_eq!(page.with_background(None).background(), None);
 }
@@ -306,8 +309,8 @@ fn text_setters_take_the_same_types_for_string_and_shared_fields() {
 
 #[test]
 fn option_fields_of_the_other_options_have_setters() {
+    use crate::book::PageProgressionDirection;
     use crate::fixed_layout::FixedSpreadOptions;
-    use crate::reading::SpreadDirection;
     let position = crate::BookPosition::new(0, crate::CharOffset::new(1));
     let speech = crate::speech::SpeechOptions::default()
         .with_from(position)
@@ -327,7 +330,15 @@ fn option_fields_of_the_other_options_have_setters() {
         search.with_chapter_end(None),
         crate::SearchOptions::default()
     );
-    let spread = FixedSpreadOptions::default().with_direction(SpreadDirection::RightToLeft);
-    assert_eq!(spread.direction, Some(SpreadDirection::RightToLeft));
+    let spread = FixedSpreadOptions::default().with_direction(PageProgressionDirection::Rtl);
+    assert_eq!(spread.direction, Some(PageProgressionDirection::Rtl));
     assert_eq!(spread.with_direction(None), FixedSpreadOptions::default());
+    let spread = FixedSpreadOptions::default()
+        .with_cover_alone(false)
+        .with_shifted(true);
+    assert_eq!((spread.cover_alone, spread.shifted), (false, true));
+    assert_eq!(
+        spread.with_cover_alone(true).with_shifted(false),
+        FixedSpreadOptions::default()
+    );
 }

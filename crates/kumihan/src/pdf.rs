@@ -23,10 +23,14 @@
 //! with the one the caller gives; none is guessed. No DRM
 //! removal.
 
+use crate::book::RenditionSpread;
 use crate::book::{BookParts, ChapterPart};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
+use std::ops::Deref;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
@@ -35,13 +39,17 @@ use crate::book::{
     BookWarningKind, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
     PublicationRendition, Rendition, Result, TocEntry,
 };
-use crate::location::CharOffset;
 use crate::pdf_tail::Tail;
 
+mod column;
+mod core14;
+mod map;
 mod position;
+mod prescan;
 mod text;
-use position::{MetricsCache, PageText, Positions};
-use text::{decode_text, page_fonts, FontInfo};
+pub(crate) mod upright;
+use position::{placement_of, MetricsCache, PageText, Positions};
+use text::{decode_text, page_fonts, FontCache, FontInfo};
 
 pub(crate) const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_PAGES: usize = 5_000;
@@ -66,19 +74,22 @@ const MAX_PATTERN_INVOCATIONS: usize = 256;
 /// real pages are a few thousand points across, and unbounded
 /// values would only bloat or break the generated SVG.
 const MAX_COORDINATE: f64 = 1_000_000.0;
+/// 本 1 冊の字の位置に使うメモリの上限。超えた後のページには位置を作らない。
+const MAX_TEXT_MAP_BYTES: usize = 64 * 1024 * 1024;
+const TEXT_LIMIT: BookWarningKind = BookWarningKind::LimitReached(crate::Limit::TextPositions);
 
 /// Open a PDF file as a book.
-pub(crate) fn open_pdf(path: &Path, password: Option<&str>) -> Result<BookParts> {
-    crate::book::guard(|| open_pdf_unguarded(path, password))
+pub(crate) fn open_pdf(path: &Path, password: Option<&str>, positions: bool) -> Result<BookParts> {
+    crate::book::guard(|| open_pdf_unguarded(path, password, positions))
 }
 
-fn open_pdf_unguarded(path: &Path, password: Option<&str>) -> Result<BookParts> {
+fn open_pdf_unguarded(path: &Path, password: Option<&str>, positions: bool) -> Result<BookParts> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_PDF_BYTES {
         return Err(Error::limit_exceeded("pdf file bytes"));
     }
     let bytes = crate::cancel::read_file(path)?;
-    parse_pdf_book(&bytes, path, password)
+    parse_pdf_book(&bytes, path, password, positions)
 }
 
 fn deref<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Object> {
@@ -1178,15 +1189,21 @@ impl BitReader<'_> {
 struct PageInterpreter<'a> {
     doc: &'a Document,
     lines: Vec<String>,
+    /// `lines` の字の数の合計。
+    text_chars: usize,
     current: String,
     images: Vec<Object>,
     /// `images` と同じ並びの、置いた時の変形。
     draws: Vec<Option<Matrix>>,
     positions: Positions,
+    column: column::Column,
+    /// `lines` と同じ並びの、和文の 1 字だけの行を置いた所。
+    marks: Vec<Option<column::Mark>>,
     vectors: VectorBuilder,
     total_content_bytes: usize,
     form_invocations: usize,
     pattern_invocations: usize,
+    font_cache: FontCache,
 }
 
 impl<'a> PageInterpreter<'a> {
@@ -1198,24 +1215,32 @@ impl<'a> PageInterpreter<'a> {
         PageInterpreter {
             doc,
             lines: Vec::new(),
+            text_chars: 0,
             current: String::new(),
             images: Vec::new(),
             draws: Vec::new(),
             positions: Positions::default(),
+            column: column::Column::default(),
+            marks: Vec::new(),
             vectors,
             total_content_bytes: 0,
             form_invocations: 0,
             pattern_invocations: 0,
+            font_cache: FontCache::default(),
         }
     }
 
     fn push_line(&mut self) {
         let line = self.current.trim().to_string();
         let kept = !line.is_empty() && self.lines.len() < 200_000;
-        let lead = self.current.chars().count() - self.current.trim_start().chars().count();
-        self.positions
-            .end_line(lead, kept.then(|| line.chars().count()));
+        let lead = self.current.len() - self.current.trim_start().len();
+        let lead = self.current[..lead].chars().count();
+        let chars = kept.then(|| line.chars().count());
+        self.text_chars += chars.unwrap_or(0);
+        self.positions.end_line(lead, chars);
+        let mark = self.column.end_line(&line);
         if kept {
+            self.marks.push(mark);
             self.lines.push(line);
         }
         self.current.clear();
@@ -1223,9 +1248,10 @@ impl<'a> PageInterpreter<'a> {
 
     /// 字を描く文字列 1 つを、本文と字の場所に足す。
     fn show(&mut self, bytes: &[u8], font: Option<&FontInfo>) {
+        self.column.shown();
         let positions = &mut self.positions;
-        decode_text(&mut self.current, bytes, font, |code, single, chars| {
-            positions.glyph(code, single, chars)
+        decode_text(&mut self.current, bytes, font, |code, single, text| {
+            positions.glyph(code, single, text)
         });
     }
 
@@ -1299,7 +1325,7 @@ impl<'a> PageInterpreter<'a> {
         let pattern_resources = get(self.doc, dict, "Resources")
             .and_then(|o| dict_of(self.doc, o))
             .or(resources);
-        let fonts = page_fonts(self.doc, pattern_resources);
+        let fonts = page_fonts(self.doc, pattern_resources, &mut self.font_cache);
         let prefix = format!("p{}-", self.pattern_invocations);
         let mut sub = PageInterpreter::new(self.doc, (x0, y0, x1, y1));
         sub.vectors.def_prefix = prefix.clone();
@@ -1376,7 +1402,7 @@ impl<'a> PageInterpreter<'a> {
     fn soft_mask_def(
         &mut self,
         resources: Option<&Dictionary>,
-        fonts: &HashMap<String, FontInfo>,
+        fonts: &HashMap<String, Rc<FontInfo>>,
         ext_gstate: &Dictionary,
         depth: usize,
     ) -> Option<Option<String>> {
@@ -1412,7 +1438,7 @@ impl<'a> PageInterpreter<'a> {
             get(self.doc, group_dict, "Resources").and_then(|o| dict_of(self.doc, o));
         let owned_fonts;
         let group_fonts = if group_resources.is_some() {
-            owned_fonts = page_fonts(self.doc, group_resources);
+            owned_fonts = page_fonts(self.doc, group_resources, &mut self.font_cache);
             &owned_fonts
         } else {
             fonts
@@ -1435,6 +1461,7 @@ impl<'a> PageInterpreter<'a> {
         };
         self.vectors.clear();
         let saved_positions = self.positions.enter(&matrix, true);
+        let saved_column = self.column.enter();
         self.run(
             &content,
             group_resources.or(resources),
@@ -1442,6 +1469,7 @@ impl<'a> PageInterpreter<'a> {
             depth + 1,
         );
         self.positions.leave(saved_positions);
+        self.column.leave(saved_column);
         let mask_paths = std::mem::replace(&mut self.vectors.painted, saved_painted);
         self.vectors.state = saved_state;
         self.vectors.stack = saved_stack;
@@ -1820,7 +1848,7 @@ impl<'a> PageInterpreter<'a> {
     fn do_xobject(
         &mut self,
         resources: Option<&Dictionary>,
-        fonts: &HashMap<String, FontInfo>,
+        fonts: &HashMap<String, Rc<FontInfo>>,
         name: &str,
         depth: usize,
     ) {
@@ -1868,7 +1896,7 @@ impl<'a> PageInterpreter<'a> {
                     get(self.doc, dict, "Resources").and_then(|o| dict_of(self.doc, o));
                 let owned_fonts;
                 let form_fonts = if form_resources.is_some() {
-                    owned_fonts = page_fonts(self.doc, form_resources);
+                    owned_fonts = page_fonts(self.doc, form_resources, &mut self.font_cache);
                     &owned_fonts
                 } else {
                     fonts
@@ -1890,6 +1918,7 @@ impl<'a> PageInterpreter<'a> {
                 self.vectors.state.ctm = matrix_compose(&saved_state.ctm, &matrix);
                 self.vectors.clear();
                 let saved_positions = self.positions.enter(&matrix, false);
+                let saved_column = self.column.enter();
                 self.run(
                     &content,
                     form_resources.or(resources),
@@ -1897,6 +1926,7 @@ impl<'a> PageInterpreter<'a> {
                     depth + 1,
                 );
                 self.positions.leave(saved_positions);
+                self.column.leave(saved_column);
                 self.vectors.state = saved_state;
                 self.vectors.stack = saved_stack;
                 self.vectors.d = saved_path.0;
@@ -1918,7 +1948,7 @@ impl<'a> PageInterpreter<'a> {
         &mut self,
         content: &[u8],
         resources: Option<&Dictionary>,
-        fonts: &HashMap<String, FontInfo>,
+        fonts: &HashMap<String, Rc<FontInfo>>,
         depth: usize,
     ) {
         self.total_content_bytes = self.total_content_bytes.saturating_add(content.len());
@@ -2020,9 +2050,15 @@ impl<'a> PageInterpreter<'a> {
                         continue;
                     }
                     // Operator.
-                    let font = font_name.as_ref().and_then(|n| fonts.get(n));
+                    let font = font_name
+                        .as_ref()
+                        .and_then(|n| fonts.get(n).map(Rc::as_ref));
                     self.positions
                         .operator(self.doc, resources, &word, &operands);
+                    // `'`・`"` は、行を切る前に置いた所を失わないよう、後で渡す。
+                    if !matches!(word.as_str(), "'" | "\"") {
+                        self.column.operator(&word, &operands);
+                    }
                     match word.as_str() {
                         "Tf" => {
                             if let Some(Operand::Name(name)) = operands.first() {
@@ -2032,6 +2068,7 @@ impl<'a> PageInterpreter<'a> {
                         "Tj" | "'" | "\"" => {
                             if word != "Tj" {
                                 self.push_line();
+                                self.column.operator(&word, &operands);
                             }
                             if let Some(Operand::Str(s)) = operands.last() {
                                 self.show(s, font);
@@ -2410,22 +2447,32 @@ impl<'a> PageInterpreter<'a> {
 /// What one page's content stream holds.
 struct PageContent {
     lines: Vec<String>,
+    /// `lines` の字の数の合計。
+    text_chars: usize,
     /// Image XObjects in the order they are drawn.
     images: Vec<Object>,
     painted: Vec<PaintedPath>,
     defs: Vec<String>,
     /// 字の場所。行は `lines` と 1 対 1 に並ぶ。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "本に持たせるまで、テストから読む")
-    )]
     text: PageText,
     /// `images` と同じ並びの、置いた時の変形。
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "本に持たせるまで、テストから読む")
-    )]
     draws: Vec<Option<Matrix>>,
+}
+
+/// 内容の流れが画像を置けるページか。置けないページは字の場所を追わない。
+/// 画像は、資源の画像かフォームを `Do` で描いて置く。
+fn may_place_picture(doc: &Document, resources: Option<&Dictionary>) -> bool {
+    resources
+        .and_then(|r| get(doc, r, "XObject"))
+        .and_then(|o| dict_of(doc, o))
+        .is_some_and(|objects| {
+            objects.iter().any(|(_, obj)| {
+                dict_of(doc, obj)
+                    .and_then(|d| get(doc, d, "Subtype"))
+                    .and_then(name_of)
+                    .is_some_and(|subtype| subtype == "Image" || subtype == "Form")
+            })
+        })
 }
 
 /// Interpret one page content stream.
@@ -2434,16 +2481,28 @@ fn extract_page_text(
     content: &[u8],
     resources: Option<&Dictionary>,
     page_box: (f64, f64, f64, f64),
-    widths: &mut MetricsCache,
+    widths: Option<&mut MetricsCache>,
+    font_cache: &mut FontCache,
 ) -> PageContent {
-    let fonts = page_fonts(doc, resources);
+    let fonts = page_fonts(doc, resources, font_cache);
     let mut interpreter = PageInterpreter::new(doc, page_box);
-    interpreter.positions = Positions::new(std::mem::take(widths));
+    interpreter.font_cache = std::mem::take(font_cache);
+    let mut widths = widths;
+    if let Some(widths) = widths.as_deref_mut() {
+        interpreter.positions = Positions::new(std::mem::take(widths));
+    }
     interpreter.run(content, resources, &fonts, 0);
-    let (text, cache) = interpreter.positions.finish();
-    *widths = cache.unwrap_or_default();
+    *font_cache = std::mem::take(&mut interpreter.font_cache);
+    let (mut text, cache) = interpreter.positions.finish();
+    let groups = column::columns(&interpreter.marks);
+    text.join(interpreter.lines.len(), &groups);
+    column::join_lines(&mut interpreter.lines, &groups);
+    if let Some(widths) = widths {
+        *widths = cache.unwrap_or_default();
+    }
     PageContent {
         lines: interpreter.lines,
+        text_chars: interpreter.text_chars,
         images: interpreter.images,
         painted: interpreter.vectors.painted,
         defs: interpreter.vectors.defs,
@@ -2632,9 +2691,9 @@ fn undrawn_picture(doc: &Document, obj: &Object) -> Option<BookWarningKind> {
 }
 
 /// Extract one image XObject as (bytes, media type, w, h).
-/// DCTDecode passes JPEG through; FlateDecode raw rasters are
+/// DCTDecode passes JPEG through (its Exif orientation reset); FlateDecode raw rasters are
 /// re-encoded as PNG. Other filters are skipped.
-fn extract_image(doc: &Document, obj: &Object) -> Option<(Vec<u8>, String, u32, u32)> {
+fn extract_image(doc: &Document, obj: &Object) -> Option<(Arc<[u8]>, String, u32, u32)> {
     let stream = match deref(doc, obj)? {
         Object::Stream(s) => s,
         _ => return None,
@@ -2654,12 +2713,13 @@ fn extract_image(doc: &Document, obj: &Object) -> Option<(Vec<u8>, String, u32, 
         _ => String::new(),
     };
     match filter.as_str() {
-        "DCTDecode" => Some((
-            stream.content.clone(),
-            "image/jpeg".to_string(),
-            width,
-            height,
-        )),
+        "DCTDecode" => {
+            let mut jpeg: Arc<[u8]> = Arc::from(&stream.content[..]);
+            if let Some(bytes) = Arc::get_mut(&mut jpeg) {
+                upright::upright(bytes);
+            }
+            Some((jpeg, "image/jpeg".to_string(), width, height))
+        }
         "FlateDecode" | "" => {
             let raw = if filter.is_empty() {
                 stream.content.clone()
@@ -2708,7 +2768,7 @@ fn extract_image(doc: &Document, obj: &Object) -> Option<(Vec<u8>, String, u32, 
             image::DynamicImage::ImageRgba8(img)
                 .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
                 .ok()?;
-            Some((png, "image/png".to_string(), width, height))
+            Some((png.into(), "image/png".to_string(), width, height))
         }
         _ => None,
     }
@@ -2723,15 +2783,261 @@ fn xml_escape(s: &str) -> String {
 /// 目次（アウトライン）で訪れる項目の総数の上限。題の有無によらず数える。
 const MAX_OUTLINE_ITEMS: usize = 10_000;
 
-/// Outline (bookmarks) as TOC entries pointing at pages.
-fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<TocEntry> {
-    let mut toc = Vec::new();
-    let Ok(catalog) = doc.catalog() else {
-        return toc;
+/// 目次を読むのに要る、オブジェクトの引き方。開く道は読み込んだ文書から、
+/// 一部読みはファイルの中の要る所から引く。
+pub(crate) trait Objects {
+    /// `value` そのもの。参照なら、その先。引けなければ `None`。写さずに返す。
+    fn follow<'v>(&mut self, value: &'v Object) -> Option<Held<'v>>
+    where
+        Self: 'v;
+
+    /// 引けない物があって、読み続けても答えに使わないか。
+    fn stopped(&self) -> bool {
+        false
+    }
+}
+
+/// [`Objects::follow`] が返す物。
+pub(crate) enum Held<'a> {
+    Borrowed(&'a Object),
+    Shared(Rc<Object>),
+}
+
+impl Deref for Held<'_> {
+    type Target = Object;
+
+    fn deref(&self) -> &Object {
+        match self {
+            Held::Borrowed(object) => object,
+            Held::Shared(object) => object,
+        }
+    }
+}
+
+impl Objects for &Document {
+    fn follow<'v>(&mut self, value: &'v Object) -> Option<Held<'v>>
+    where
+        Self: 'v,
+    {
+        deref(self, value).map(Held::Borrowed)
+    }
+}
+
+/// `dictionary` の `key` の値。
+fn entry<'v, O: Objects + 'v>(
+    doc: &mut O,
+    dictionary: &'v Dictionary,
+    key: &str,
+) -> Option<Held<'v>> {
+    doc.follow(dictionary.get(key.as_bytes()).ok()?)
+}
+
+/// `object` が辞書かストリームなら、その辞書。
+fn as_dictionary(object: &Object) -> Option<&Dictionary> {
+    match object {
+        Object::Dictionary(dictionary) => Some(dictionary),
+        Object::Stream(stream) => Some(&stream.dict),
+        _ => None,
+    }
+}
+
+/// 目次の題で読むバイトの上限。同じ字の列を多くの項目が指せるので、短く切る。
+const MAX_TITLE_BYTES: usize = 4096;
+/// 1 つの目次の題の、元の長さの和の上限。超えた後の項目は読まない。
+const MAX_TITLES_BYTES: usize = 4 * 1024 * 1024;
+
+/// 名前の行き先の木で読む深さの上限。
+const MAX_NAME_TREE_DEPTH: usize = 32;
+/// 名前の行き先の木で読む節の数の上限。
+const MAX_NAME_TREE_NODES: usize = 10_000;
+/// 持つ名前の行き先の数の上限。
+const MAX_DESTINATION_NAMES: usize = 100_000;
+/// 行き先の名前の長さ（バイト）の上限。これより長い名前は解かない。
+const MAX_NAME_BYTES: usize = 1024;
+
+/// 行き先の値が指すページ。値は、初めの要素がページの配列か、`D` にその配列を持つ辞書。
+fn page_of(destination: &Object) -> Option<ObjectId> {
+    let array = match destination {
+        Object::Dictionary(dictionary) => dictionary.get(b"D").ok()?,
+        other => other,
     };
-    let Some(outlines) = get(doc, catalog, "Outlines").and_then(|o| dict_of(doc, o)) else {
-        return toc;
+    array.as_array().ok()?.first()?.as_reference().ok()
+}
+
+/// 目次の項目の行き先。大きい値を項目ごとに持たないよう、要る物だけにする。
+enum Target {
+    Page(ObjectId),
+    /// カタログの `/Dests` の辞書で引く名前。
+    Name(Vec<u8>),
+    /// `/Names` の `/Dests` の木で引く文字列。
+    Text(Vec<u8>),
+}
+
+impl Target {
+    fn of(destination: &Object) -> Option<Self> {
+        match destination {
+            Object::Name(name) => (name.len() <= MAX_NAME_BYTES).then(|| Self::Name(name.clone())),
+            Object::String(name, _) => {
+                (name.len() <= MAX_NAME_BYTES).then(|| Self::Text(name.clone()))
+            }
+            other => page_of(other).map(Self::Page),
+        }
+    }
+}
+
+/// 名前の木の葉が持つ行き先。
+enum Named {
+    Page(ObjectId),
+    /// 行き先の値が別の物にある。名前を引かれたときに読む。
+    Indirect(ObjectId),
+}
+
+/// カタログの `/Names` にある行き先の木から、`wanted` の名前の行き先だけを集める。
+/// 持つ量は、目次が使う名前の数で決まり、木の大きさによらない。
+fn name_tree<'c, O: Objects + 'c>(
+    doc: &mut O,
+    catalog: &'c Dictionary,
+    wanted: &HashSet<&[u8]>,
+) -> crate::book::Result<HashMap<Vec<u8>, Named>> {
+    struct Tree<'w> {
+        wanted: &'w HashSet<&'w [u8]>,
+        names: HashMap<Vec<u8>, Named>,
+        /// 訪れた節。2 度目は入らない。
+        seen: HashSet<ObjectId>,
+        nodes: usize,
+        /// 見た名前の組の数。
+        pairs: usize,
+    }
+    impl Tree<'_> {
+        /// これ以上読んでも表が変わらないか、上限に達した。
+        fn done(&self) -> bool {
+            self.names.len() == self.wanted.len()
+                || self.nodes >= MAX_NAME_TREE_NODES
+                || self.pairs >= MAX_DESTINATION_NAMES
+        }
+    }
+    fn walk<O: Objects>(
+        doc: &mut O,
+        node: &Object,
+        depth: usize,
+        tree: &mut Tree<'_>,
+    ) -> crate::book::Result<()> {
+        crate::cancel::check()?;
+        if doc.stopped() {
+            return Ok(());
+        }
+        tree.nodes += 1;
+        if depth > MAX_NAME_TREE_DEPTH {
+            return Ok(());
+        }
+        if let Object::Reference(id) = node {
+            if !tree.seen.insert(*id) {
+                return Ok(());
+            }
+        }
+        let Some(held) = doc.follow(node) else {
+            return Ok(());
+        };
+        let Some(node) = as_dictionary(&held) else {
+            return Ok(());
+        };
+        if let Some(names) = entry(doc, node, "Names") {
+            for pair in names
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .as_chunks::<2>()
+                .0
+                .iter()
+            {
+                if tree.names.len() == tree.wanted.len() || tree.pairs >= MAX_DESTINATION_NAMES {
+                    break;
+                }
+                tree.pairs += 1;
+                let Ok(name) = pair[0].as_str() else {
+                    continue;
+                };
+                if !tree.wanted.contains(name) || tree.names.contains_key(name) {
+                    continue;
+                }
+                let target = match &pair[1] {
+                    Object::Reference(id) => Named::Indirect(*id),
+                    value => match page_of(value) {
+                        Some(page) => Named::Page(page),
+                        None => continue,
+                    },
+                };
+                tree.names.insert(name.to_vec(), target);
+            }
+        }
+        // 子を指す値だけを写し、節を放してから降りる。深い木でも節は重ならない。
+        let kids = entry(doc, node, "Kids")
+            .and_then(|kids| kids.as_array().ok().cloned())
+            .unwrap_or_default();
+        drop(held);
+        for kid in &kids {
+            if tree.done() {
+                break;
+            }
+            walk(doc, kid, depth + 1, tree)?;
+        }
+        Ok(())
+    }
+    let mut tree = Tree {
+        wanted,
+        names: HashMap::new(),
+        seen: HashSet::new(),
+        nodes: 0,
+        pairs: 0,
     };
+    if let Some(names) = entry(doc, catalog, "Names") {
+        if let Some(root) = as_dictionary(&names).and_then(|d| d.get(b"Dests").ok()) {
+            walk(doc, root, 0, &mut tree)?;
+        }
+    }
+    Ok(tree.names)
+}
+
+/// 目次の題。長い列は字の境で切る。
+fn outline_title(bytes: &[u8]) -> String {
+    let mut end = bytes.len().min(MAX_TITLE_BYTES);
+    // UTF-16 は、対の字の前半で終わらせない。
+    if end < bytes.len() && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        // UTF-8 は、字の途中で切らない。
+        while end > 3 && bytes[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+    } else if end < bytes.len() && bytes.starts_with(&[0xFE, 0xFF]) {
+        end -= end % 2;
+        if matches!(bytes.get(end - 2), Some(0xD8..=0xDB)) {
+            end -= 2;
+        }
+    }
+    pdf_string(&bytes[..end])
+}
+
+/// ページの番号から作る、章の名前。
+pub(crate) fn page_href(index: usize) -> String {
+    format!("page{:04}.xhtml", index + 1)
+}
+
+/// Outline (bookmarks) as TOC entries pointing at pages, and whether entries
+/// past the cap on their number or on the length of the titles were left out.
+///
+/// 目次を先に歩いて行き先を集め、名前の行き先は使う物だけを後で引く。取り消しは
+/// エラーにする。
+pub(crate) fn outline_toc<'c, O: Objects + 'c>(
+    doc: &mut O,
+    catalog: &'c Dictionary,
+    page_index: &HashMap<ObjectId, usize>,
+) -> crate::book::Result<(Vec<TocEntry>, bool)> {
+    let first = entry(doc, catalog, "Outlines")
+        .and_then(|o| as_dictionary(&o)?.get(b"First").ok().cloned());
+    /// 題のある項目。行き先は、`Dest` の物と、この本の中へ飛ぶ動作の物。
+    struct Item {
+        label: String,
+        level: usize,
+        targets: [Option<Target>; 2],
+    }
     /// 目次をたどる間の状態。題の無い項目や、`First`・`Next` が自分や祖先を指す
     /// 循環でも、訪れた項目の数と間接参照の重複で必ず止める。
     struct Walk {
@@ -2739,82 +3045,135 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
         seen: HashSet<ObjectId>,
         /// 題の有無によらない、訪れた項目の総数。
         visits: usize,
+        /// 読んだ題の元の長さの和。
+        titles: usize,
+        /// 項目の数か題の長さの和の上限で、残りの項目を読まなかった。
+        cut: bool,
+        items: Vec<Item>,
     }
-    fn walk(
-        doc: &Document,
-        dict: &Dictionary,
-        level: usize,
-        page_index: &HashMap<ObjectId, usize>,
-        toc: &mut Vec<TocEntry>,
-        depth: usize,
+    // 深い目次でもスタックを使い切らないように、呼び出しを重ねずにたどる。積むのは
+    // まだ読んでいない項目で、下の項目を次の項目より先に読む。
+    fn walk<O: Objects>(
+        doc: &mut O,
+        first: Option<Object>,
         state: &mut Walk,
-    ) {
-        if depth > 32 || toc.len() >= MAX_OUTLINE_ITEMS {
-            return;
-        }
-        let mut current = dict.get(b"First").ok().cloned();
-        while let Some(obj) = current {
-            state.visits += 1;
-            if state.visits > MAX_OUTLINE_ITEMS {
+    ) -> crate::book::Result<()> {
+        let mut pending: Vec<(Object, usize)> = first.into_iter().map(|obj| (obj, 0)).collect();
+        while let Some((obj, level)) = pending.pop() {
+            crate::cancel::check()?;
+            if state.titles > MAX_TITLES_BYTES
+                || state.items.len() >= MAX_OUTLINE_ITEMS
+                || state.visits >= MAX_OUTLINE_ITEMS
+            {
+                state.cut = true;
                 break;
             }
+            if doc.stopped() {
+                break;
+            }
+            state.visits += 1;
             if let Object::Reference(id) = &obj {
                 if !state.seen.insert(*id) {
-                    break;
+                    continue;
                 }
             }
-            let Some(item) = dict_of(doc, &obj) else {
-                break;
+            let Some(held) = doc.follow(&obj) else {
+                continue;
             };
-            let label = match get(doc, item, "Title") {
-                Some(Object::String(bytes, _)) => pdf_string(bytes),
+            let Some(item) = as_dictionary(&held) else {
+                continue;
+            };
+            let label = match entry(doc, item, "Title").as_deref() {
+                Some(Object::String(bytes, _)) => {
+                    state.titles += bytes.len().min(MAX_TITLE_BYTES);
+                    outline_title(bytes)
+                }
                 _ => String::new(),
             };
-            let dest_page = get(doc, item, "Dest")
-                .and_then(|o| match o {
-                    Object::Array(items) => items.first().cloned(),
-                    _ => None,
-                })
-                .or_else(|| {
-                    get(doc, item, "A")
-                        .and_then(|o| dict_of(doc, o))
-                        .and_then(|a| get(doc, a, "D"))
-                        .and_then(|o| match o {
-                            Object::Array(items) => items.first().cloned(),
-                            _ => None,
-                        })
-                });
-            let chapter_index = dest_page.and_then(|o| match o {
-                Object::Reference(id) => page_index.get(&id).copied(),
-                _ => None,
-            });
+            let direct = entry(doc, item, "Dest").and_then(|o| Target::of(&o));
+            // `Dest` が名前なら引けないことがあるので、動作も見る。ページなら要らない。
+            let action = match direct {
+                Some(Target::Page(_)) => None,
+                _ => entry(doc, item, "A").and_then(|action| {
+                    let action = as_dictionary(&action)?;
+                    // ほかの文書へ飛ぶ動作の行き先は、この本の名前ではない。
+                    if let Some(kind) = entry(doc, action, "S") {
+                        if kind.as_name().ok() != Some(b"GoTo") {
+                            return None;
+                        }
+                    }
+                    Target::of(&*entry(doc, action, "D")?)
+                }),
+            };
             if !label.is_empty() {
-                toc.push(TocEntry {
+                state.items.push(Item {
                     label,
-                    href: chapter_index
-                        .map(|i| format!("page{:04}.xhtml", i + 1))
-                        .unwrap_or_default(),
-                    fragment: None,
                     level,
-                    chapter_index,
-                    char_offset: Some(CharOffset::new(0)),
-                    epub_type: None,
+                    targets: [direct, action],
                 });
             }
-            if let Some(first) = item.get(b"First").ok().cloned() {
-                let mut wrapper = Dictionary::new();
-                wrapper.set("First", first);
-                walk(doc, &wrapper, level + 1, page_index, toc, depth + 1, state);
-            }
-            current = item.get(b"Next").ok().cloned();
+            // 下と次を指す値だけを写し、項目を放してから降りる。
+            let first = item.get(b"First").ok().cloned();
+            let next = item.get(b"Next").ok().cloned();
+            drop(held);
+            pending.extend(next.map(|obj| (obj, level)));
+            pending.extend(first.map(|obj| (obj, level + 1)));
         }
+        Ok(())
     }
     let mut state = Walk {
         seen: HashSet::new(),
         visits: 0,
+        titles: 0,
+        cut: false,
+        items: Vec::new(),
     };
-    walk(doc, outlines, 0, page_index, &mut toc, 0, &mut state);
-    toc
+    walk(doc, first, &mut state)?;
+
+    let wanted: HashSet<&[u8]> = state
+        .items
+        .iter()
+        .flat_map(|item| item.targets.iter())
+        .filter_map(|target| match target {
+            Some(Target::Text(name)) => Some(name.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let tree = match wanted.is_empty() {
+        true => HashMap::new(),
+        false => name_tree(doc, catalog, &wanted)?,
+    };
+    let dests = entry(doc, catalog, "Dests");
+    let mut toc = Vec::with_capacity(state.items.len());
+    for item in state.items {
+        crate::cancel::check()?;
+        let dest_page = item
+            .targets
+            .iter()
+            .flatten()
+            .find_map(|target| match target {
+                Target::Page(page) => Some(*page),
+                Target::Name(name) => {
+                    let value = as_dictionary(dests.as_deref()?)?.get(name).ok()?;
+                    page_of(&*doc.follow(value)?)
+                }
+                Target::Text(name) => match tree.get(name)? {
+                    Named::Page(page) => Some(*page),
+                    Named::Indirect(id) => page_of(&*doc.follow(&Object::Reference(*id))?),
+                },
+            });
+        let chapter_index = dest_page.and_then(|id| page_index.get(&id).copied());
+        toc.push(TocEntry {
+            label: item.label,
+            href: chapter_index.map(page_href).unwrap_or_default(),
+            fragment: None,
+            level: item.level,
+            chapter_index,
+            at: None,
+            epub_type: None,
+        });
+    }
+    Ok((toc, state.cut))
 }
 
 /// What keeps an encrypted PDF shut.
@@ -2835,7 +3194,17 @@ pub(crate) fn lock(bytes: &[u8], password: Option<&str>) -> Option<Lock> {
         return told;
     }
     // Without a password a locked file is loaded no further than this needs.
-    let doc = Document::load_mem(bytes).ok()?;
+    prescan::check(bytes, password).ok()?;
+    lock_checked(bytes, password)
+}
+
+/// 前走査を済ませた `bytes` を読んで、[`lock`] の答えを出す。
+fn lock_checked(bytes: &[u8], password: Option<&str>) -> Option<Lock> {
+    let options = lopdf::LoadOptions {
+        max_decompressed_size: Some(prescan::MAX_OBJECT_STREAM),
+        ..Default::default()
+    };
+    let doc = Document::load_mem_with_options(bytes, options).ok()?;
     lock_of(&doc, password)
 }
 
@@ -2890,14 +3259,18 @@ pub(crate) fn parse_pdf_book(
     bytes: &[u8],
     path: &Path,
     password: Option<&str>,
+    positions: bool,
 ) -> Result<BookParts> {
-    crate::book::guard(|| parse_pdf_book_unguarded(bytes, path, password))
+    let budget = positions.then_some(MAX_TEXT_MAP_BYTES);
+    crate::book::guard(|| parse_pdf_book_unguarded(bytes, path, password, budget))
 }
 
+/// `budget` は字の位置に使えるメモリの残り。`None` は作らない。
 fn parse_pdf_book_unguarded(
     bytes: &[u8],
     path: &Path,
     password: Option<&str>,
+    mut budget: Option<usize>,
 ) -> Result<BookParts> {
     if !bytes.starts_with(b"%PDF-") {
         return Err(Error::unsupported("not a pdf"));
@@ -2906,9 +3279,21 @@ fn parse_pdf_book_unguarded(
     // given, so permissions-only (empty user password) encryption opens
     // whatever is given. The empty one is given explicitly, as a load without
     // any reports a file that needs a password as a document without pages.
-    let options = lopdf::LoadOptions::with_password(password.unwrap_or(""));
-    let doc = Document::load_mem_with_options(bytes, options).map_err(|_| {
-        match lock(bytes, password) {
+    prescan::check(bytes, password)?;
+    let mut options = lopdf::LoadOptions::with_password(password.unwrap_or(""));
+    // 後でページや画像のストリームを解くときの上限は、呼ぶ所ごとに別に渡す。
+    options.max_decompressed_size = Some(prescan::MAX_OBJECT_STREAM);
+    let doc = Document::load_mem_with_options(bytes, options).map_err(|error| {
+        if matches!(
+            error,
+            lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })
+        ) {
+            return Error::limit_exceeded("pdf object stream bytes");
+        }
+        // 前走査は済んでいるので、もう一度はしない。
+        let told = Tail::open(std::io::Cursor::new(bytes), MAX_PDF_BYTES)
+            .and_then(|mut tail| lock_in_part(&mut tail, password));
+        match told.unwrap_or_else(|| lock_checked(bytes, password)) {
             Some(Lock::Password) => Error::password_required("encrypted pdf"),
             Some(Lock::Other) => Error::protected(crate::info::Protection::Drm, "encrypted pdf"),
             None => Error::unsupported("unreadable pdf"),
@@ -2945,12 +3330,14 @@ fn parse_pdf_book_unguarded(
     metadata.titles = vec![title.clone()];
 
     let mut chapters = Vec::new();
-    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
     let mut fixed_pages: Vec<FixedLayoutPage> = Vec::new();
     let mut total_text = 0usize;
     let mut total_image_bytes = 0usize;
     let mut image_only_pages = 0usize;
     let mut widths = MetricsCache::default();
+    let mut font_cache = FontCache::default();
+    let mut builder = map::Builder::default();
     let mut warnings = Warnings::default();
 
     for (index, page_id) in page_ids.iter().enumerate() {
@@ -2962,11 +3349,20 @@ fn parse_pdf_book_unguarded(
         let page_box = page_box(&doc, *page_id);
         let PageContent {
             lines,
+            text_chars,
             images: image_objects,
             mut painted,
             defs: vector_defs,
-            ..
-        } = extract_page_text(&doc, &content, resources, page_box, &mut widths);
+            text,
+            draws,
+        } = extract_page_text(
+            &doc,
+            &content,
+            resources,
+            page_box,
+            (budget.is_some() && may_place_picture(&doc, resources)).then_some(&mut widths),
+            &mut font_cache,
+        );
         // A page-covering filled rectangle painted first is a
         // slide/page background. On a text page it would only
         // add a blank page-sized block after the text in
@@ -2987,7 +3383,7 @@ fn parse_pdf_book_unguarded(
                 }
             }
         }
-        total_text = total_text.saturating_add(lines.iter().map(|l| l.chars().count()).sum());
+        total_text = total_text.saturating_add(text_chars);
         if total_text > MAX_TOTAL_TEXT_CHARS {
             return Err(Error::limit_exceeded("pdf text chars"));
         }
@@ -2997,7 +3393,7 @@ fn parse_pdf_book_unguarded(
         let xobjects = resources
             .and_then(|r| get(&doc, r, "XObject"))
             .and_then(|o| dict_of(&doc, o));
-        let mut best: Option<(Vec<u8>, String, u32, u32)> = None;
+        let mut best: Option<(Arc<[u8]>, String, u32, u32)> = None;
         let mut candidates: Vec<Object> = image_objects;
         if candidates.is_empty() {
             if let Some(xobjects) = xobjects {
@@ -3007,7 +3403,8 @@ fn parse_pdf_book_unguarded(
         // Why a picture of the page was not taken out, told only when
         // the page is left with none.
         let mut dropped = None;
-        for obj in candidates.iter().take(256) {
+        let mut best_object = None;
+        for (at, obj) in candidates.iter().enumerate().take(256) {
             let extracted = extract_image(&doc, obj);
             if extracted.is_none() {
                 dropped = dropped.or_else(|| undrawn_picture(&doc, obj));
@@ -3020,6 +3417,7 @@ fn parse_pdf_book_unguarded(
                     .unwrap_or(0);
                 if area > best_area {
                     best = Some(img);
+                    best_object = Some(at);
                 }
             }
         }
@@ -3041,6 +3439,9 @@ fn parse_pdf_book_unguarded(
             let href = format!("images/page{:04}.{ext}", index + 1);
             images.insert(href.clone(), bytes);
             fixed_pages.push(FixedLayoutPage {
+                has_more_than_image: false,
+                reflowable: false,
+                stretched: Default::default(),
                 spine_index: index,
                 chapter_index: Some(index),
                 href: href.clone(),
@@ -3055,8 +3456,10 @@ fn parse_pdf_book_unguarded(
                     height: Some(height),
                 }),
                 page_spread: None,
+                text_map: None,
             });
-            img_tag = format!("<p><img src=\"{href}\" alt=\"\"/></p>");
+            // 本文に入るのは字の無いページだけで、その絵がページの中身なので alt を付けない。
+            img_tag = format!("<p><img src=\"{href}\"/></p>");
             if lines.is_empty() {
                 image_only_pages += 1;
             }
@@ -3075,9 +3478,12 @@ fn parse_pdf_book_unguarded(
             let href = format!("images/page{:04}-vector.svg", index + 1);
             let width = ((page_box.2 - page_box.0).round() as u32).clamp(1, 10_000);
             let height = ((page_box.3 - page_box.1).round() as u32).clamp(1, 10_000);
-            images.insert(href.clone(), svg.into_bytes());
+            images.insert(href.clone(), svg.into_bytes().into());
             if lines.is_empty() && !has_raster {
                 fixed_pages.push(FixedLayoutPage {
+                    has_more_than_image: false,
+                    reflowable: false,
+                    stretched: Default::default(),
                     spine_index: index,
                     chapter_index: Some(index),
                     href: href.clone(),
@@ -3092,10 +3498,17 @@ fn parse_pdf_book_unguarded(
                         height: Some(height),
                     }),
                     page_spread: None,
+                    text_map: None,
                 });
                 image_only_pages += 1;
             }
-            vector_tag = format!("<p><img src=\"{href}\" alt=\"\"/></p>");
+            // 字か絵があれば飾りの扱い。どちらも無いページでは、この図が中身になる。
+            let alt = if lines.is_empty() && !has_raster {
+                ""
+            } else {
+                " alt=\"\""
+            };
+            vector_tag = format!("<p><img src=\"{href}\"{alt}/></p>");
         }
 
         let mut body = String::new();
@@ -3112,19 +3525,55 @@ fn parse_pdf_book_unguarded(
             index + 1,
             body
         );
+        // 内容の流れで描いた画像が固定のページの絵になる時だけ、字の位置を作る。
+        let placement =
+            best_object.and_then(|at| placement_of(&candidates, &draws, &candidates[at]));
+        if let (Some(left), Some(placement), false) = (budget, placement, lines.is_empty()) {
+            let href = page_href(index);
+            if text.overflowed() {
+                warnings.push(TEXT_LIMIT, Some(&href));
+            }
+            let built = map::build(&mut builder, &text, &lines, &placement);
+            if let Some(map) = built {
+                match left.checked_sub(map.bytes()) {
+                    Some(rest) => {
+                        budget = Some(rest);
+                        if let Some(page) = fixed_pages.last_mut() {
+                            page.text_map = Some(std::sync::Arc::new(map));
+                        }
+                    }
+                    None => {
+                        budget = None;
+                        warnings.push(TEXT_LIMIT, Some(&href));
+                    }
+                }
+            }
+        }
+        widths.recycle(text);
         chapters.push(ChapterPart {
-            href: format!("page{:04}.xhtml", index + 1),
-            xhtml,
+            href: page_href(index),
+            xhtml: xhtml.into(),
             linear: true,
             spine_index: index,
             idref: None,
             semantic_types: Vec::new(),
             continued: false,
             itemref_id: None,
+            marks: Default::default(),
         });
     }
 
-    let toc = outline_toc(&doc, &page_index);
+    let toc = match doc.catalog() {
+        Ok(catalog) => {
+            let (toc, cut) = outline_toc(&mut &doc, catalog, &page_index)?;
+            if cut {
+                let limit = BookWarningKind::LimitReached(crate::Limit::TocEntries);
+                warnings.push(limit, None);
+            }
+            toc
+        }
+        Err(_) => Vec::new(),
+    };
     let fixed_layout = image_only_pages == page_ids.len() && !fixed_pages.is_empty();
     let cover = fixed_pages.first().and_then(|page| {
         page.image
@@ -3136,14 +3585,14 @@ fn parse_pdf_book_unguarded(
         title,
         chapters,
         metadata,
-        images: crate::book::shared_images(images),
+        images,
         cover,
         toc,
         fixed_layout,
         rendition: if fixed_layout {
             Rendition {
                 layout: Some("pre-paginated".to_string()),
-                spread: Some("auto".to_string()),
+                spread: Some(RenditionSpread::Auto),
                 ..Rendition::default()
             }
         } else {
@@ -3163,6 +3612,18 @@ fn parse_pdf_book_unguarded(
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    /// 長い題は字の途中で切らない。
+    #[test]
+    fn a_long_title_is_cut_between_characters() {
+        let mut bytes = vec![0xFE, 0xFF];
+        for _ in 0..(MAX_TITLE_BYTES - 4) / 2 {
+            bytes.extend_from_slice(&[0, b'a']);
+        }
+        bytes.extend_from_slice(&[0xD8, 0x3D, 0xDE, 0x00]);
+        let title = outline_title(&bytes);
+        assert!(title.ends_with('a'), "{title:?}");
+    }
 
     #[test]
     fn pdf_patch_shading_curved_and_edge_reuse() {
@@ -3222,6 +3683,7 @@ pub(crate) mod tests {
             &assemble(&objects, "/Root 1 0 R"),
             Path::new("patch.pdf"),
             None,
+            true,
         )
         .unwrap();
         let svg = String::from_utf8_lossy(&book.images["images/page0001-vector.svg"]);
@@ -3236,7 +3698,7 @@ pub(crate) mod tests {
     /// page 1, a ToUnicode CID font with Japanese on page 2,
     /// an outline, and Info metadata. Built by hand so the
     /// fixture needs no external tool.
-    fn sample_pdf() -> Vec<u8> {
+    pub(crate) fn sample_pdf() -> Vec<u8> {
         let objects: Vec<String> = vec![
             "<< /Type /Catalog /Pages 2 0 R /Outlines 9 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
@@ -3281,7 +3743,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pdf_text_tounicode_outline_metadata() {
-        let book = parse_pdf_book(&sample_pdf(), Path::new("sample.pdf"), None).unwrap();
+        let book = parse_pdf_book(&sample_pdf(), Path::new("sample.pdf"), None, true).unwrap();
         assert_eq!(book.title, "Self Made PDF");
         assert_eq!(book.metadata.creators, vec!["Self Author"]);
         assert_eq!(book.chapters.len(), 2);
@@ -3297,8 +3759,8 @@ pub(crate) mod tests {
         assert_eq!(book.toc[0].chapter_index, Some(0));
         assert!(!book.fixed_layout);
         // Garbage errors, never panics.
-        assert!(parse_pdf_book(b"%PDF- garbage", Path::new("x.pdf"), None).is_err());
-        assert!(parse_pdf_book(b"not pdf", Path::new("x.pdf"), None).is_err());
+        assert!(parse_pdf_book(b"%PDF- garbage", Path::new("x.pdf"), None, true).is_err());
+        assert!(parse_pdf_book(b"not pdf", Path::new("x.pdf"), None, true).is_err());
     }
 
     /// Assemble a PDF from raw object bodies (1-based) and a
@@ -3353,7 +3815,7 @@ pub(crate) mod tests {
             image("/Width 100000 /Height 100000"),
         ];
         let bytes = assemble(&objects, "/Root 1 0 R");
-        let book = parse_pdf_book(&bytes, Path::new("a.pdf"), None)
+        let book = parse_pdf_book(&bytes, Path::new("a.pdf"), None, true)
             .unwrap()
             .into_book();
         let told: Vec<_> = book
@@ -3401,7 +3863,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pdf_vector_paths_become_page_svg() {
-        let book = parse_pdf_book(&vector_pdf(), Path::new("v.pdf"), None)
+        let book = parse_pdf_book(&vector_pdf(), Path::new("v.pdf"), None, true)
             .unwrap()
             .into_book();
         assert!(book.chapters[0].xhtml.contains("Vector Page"));
@@ -3451,6 +3913,59 @@ pub(crate) mod tests {
             .contains("images/page0002-vector.svg"));
     }
 
+    /// 字の無いページの中身の絵は、名前の無い画像になる (`alt` が無い)。ほかの絵は飾り
+    /// (`alt=""`)。どちらでも、字と字の位置は変わらない。
+    #[test]
+    fn only_the_picture_of_a_page_without_text_is_not_decoration() {
+        let page = |resources: &str, contents: &str| {
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << {resources} >> {contents} >>")
+                .into_bytes()
+        };
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_vec(),
+            page(
+                "/Font << /F1 6 0 R >> /XObject << /A 7 0 R >>",
+                "/Contents 8 0 R",
+            ),
+            page("", "/Contents 9 0 R"),
+            page("/XObject << /A 7 0 R >>", "/Contents 9 0 R"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 \
+               /ColorSpace /DeviceGray /Length 1 >>\nstream\nx\nendstream"
+                .to_vec(),
+            stream("BT /F1 12 Tf 10 100 Td (Text) Tj ET 0 0 50 50 re f").into_bytes(),
+            stream("0 0 50 50 re f").into_bytes(),
+        ];
+        let book = parse_pdf_book(
+            &assemble(&objects, "/Root 1 0 R"),
+            Path::new("a.pdf"),
+            None,
+            true,
+        )
+        .unwrap()
+        .into_book();
+        let images = |at: usize| {
+            let xhtml = &book.chapters[at].xhtml;
+            xhtml
+                .split("<img ")
+                .skip(1)
+                .map(|tag| tag.split("/>").next().unwrap().contains("alt=\"\""))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(images(0), [true], "字のあるページの図");
+        assert_eq!(images(1), [false], "図だけのページ");
+        assert_eq!(images(2), [false, true], "絵と図のページ");
+        for chapter in &book.chapters {
+            let named = chapter.xhtml.replace("\"/></p>", "\" alt=\"\"/></p>");
+            let named = named.replace("alt=\"\" alt=\"\"", "alt=\"\"");
+            assert_eq!(
+                crate::html::plain_text_of_markup(&chapter.xhtml, &chapter.href),
+                crate::html::plain_text_of_markup(&named, &chapter.href),
+            );
+        }
+    }
+
     #[test]
     fn pdf_vector_only_book_is_fixed_layout() {
         let objects: Vec<Vec<u8>> = vec![
@@ -3459,8 +3974,13 @@ pub(crate) mod tests {
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>".to_vec(),
             stream("1 0 0 rg 10 10 180 180 re f").into_bytes(),
         ];
-        let book =
-            parse_pdf_book(&assemble(&objects, "/Root 1 0 R"), Path::new("v.pdf"), None).unwrap();
+        let book = parse_pdf_book(
+            &assemble(&objects, "/Root 1 0 R"),
+            Path::new("v.pdf"),
+            None,
+            true,
+        )
+        .unwrap();
         assert!(book.fixed_layout);
         assert_eq!(book.fixed_layout_pages.len(), 1);
     }
@@ -3475,7 +3995,8 @@ pub(crate) mod tests {
             content.as_bytes(),
             None,
             (0.0, 0.0, 200.0, 200.0),
-            &mut MetricsCache::default(),
+            Some(&mut MetricsCache::default()),
+            &mut Default::default(),
         )
         .painted;
         assert_eq!(painted.len(), MAX_VECTOR_PATHS);
@@ -3489,7 +4010,8 @@ pub(crate) mod tests {
             content.as_bytes(),
             None,
             (0.0, 0.0, 200.0, 200.0),
-            &mut MetricsCache::default(),
+            Some(&mut MetricsCache::default()),
+            &mut Default::default(),
         )
         .painted;
         assert_eq!(painted.len(), 1);
@@ -3504,7 +4026,8 @@ pub(crate) mod tests {
             content.as_bytes(),
             None,
             (0.0, 0.0, 200.0, 200.0),
-            &mut MetricsCache::default(),
+            Some(&mut MetricsCache::default()),
+            &mut Default::default(),
         )
         .painted;
         assert_eq!(painted.len(), 1);
@@ -3515,7 +4038,8 @@ pub(crate) mod tests {
             b"1e999 0 m 0 0 l S 99999999 0 m 0 0 l S 0 0 10 10 re f",
             None,
             (0.0, 0.0, 200.0, 200.0),
-            &mut MetricsCache::default(),
+            Some(&mut MetricsCache::default()),
+            &mut Default::default(),
         )
         .painted;
         assert_eq!(painted.len(), 1);
@@ -3553,6 +4077,7 @@ pub(crate) mod tests {
             &assemble(&objects, "/Root 1 0 R"),
             Path::new("advanced.pdf"),
             None,
+            true,
         )
         .unwrap();
         assert!(
@@ -3616,6 +4141,7 @@ pub(crate) mod tests {
             &assemble(&objects, "/Root 1 0 R"),
             Path::new("mesh.pdf"),
             None,
+            true,
         )
         .unwrap();
         let svg = String::from_utf8_lossy(&book.images["images/page0001-vector.svg"]);
@@ -3720,6 +4246,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn encrypted_pdf(user_password: &[u8]) -> Vec<u8> {
+        encrypted_with(user_password, &[])
+    }
+
+    /// [`encrypted_pdf`] に、`streams` を中身にする束を足した物。番号の表は先頭の 4 バイト。
+    pub(crate) fn encrypted_with(user_password: &[u8], streams: &[Vec<u8>]) -> Vec<u8> {
         const PADDING: [u8; 32] = [
             0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA,
             0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE,
@@ -3775,7 +4306,7 @@ pub(crate) mod tests {
         let mut content_obj = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
         content_obj.extend_from_slice(&content);
         content_obj.extend_from_slice(b"\nendstream");
-        let objects: Vec<Vec<u8>> = vec![
+        let mut objects: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
@@ -3790,6 +4321,21 @@ pub(crate) mod tests {
             format!("<< /Title <{}> >>", hex(&crypt(7, b"Empty Password PDF")))
                 .into_bytes(),
         ];
+        for (number, content) in (8..).zip(streams) {
+            use std::io::Write as _;
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+            encoder.write_all(content).unwrap();
+            let data = crypt(number, &encoder.finish().unwrap());
+            let mut object = format!(
+                "<< /N 1 /First 4 /Filter /FlateDecode /Length {} >>\nstream\n",
+                data.len()
+            )
+            .into_bytes();
+            object.extend_from_slice(&data);
+            object.extend_from_slice(b"\nendstream");
+            objects.push(object);
+        }
         assemble(
             &objects,
             &format!(
@@ -3810,7 +4356,7 @@ pub(crate) mod tests {
                 .collect::<String>(),
             "d41d8cd98f00b204e9800998ecf8427e"
         );
-        let book = parse_pdf_book(&encrypted_pdf(b""), Path::new("enc.pdf"), None)
+        let book = parse_pdf_book(&encrypted_pdf(b""), Path::new("enc.pdf"), None, true)
             .unwrap()
             .into_book();
         assert_eq!(book.title, "Empty Password PDF");
@@ -3824,7 +4370,7 @@ pub(crate) mod tests {
         let info = crate::open_info_reader(locked, crate::Format::Pdf).unwrap();
         assert_eq!(info.protection(), crate::Protection::PasswordRequired);
         assert_eq!(info.chapter_count(), None);
-        match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf"), None) {
+        match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf"), None, true) {
             Err(e) if e.to_string() == "password required: encrypted pdf" => {}
             other => panic!("expected encrypted-pdf error, got {other:?}"),
         }
@@ -3925,6 +4471,6 @@ pub(crate) mod tests {
         assert_eq!(info.writing_mode(), book.writing_mode());
         assert_eq!(info.page_progression(), book.page_progression());
         assert_eq!(info.cover(), None);
-        assert_eq!(info.fixed_layout(), None);
+        assert_eq!(info.is_fixed_layout(), None);
     }
 }

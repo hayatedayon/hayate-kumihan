@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::{settled_key, BookSession, Laid};
 use crate::cache::settings_cache_key;
 use crate::fonts::LayoutEnvironmentKey;
-use crate::location::PageBounds;
-use crate::pagination::{PageSpan, PaginationSource, Spans};
+use crate::location::{moved_page, PageBounds};
+use crate::pagination::{ChapterSpans, PaginationSource, Spans};
 use crate::{
     layout, BookPosition, ChapterRange, CharOffset, Error, ErrorKind, LayoutControl,
     LayoutSettings, LayoutWarning, Page, Pagination, Result,
@@ -50,7 +50,7 @@ struct LaidChapter {
     /// まだ渡していないページ。
     pages: VecDeque<Page>,
     /// 章の全ページの境。
-    spans: Vec<PageSpan>,
+    spans: ChapterSpans,
     /// 組んだときの字体の鍵。
     key: LayoutEnvironmentKey,
     /// 最後のページまで進んだときに決まる、`Pagination` の元。
@@ -77,7 +77,7 @@ impl BookSession {
     /// # fn main() -> hayate_kumihan::Result<()> {
     /// # let mut engine = Engine::builder().system_fonts(false).build();
     /// # engine.load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))?;
-    /// # let mut session = engine.session(Book::from_text("a", "t")?)?;
+    /// # let mut session = engine.session(&Book::from_text("a", "t")?)?;
     /// let settings = LayoutSettings::default();
     /// let mut chapter = session.chapter_pages(0, &settings)?;
     /// while let Some(page) = chapter.next_page(&mut session, LayoutControl::new())? {
@@ -113,7 +113,11 @@ impl BookSession {
 impl ChapterPages {
     /// The next page. `None` when the chapter has no more.
     ///
-    /// The progress function of `control` is not called.
+    /// `control` is always taken, here and in [`skip_page`](Self::skip_page) and
+    /// [`skip_to`](Self::skip_to), because the first call typesets the whole
+    /// chapter and a caller has to be able to stop it: pass
+    /// [`LayoutControl::new`] to run to the end. The progress function of
+    /// `control` is not called.
     pub fn next_page(
         &mut self,
         session: &mut BookSession,
@@ -202,12 +206,13 @@ impl ChapterPages {
             return Ok(());
         }
         let (key, laid) = session.catch_panic(stringify!(chapter_pages), |session| {
-            let shared =
-                layout::RunShared::for_call(control.token()).with_ceilings(session.ceilings);
+            let shared = layout::RunShared::for_call(control.token(), session.fonts.dictionaries())
+                .with_ceilings(session.ceilings);
+            let held = session.fonts.user_font_holds();
             let laid =
                 session.layout_chapter_unguarded(self.chapter_index, &self.settings, &shared)?;
             control.check()?;
-            Ok(laid)
+            Ok(laid.keeping(&held))
         })?;
         let Laid {
             mut pages,
@@ -216,10 +221,10 @@ impl ChapterPages {
         for page in &mut pages {
             page.lease = Some(Arc::clone(&session.lease));
         }
-        warnings.extend(session.font_warning());
+        warnings.extend(session.font_warnings());
         self.warnings = warnings;
         self.laid = Some(LaidChapter {
-            spans: pages.iter().map(PageSpan::of).collect(),
+            spans: ChapterSpans::of(&pages),
             pages: pages.into(),
             key,
             finished: None,
@@ -244,7 +249,7 @@ impl ChapterPages {
             return;
         }
         let mut spans = Spans::default();
-        spans.push_chapter(self.chapter_index, laid.spans.iter().copied());
+        spans.push_chapter(self.chapter_index, laid.spans.clone());
         let source = PaginationSource {
             book_key: session.book_key.clone(),
             settings_key: settings_cache_key(&self.settings),
@@ -259,12 +264,16 @@ impl ChapterPages {
         let Some(laid) = self.laid.as_ref() else {
             return 0;
         };
-        let last = laid.spans.len().saturating_sub(1);
-        if laid.spans.iter().all(|span| span.end < offset) {
+        let count = laid.spans.pages.len();
+        let last = count.saturating_sub(1);
+        if let Some(page) = moved_page(&laid.spans.moved, 0..count, offset) {
+            return page;
+        }
+        if laid.spans.pages.iter().all(|span| span.end < offset) {
             return last;
         }
         BookPosition::new(self.chapter_index, offset)
-            .page_among(laid.spans.iter().map(|span| PageBounds {
+            .page_among(laid.spans.pages.iter().map(|span| PageBounds {
                 chapter_index: self.chapter_index,
                 start: span.start,
                 end: span.end,

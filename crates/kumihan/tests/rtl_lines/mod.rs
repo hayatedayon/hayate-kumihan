@@ -6,9 +6,9 @@
 //!
 //! 字の順だけを見る。画素は見ないので、字体の版が変わっても期待値は動かない。
 
+use super::items::{flat, Flat};
 use hayate_kumihan::{
-    display::GlyphRole, Book, ChapterRange, CharOffset, DisplayItem, GlyphPlacement, Page, Rect,
-    TextRange, WritingMode,
+    display::GlyphRole, Book, ChapterRange, CharOffset, Glyph, Page, Rect, TextRange, WritingMode,
 };
 
 /// 1 行（縦書きは 1 列）。
@@ -29,7 +29,10 @@ pub struct Line {
 /// 章の本文を、字（Unicode のスカラー値）の列で返す。
 pub fn chapter_chars(book: &Book) -> Vec<char> {
     let all = TextRange::new(CharOffset::new(0), CharOffset::new(1 << 24));
-    book.text_in(ChapterRange::new(0, all)).chars().collect()
+    book.text_in(ChapterRange::new(0, all))
+        .unwrap()
+        .chars()
+        .collect()
 }
 
 /// 原文の字を、期待値に書く字へ置き換える。
@@ -120,20 +123,20 @@ impl Unit {
 pub fn lines(page: &Page, chars: &[char]) -> Vec<Line> {
     let mut units = Vec::new();
     let mut ruby = Vec::new();
-    for item in page.items() {
+    for item in flat(page) {
         match item {
-            DisplayItem::Glyph(g) if g.role() == GlyphRole::Annotation => ruby.push(Unit {
+            Flat::Glyph(g) if g.role() == GlyphRole::Annotation => ruby.push(Unit {
                 cell: g.cell(),
                 range: None,
                 text: g.source_char().to_string(),
                 size: g.font_size(),
             }),
-            DisplayItem::Glyph(g) => {
+            Flat::Glyph(g) => {
                 if let Some(unit) = unit(g, chars) {
                     units.push(unit);
                 }
             }
-            DisplayItem::Image(image) => units.push(Unit {
+            Flat::Image(image) => units.push(Unit {
                 cell: image.rect(),
                 range: None,
                 text: "▣".to_string(),
@@ -181,7 +184,7 @@ pub fn lines(page: &Page, chars: &[char]) -> Vec<Line> {
         .collect()
 }
 
-fn unit(g: &GlyphPlacement, chars: &[char]) -> Option<Unit> {
+fn unit(g: Glyph<'_>, chars: &[char]) -> Option<Unit> {
     let r = g.text_range();
     let (start, end) = (r.start().get(), r.end().get());
     let (range, text) = if end > start {

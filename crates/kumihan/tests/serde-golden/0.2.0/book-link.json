@@ -1,0 +1,13 @@
+{
+  "at": {
+    "chapter": 0,
+    "offset": 1
+  },
+  "target": {
+    "chapter": 1,
+    "offset": 0
+  },
+  "text": "夕の章",
+  "href": "c2.xhtml",
+  "kind": "internal"
+}

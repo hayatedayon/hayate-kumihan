@@ -1,10 +1,12 @@
 //! ページの行と、行から引く口。
 
+mod items;
 use hayate_kumihan::display::GlyphRole;
 use hayate_kumihan::{
-    Book, BookPosition, ChapterRange, CharOffset, DisplayItem, Engine, LayoutSettings, LineBox,
-    Page, ScrollMode, WritingMode,
+    Book, BookPosition, ChapterRange, CharOffset, Engine, LayoutSettings, LineBox, Page,
+    ScrollMode, WritingMode,
 };
+use items::{flat, Flat};
 
 const FONT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -244,11 +246,11 @@ fn a_point_gives_the_line_holding_it_or_the_nearest_one() {
     let (first, second) = (&p.lines()[0], &p.lines()[1]);
     let inside = second.rect();
     assert_eq!(
-        p.line_at_point(inside.x + 1.0, inside.y + 1.0),
+        p.line_at_point((inside.x + 1.0, inside.y + 1.0)),
         Some(second)
     );
-    assert_eq!(p.line_at_point(0.0, 0.0), Some(first));
-    assert_eq!(p.line_at_point(0.0, 10_000.0), Some(second));
+    assert_eq!(p.line_at_point((0.0, 0.0)), Some(first));
+    assert_eq!(p.line_at_point((0.0, 10_000.0)), Some(second));
 }
 
 /// 位置を点から引き、キャレットの矩形の中心から引き直すと、同じ位置になる。
@@ -260,23 +262,22 @@ fn a_position_from_a_point_comes_back_from_the_caret() {
     );
     for mode in [WritingMode::Horizontal, WritingMode::Vertical] {
         for p in lay(&body, mode) {
-            let cells: Vec<_> = p
-                .items()
-                .iter()
+            let cells: Vec<_> = flat(&p)
+                .into_iter()
                 .filter_map(|i| match i {
-                    DisplayItem::Glyph(g) if g.role() == GlyphRole::Base => Some(g.cell()),
+                    Flat::Glyph(g) if g.role() == GlyphRole::Base => Some(g.cell()),
                     _ => None,
                 })
                 .collect();
             for cell in cells {
                 for (fx, fy) in [(0.25, 0.25), (0.75, 0.75), (1.2, 0.5), (0.5, 1.2)] {
                     let (x, y) = (cell.x + cell.width * fx, cell.y + cell.height * fy);
-                    let offset = p.position_at_point(x, y).unwrap().char_offset;
+                    let offset = p.position_at_point((x, y)).unwrap().char_offset;
                     let caret = p.caret_rect(at(offset.get())).unwrap();
-                    let again = p.position_at_point(
+                    let again = p.position_at_point((
                         caret.x + caret.width / 2.0,
                         caret.y + caret.height / 2.0,
-                    );
+                    ));
                     assert_eq!(
                         again.map(|a| a.char_offset),
                         Some(offset),
@@ -290,20 +291,19 @@ fn a_position_from_a_point_comes_back_from_the_caret() {
 
 #[test]
 fn a_page_made_by_hand_has_no_lines() {
-    let p = Page::new(100.0, 100.0);
+    let p = Page::new((100.0, 100.0));
     assert!(p.lines().is_empty());
-    assert_eq!(p.line_at_point(1.0, 1.0), None);
+    assert_eq!(p.line_at_point((1.0, 1.0)), None);
     assert_eq!(p.line_of(at(0)), None);
     assert_eq!(p.caret_rect(at(0)), None);
 }
 
 /// ページの本文の字形の欄を、本文の位置の順に。
 fn cells_in_order(p: &Page) -> Vec<(usize, hayate_kumihan::Rect)> {
-    let mut cells: Vec<_> = p
-        .items()
-        .iter()
+    let mut cells: Vec<_> = flat(p)
+        .into_iter()
         .filter_map(|i| match i {
-            DisplayItem::Glyph(g) if g.role() == GlyphRole::Base => {
+            Flat::Glyph(g) if g.role() == GlyphRole::Base => {
                 Some((g.text_range().start().get(), g.cell()))
             }
             _ => None,
@@ -334,11 +334,11 @@ fn the_caret_stands_before_a_right_to_left_character_on_its_right() {
     let first = cells[0].1;
     let y = first.y + first.height / 2.0;
     assert_eq!(
-        p.position_at_point(first.x + first.width * 0.8, y),
+        p.position_at_point((first.x + first.width * 0.8, y)),
         Some(at(3))
     );
     assert_eq!(
-        p.position_at_point(first.x + first.width * 0.2, y),
+        p.position_at_point((first.x + first.width * 0.2, y)),
         Some(at(4))
     );
 }
@@ -432,10 +432,9 @@ fn a_footnote_has_lines() {
          <aside epub:type=\"footnote\" id=\"n\"><p>脚注の文</p></aside>",
         WritingMode::Horizontal,
     );
-    let drawn = p
-        .items()
-        .iter()
-        .filter(|i| matches!(i, DisplayItem::Glyph(g) if g.role() == GlyphRole::Base))
+    let drawn = flat(&p)
+        .into_iter()
+        .filter(|i| matches!(i, Flat::Glyph(g) if g.role() == GlyphRole::Base))
         .count();
     let covered: usize = ranges(p.lines()).iter().map(|r| r.1 - r.0).sum();
     assert!(covered >= drawn, "{covered} {drawn}");
@@ -464,13 +463,13 @@ fn the_lines_of_a_strip_follow_its_glyphs() {
                 .unwrap()
                 .page;
             assert!(p.lines().len() > 2);
-            for item in p.items() {
-                let DisplayItem::Glyph(g) = item else {
+            for item in flat(&p) {
+                let Flat::Glyph(g) = item else {
                     continue;
                 };
                 let c = g.cell();
                 let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0);
-                let line = p.line_at_point(x, y).unwrap();
+                let line = p.line_at_point((x, y)).unwrap();
                 let range = line.range().range();
                 assert!(
                     range.contains(g.text_range().start()),
@@ -535,11 +534,11 @@ fn a_page_cut_at_the_item_limit_keeps_the_lines_of_what_is_left() {
         .unwrap()
         .page;
     assert!(!p.lines().is_empty());
-    assert!(p.items().len() + p.lines().len() <= 100);
+    assert!(flat(&p).len() + p.lines().len() <= 100);
     assert!(
-        p.items().len() + p.lines().len() >= 90,
+        flat(&p).len() + p.lines().len() >= 90,
         "{} {}",
-        p.items().len(),
+        flat(&p).len(),
         p.lines().len()
     );
     let end = p.range().range().end();
@@ -549,7 +548,7 @@ fn a_page_cut_at_the_item_limit_keeps_the_lines_of_what_is_left() {
     assert!(!last.is_empty());
 }
 
-/// どの字形にも当たらない位置では、行はキャレットの立つ所の行になる。
+/// 字形の無い改行の位置でも、行はキャレットの立つ所の行。
 #[test]
 fn the_line_of_a_position_without_a_glyph_is_the_line_of_its_caret() {
     let mut engine = Engine::builder()
@@ -559,7 +558,7 @@ fn the_line_of_a_position_without_a_glyph_is_the_line_of_its_caret() {
     let font = engine.load_user_font_file(FONT).unwrap();
     let mut settings = LayoutSettings::default();
     settings.font_family = font.families[0].clone();
-    // 改行も位置に数える本。位置 2 は 2 つ目の改行で、字形が無く、どの行もそこで終わらない。
+    // 改行も位置に数える本。位置 2 は 2 つ目の改行で、空行を作る。
     let book = Book::from_text("a\n\nb", "t").unwrap();
     let p = engine
         .session(book)
@@ -568,7 +567,9 @@ fn the_line_of_a_position_without_a_glyph_is_the_line_of_its_caret() {
         .unwrap()
         .page;
     let caret = p.caret_rect(at(2)).unwrap();
-    assert_eq!(p.line_of(at(2)), p.lines().last(), "{caret:?}");
+    let line = p.line_of(at(2)).unwrap();
+    assert_eq!(Some(line), p.lines().get(1));
+    assert_eq!(caret.y, line.rect().y);
 }
 
 /// 右から左の字の向きは、高さがそろわなくても、同じ行の字と比べて決める。
@@ -638,11 +639,11 @@ fn a_point_and_the_caret_agree_on_the_sides_of_a_character() {
                 if caret.width == 0.0 {
                     let middle = c.x + c.width / 2.0;
                     let x = middle + toward(caret.x, middle) * c.width * share;
-                    p.position_at_point(x, c.y + c.height / 2.0)
+                    p.position_at_point((x, c.y + c.height / 2.0))
                 } else {
                     let middle = c.y + c.height / 2.0;
                     let y = middle + toward(caret.y, middle) * c.height * share;
-                    p.position_at_point(c.x + c.width / 2.0, y)
+                    p.position_at_point((c.x + c.width / 2.0, y))
                 }
             };
             let what = format!("{body} {offset} {caret:?} {c:?}");
@@ -670,6 +671,38 @@ fn a_limit_of_one_item_keeps_the_first_one() {
         .layout_chapter_scroll(0, &settings, ScrollMode::Flow)
         .unwrap()
         .page;
-    assert_eq!((p.items().len(), p.lines().len()), (1, 1));
+    assert_eq!((flat(&p).len(), p.lines().len()), (1, 1));
     assert_eq!(p.range().range().end(), p.lines()[0].range().range().end());
+}
+
+#[test]
+fn a_raised_character_in_a_column_stays_in_its_line_and_carries_the_caret() {
+    let p = page(
+        "<p style=\"text-indent:0\">あ<sup>い</sup>う</p>",
+        WritingMode::Vertical,
+    );
+    let plain = page(
+        "<p style=\"text-indent:0\">あいう</p>",
+        WritingMode::Vertical,
+    );
+    let line = &p.lines()[0];
+    assert_eq!(p.lines().len(), 1);
+    assert_eq!(line.rect().x, plain.lines()[0].rect().x);
+    assert_eq!(line.rect().width, plain.lines()[0].rect().width);
+    let raised = flat(&p)
+        .into_iter()
+        .find_map(|item| match item {
+            Flat::Glyph(g) if g.source_char() == 'い' => Some(g.cell()),
+            _ => None,
+        })
+        .unwrap();
+    let text = line.text_rect();
+    assert!(
+        raised.x >= text.x - 0.01 && raised.x + raised.width <= text.x + text.width + 0.01,
+        "{raised:?} {text:?}"
+    );
+    let caret = p.caret_rect(at(1)).unwrap();
+    assert_eq!((caret.x, caret.width), (line.rect().x, line.rect().width));
+    assert_eq!(caret.height, 0.0);
+    assert!((caret.y - raised.y).abs() < 0.02, "{caret:?} {raised:?}");
 }

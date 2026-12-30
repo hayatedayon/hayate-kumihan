@@ -109,15 +109,13 @@ struct Sg {
     x_advance: f32,
 }
 
-/// 語。
-struct Word {
-    glyphs: Vec<Sg>,
-}
-
 /// 同じ水準の字の続きを整形した区間。
 struct Span {
     level: unicode_bidi::Level,
-    words: Vec<Word>,
+    /// 区間の字形。語ごとに確保せず、1 本に続けて持つ。
+    glyphs: Vec<Sg>,
+    /// 語ごとの `glyphs` の範囲。並びが語の順。
+    words: Vec<std::ops::Range<usize>>,
 }
 
 impl Span {
@@ -125,8 +123,8 @@ impl Span {
     /// 区間は語の並びを逆にする。
     fn mirror_for_line(&mut self, line_rtl: bool) {
         if line_rtl {
-            for word in &mut self.words {
-                reverse_clusters(&mut word.glyphs);
+            for word in &self.words {
+                reverse_clusters(&mut self.glyphs[word.clone()]);
             }
         }
         if line_rtl != self.level.is_rtl() {
@@ -162,6 +160,17 @@ fn marks_after_base(glyphs: &mut [Sg], size: f32) {
     }
 }
 
+/// 区間の語の字形を、見た目の順（語の並びの順）のまま `out` に足す。
+fn push_visual(span: &Span, size: f32, out: &mut Vec<RawGlyph>) {
+    for word in &span.words {
+        for sg in &span.glyphs[word.clone()] {
+            let mut glyph = sg.glyph.clone();
+            glyph.w = size.mul_add(sg.x_advance, 0.0);
+            out.push(glyph);
+        }
+    }
+}
+
 /// 語の字形を、まとまりの順が字の位置の増える順になるように足す。
 fn push_logical(glyphs: &[Sg], rtl: bool, size: f32, out: &mut Vec<RawGlyph>) {
     let mut push = |sg: &Sg| {
@@ -178,8 +187,170 @@ fn push_logical(glyphs: &[Sg], rtl: bool, size: f32, out: &mut Vec<RawGlyph>) {
     }
 }
 
+/// 字を受け持つ並びの面と、その面に頼む太さ。
+type Picked<'a> = Option<(&'a Member, Weight)>;
+
+/// `font-family` の名前の順に引く面の並び。字ごとに、先にある面から引き、並びに無い字は
+/// `tail` の家族の代わりの字体の道で引く。
+pub(super) struct GroupFaces {
+    /// 並びの元の指定。同じ指定には同じ並びを返すために持つ。
+    pub(super) list: super::FamilyList,
+    pub(super) weight: u16,
+    pub(super) italic: bool,
+    /// 幅があいまいな字を和文の字として扱うか（欧文の字体の設定に効く）。
+    pub(super) cjk: bool,
+    pub(super) members: Box<[Member]>,
+    /// 並びの先で、代わりの字体を引く家族。
+    pub(super) tail: super::FamilyChoice,
+    /// 太字の無い本の面を後に回したとき、その面を引く太さ。
+    pub(super) deferred: Option<u16>,
+    /// `members` の字体の番号と並びの番号の組。字体の番号の順。
+    pub(super) by_id: Box<[(ID, u32)]>,
+    /// 面が多い並びだけが持つ、字から面を引く表。
+    pub(super) owners: Option<Owners>,
+}
+
+/// 並びの面 1 つ。
+pub(super) struct Member {
+    pub(super) id: ID,
+    pub(super) cover: Cover,
+    /// 本の字体の面なら、宣言の傾き。システムや利用者の字体は `None`。
+    pub(super) italic: Option<bool>,
+}
+
+/// 面が受け持つ字。
+pub(super) enum Cover {
+    All,
+    /// 組の中の番号の面の `unicode-range`。
+    Range(Arc<crate::chapter_fonts::FaceGroup>, usize),
+    /// 欧文の字体の設定が受け持つ字。
+    Latin {
+        cjk: bool,
+    },
+}
+
+impl Member {
+    pub(super) fn covers(&self, c: char) -> bool {
+        match &self.cover {
+            Cover::All => true,
+            Cover::Range(group, at) => group.faces[*at].covers(c),
+            Cover::Latin { cjk } => super::shaper::is_latin_setting_char(c, *cjk),
+        }
+    }
+}
+
+impl GroupFaces {
+    fn member(&self, id: ID) -> Option<&Member> {
+        let at = self.by_id.partition_point(|&(found, _)| found < id);
+        let &(found, member) = self.by_id.get(at)?;
+        (found == id).then(|| &self.members[member as usize])
+    }
+
+    /// 面の並びから、引くための表を作る。
+    pub(super) fn index(members: &[Member]) -> (Box<[(ID, u32)]>, Option<Owners>) {
+        let mut by_id: Vec<(ID, u32)> = members.iter().map(|m| m.id).zip(0..).collect();
+        by_id.sort_unstable();
+        by_id.dedup_by_key(|&mut (id, _)| id);
+        let owners = (members.len() > SCANNED_MEMBERS).then(|| Owners::new(members));
+        (by_id.into(), owners)
+    }
+}
+
+/// この数までの並びは、語ごとに先頭から全部の面を見る。
+const SCANNED_MEMBERS: usize = 16;
+
+/// 字から、受け持つ面の番号を引く表。面の数に比例する手間を語ごとに掛けないために持つ。
+pub(super) struct Owners {
+    /// 範囲と面の番号。範囲の始まりの順。
+    ranges: Box<[(u32, u32, u32)]>,
+    /// `ranges` の終わりの最大を、2 分木の形で持つ。根は 1 番。
+    ends: Box<[u32]>,
+    /// 範囲を持たない面の番号（どの字で引くかは面に聞く）。
+    others: Box<[u32]>,
+}
+
+impl Owners {
+    fn new(members: &[Member]) -> Self {
+        let (mut ranges, mut others) = (Vec::new(), Vec::new());
+        for (member, at) in members.iter().zip(0u32..) {
+            match &member.cover {
+                Cover::Range(group, face) => {
+                    let declared = &group.faces[*face].ranges;
+                    if declared.is_empty() {
+                        others.push(at);
+                    }
+                    ranges.extend(declared.iter().map(|&(lo, hi)| (lo, hi, at)));
+                }
+                Cover::All | Cover::Latin { .. } => others.push(at),
+            }
+        }
+        Self::from_ranges(ranges, others)
+    }
+
+    fn from_ranges(mut ranges: Vec<(u32, u32, u32)>, others: Vec<u32>) -> Self {
+        ranges.sort_unstable();
+        let leaves = ranges.len().next_power_of_two();
+        let mut ends = vec![0; leaves * 2];
+        for (at, &(_, hi, _)) in ranges.iter().enumerate() {
+            ends[leaves + at] = hi;
+        }
+        for node in (1..leaves).rev() {
+            ends[node] = ends[node * 2].max(ends[node * 2 + 1]);
+        }
+        Self {
+            ranges: ranges.into(),
+            ends: ends.into(),
+            others: others.into(),
+        }
+    }
+
+    /// `run` の字を受け持ちうる面の番号を、並びの順で重ねずに `found` に入れる。
+    fn find(&self, run: &str, found: &mut Vec<u32>) {
+        found.clear();
+        found.extend_from_slice(&self.others);
+        for c in run.chars() {
+            let c = u32::from(c);
+            let starting = self.ranges.partition_point(|&(lo, ..)| lo <= c);
+            self.ending_after(1, 0, self.ends.len() / 2, starting, c, found);
+        }
+        found.sort_unstable();
+        found.dedup();
+    }
+
+    /// `node` の下（`from` から `len` 個）の、始まりの順で `limit` より前の範囲のうち、終わりが
+    /// `c` 以上のものの面を足す。
+    fn ending_after(
+        &self,
+        node: usize,
+        from: usize,
+        len: usize,
+        limit: usize,
+        c: u32,
+        found: &mut Vec<u32>,
+    ) {
+        if from >= limit || self.ends[node] < c {
+            return;
+        }
+        if len == 1 {
+            if let Some(&(_, _, member)) = self.ranges.get(from) {
+                found.push(member);
+            }
+            return;
+        }
+        let half = len / 2;
+        self.ending_after(node * 2, from, half, limit, c, found);
+        self.ending_after(node * 2 + 1, from + half, half, limit, c, found);
+    }
+}
+
 /// 整形の指定。
+#[derive(Clone, Copy)]
 pub(super) struct Spec<'a> {
+    /// 名前の順の面の並び。字ごとに、受け持つ面を順に引く。
+    pub(super) group: Option<&'a Arc<GroupFaces>>,
+    /// 引く本の字体の面を宣言した `@font-face` の傾き。本の字体の面は、字体の中身でなくこの値で
+    /// 斜体を合成するか決める。
+    pub(super) declared_italic: Option<bool>,
     /// 字の大きさ（画素）。
     pub(super) size: f32,
     pub(super) family: Family<'a>,
@@ -188,6 +359,8 @@ pub(super) struct Spec<'a> {
     /// 漢字・かな・ハングルを、表の前に明朝で引く。
     pub(super) mincho: bool,
     pub(super) weight: Weight,
+    /// 指定の太さ。並びの本の面は、面ごとの太さをこれから決める。
+    pub(super) asked: Weight,
     pub(super) stretch: Stretch,
     pub(super) style: Style,
     /// 字体の機能（4 文字の名前と値）。
@@ -203,6 +376,57 @@ pub(super) struct Spec<'a> {
     pub(super) stop: Option<&'a super::RunShared>,
     /// 上から下へ整形し、前進幅を縦の送りにする。字体の縦の機能の値を読むためだけに使う。
     pub(super) top_to_bottom: bool,
+}
+
+/// 並びの面 `member` で引く指定。本の面は、面が持つ太さと宣言の傾きを使う。
+fn member_spec<'a>(fs: &mut FontSystem, spec: &Spec<'a>, member: &Member) -> Spec<'a> {
+    let weight = member_weight(fs, spec, member);
+    member_weighted(spec, member, weight)
+}
+
+/// 並びの面 `member` を引く太さ。
+fn member_weight(fs: &mut FontSystem, spec: &Spec<'_>, member: &Member) -> Weight {
+    match member.italic {
+        Some(_) => Weight(fs.book_weight(member.id, spec.asked.0)),
+        None => spec.asked,
+    }
+}
+
+/// 太さを決めた後の、並びの面を引く指定。
+fn member_weighted<'a>(spec: &Spec<'a>, member: &Member, weight: Weight) -> Spec<'a> {
+    Spec {
+        weight,
+        declared_italic: member.italic,
+        ..*spec
+    }
+}
+
+/// 並びの次の面と、その面を引く太さを返す。最後の値は、読み込めない面があったか。
+/// 並びの無い指定の道に命令を足さないように、呼ぶ側に取り込ませない。
+#[inline(never)]
+fn next_member<'m>(
+    fs: &mut FontSystem,
+    listed: &mut impl Iterator<Item = &'m Member>,
+    run: &str,
+    spec: &Spec<'_>,
+) -> (Option<&'m Member>, Option<Arc<Face>>, Weight, bool) {
+    let mut lost = false;
+    for member in listed {
+        if spec.stop.is_some_and(super::RunShared::cancelled) {
+            break;
+        }
+        // 受け持つ字が無い面は、引かない（後でほどく面はほどかない）。
+        if !run.chars().any(|c| member.covers(c)) {
+            continue;
+        }
+        // 太さを読むのも面をほどくので、引く面だけ。
+        let weight = member_weight(fs, spec, member);
+        if let Some(face) = fs.face(member.id, weight.0) {
+            return (Some(member), Some(face), weight, lost);
+        }
+        lost = true;
+    }
+    (None, None, spec.weight, lost)
 }
 
 /// 1 つの語が作ってよい字形の数（語の字数に比例する上限）。字体が 1 字に何百もの字形を作らせても
@@ -229,18 +453,30 @@ pub(super) struct NativeShaper {
     allowance: usize,
     /// 章の余地に当たって、字形を増やす字体の結果を捨てたか。本文は切らない。
     limit_hit: bool,
+    /// 引いた本の字体の面を読めなかった（[`NativeShaper::take_broken_face`]）。
+    broken_face: bool,
     /// 字体（面の ID。太さは数えない）ごとの、字形が多すぎた整形の回数。
     blowups: HashMap<ID, u8>,
     /// 整形して、全部の字が無いと確かめた組（`Blank`）。多くて `BLANK_LIMIT` 個。
     blanks: HashSet<Blank>,
+    recent_blanks: RecentBlanks,
     /// `blanks` に出てくる機能の並びと、その番号。多くて `BLANK_LIMIT` 個。
     feature_lists: HashMap<Vec<([u8; 4], u32)>, usize>,
     /// 飛ばすかを調べた手数（テスト用）。
     #[cfg(test)]
     work: BlankWork,
+    /// この章の整形の覚え。
+    cache: ShapeCache,
+    /// この章の、1 字の語の結果の表。
+    singles: Singles,
+    /// 前の語の字形を受けた入れ物（中身は空）。覚えから答えるときに使い回す。
+    spare: Vec<Sg>,
     /// 語の整形で使い回す入れ物（中身は語ごとに作り直す）。
     scripts: Vec<Script>,
     tried: Vec<ID>,
+    /// 面の多い並びで、語の字を受け持ちうる面の番号を入れる入れ物。
+    owned: Vec<u32>,
+    swap: Swap,
     features: Vec<harfrust::Feature>,
 }
 
@@ -248,7 +484,7 @@ pub(super) struct NativeShaper {
 ///
 /// 面がどの字も持たないときの整形は、番号 0 の字形の並びを入力にするので、面・太さ・文字種・字数・
 /// 機能が同じなら結果の形も同じになる。同じ条件の次の語は、整形せずに次の面へ回せる。
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Blank {
     id: ID,
     weight: u16,
@@ -256,6 +492,15 @@ struct Blank {
     chars: usize,
     /// 機能の並びの番号（`NativeShaper::feature_lists`）。
     features: usize,
+}
+
+/// 直前に `blanks` を引いた結果。同じ組の語が続くので、語ごとに表を引き直さない。表に足したら空にする。
+#[derive(Default)]
+struct RecentBlanks {
+    /// 機能の並びと、その番号（`feature_lists` に無ければ `None`）。
+    features: Option<(FeatureList, Option<usize>)>,
+    /// 組と、`blanks` にあったか。字数と文字種で置き場を分ける。
+    answers: [Option<(Blank, bool)>; 4 * BLANK_MAX_CHARS],
 }
 
 /// 整形を飛ばせるかを調べる語の字数の上限。
@@ -301,8 +546,11 @@ fn plain_run(run: &str) -> Option<(Script, usize)> {
                 | '\u{20000}'..='\u{3ffff}'
         );
         chars += 1;
-        let own = c.script();
-        if !plain || chars > BLANK_MAX_CHARS || own == Script::Unknown {
+        if !plain || chars > BLANK_MAX_CHARS {
+            return None;
+        }
+        let own = script_of(c);
+        if own == Script::Unknown {
             return None;
         }
         if script == Script::Common {
@@ -375,13 +623,20 @@ impl NativeShaper {
             remaining: limit,
             allowance: limit,
             limit_hit: false,
+            broken_face: false,
             blowups: HashMap::new(),
             blanks: HashSet::new(),
+            recent_blanks: RecentBlanks::default(),
             feature_lists: HashMap::new(),
             #[cfg(test)]
             work: BlankWork::default(),
+            cache: ShapeCache::default(),
+            singles: Singles::default(),
+            spare: Vec::new(),
             scripts: Vec::new(),
             tried: Vec::new(),
+            owned: Vec::new(),
+            swap: Swap::default(),
             features: Vec::new(),
         }
     }
@@ -397,6 +652,12 @@ impl NativeShaper {
             .saturating_add(CHAPTER_ALLOWANCE_FLOOR);
         self.remaining = self.remaining.min(allowance);
         self.allowance = self.remaining;
+        self.singles.off = chapter_chars < SINGLE_MIN_CHARS;
+    }
+
+    /// 次の章を組み始める。1 字の語の表の、枠を捨てた回数を数え直す（覚えた字はそのまま使う）。
+    pub(super) fn start_chapter(&mut self) {
+        self.singles.evictions = 0;
     }
 
     /// 章の余地の初めの値。
@@ -420,22 +681,47 @@ impl NativeShaper {
     }
 
     /// `run` を `face` で整形しなくても、字が無いと分かるか。
-    fn is_blank(&self, face: &Face, run: &str, plain: (Script, usize), spec: &Spec<'_>) -> bool {
-        let (script, chars) = plain;
-        !self.is_stopped(face.id)
-            && self
-                .feature_lists
-                .get(spec.features)
-                .is_some_and(|&features| {
-                    self.blanks.contains(&Blank {
-                        id: face.id,
-                        weight: spec.weight.0,
-                        script,
-                        chars,
-                        features,
-                    })
-                })
-            && self.lacks(face, run)
+    fn is_blank(
+        &mut self,
+        face: &Face,
+        run: &str,
+        plain: (Script, usize),
+        spec: &Spec<'_>,
+    ) -> bool {
+        !self.is_stopped(face.id) && self.known_blank(face.id, plain, spec) && self.lacks(face, run)
+    }
+
+    /// この面と語の条件の組が `blanks` にあるか。
+    fn known_blank(&mut self, id: ID, (script, chars): (Script, usize), spec: &Spec<'_>) -> bool {
+        let recent = &mut self.recent_blanks;
+        let features = match &recent.features {
+            Some((features, number)) if features[..] == *spec.features => *number,
+            _ => {
+                let number = self.feature_lists.get(spec.features).copied();
+                recent.features = Some((spec.features.into(), number));
+                number
+            }
+        };
+        let Some(features) = features else {
+            return false;
+        };
+        let key = Blank {
+            id,
+            weight: spec.weight.0,
+            script,
+            chars,
+            features,
+        };
+        let slot = (chars.saturating_sub(1) + BLANK_MAX_CHARS * (script as usize % 4))
+            % recent.answers.len();
+        match recent.answers[slot] {
+            Some((last, found)) if last == key => found,
+            _ => {
+                let found = self.blanks.contains(&key);
+                recent.answers[slot] = Some((key, found));
+                found
+            }
+        }
     }
 
     fn lacks(&self, face: &Face, run: &str) -> bool {
@@ -468,6 +754,7 @@ impl NativeShaper {
                     number
                 }
             };
+            self.recent_blanks = RecentBlanks::default();
             self.blanks.insert(Blank {
                 id: face.id,
                 weight: spec.weight.0,
@@ -489,10 +776,23 @@ impl NativeShaper {
             }
             let n = self.blowups.entry(id).or_insert(0);
             *n = n.saturating_add(1);
+            // 面を使わなくなると、候補を辿った結果が変わるので、1 字の語の表は捨てる。
+            if *n == BLOWUP_LIMIT {
+                self.singles.clear();
+            }
         }
     }
 
     /// 字形の数の上限に当たって字形を切ったかを返し、控えを下ろす。
+    pub(super) fn note_broken_face(&mut self) {
+        self.broken_face = true;
+    }
+
+    /// 前に取り出してから、本の字体の面を読めなかったか。
+    pub(super) fn take_broken_face(&mut self) -> bool {
+        std::mem::take(&mut self.broken_face)
+    }
+
     pub(super) fn take_limit_hit(&mut self) -> bool {
         std::mem::take(&mut self.limit_hit)
     }
@@ -633,8 +933,8 @@ impl NativeShaper {
         let mut x = 0.0f32;
         if stretch_tabs {
             for span in &mut spans {
-                for word in &mut span.words {
-                    for sg in &mut word.glyphs {
+                for word in &span.words {
+                    for sg in &mut span.glyphs[word.clone()] {
                         if line.get(sg.glyph.start..sg.glyph.end) == Some("\t") {
                             let tab_x_advance = f32::from(TAB_WIDTH) * sg.x_advance;
                             let tab_stop = ((x / tab_x_advance).floor() + 1.0) * tab_x_advance;
@@ -650,9 +950,15 @@ impl NativeShaper {
             // 逆にする。
             for span in &spans {
                 for word in &span.words {
-                    push_logical(&word.glyphs, span.level.is_rtl(), spec.size, out);
+                    let glyphs = &span.glyphs[word.clone()];
+                    push_logical(glyphs, span.level.is_rtl(), spec.size, out);
                 }
             }
+            return;
+        }
+        // 区間が 1 つなら、並べ替えるものが無い。
+        if let [span] = spans.as_slice() {
+            push_visual(span, spec.size, out);
             return;
         }
         // 区間（空でないもの）を L2 の規則で並べ替え、行が右から左なら逆の順に出す。
@@ -665,13 +971,7 @@ impl NativeShaper {
             order.reverse();
         }
         for position in order {
-            for word in &spans[ranges[position]].words {
-                for sg in &word.glyphs {
-                    let mut glyph = sg.glyph.clone();
-                    glyph.w = spec.size.mul_add(sg.x_advance, 0.0);
-                    out.push(glyph);
-                }
-            }
+            push_visual(&spans[ranges[position]], spec.size, out);
         }
     }
 
@@ -685,8 +985,10 @@ impl NativeShaper {
         spec: &Spec<'_>,
     ) -> Span {
         let span = &line[span_range.clone()];
-        let mut words: Vec<Word> = Vec::new();
+        let mut glyphs: Vec<Sg> = Vec::new();
+        let mut words = Vec::new();
         let mut start_word = 0;
+        self.singles.new_section();
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
             if spec.stop.is_some_and(super::RunShared::cancelled) {
                 break;
@@ -707,33 +1009,51 @@ impl NativeShaper {
             }
             if start_word < start_lb {
                 let range = span_range.start + start_word..span_range.start + start_lb;
-                words.push(Word {
-                    glyphs: self.shape_word(fs, line, range, level.is_rtl(), spec),
-                });
+                let word = self.shape_word(fs, line, range, level.is_rtl(), spec);
+                self.add_word(word, &mut glyphs, &mut words);
             }
             if start_lb < end_lb {
                 for (i, c) in span[start_lb..end_lb].char_indices() {
                     let from = span_range.start + start_lb + i;
-                    words.push(Word {
-                        glyphs: self.shape_word(
-                            fs,
-                            line,
-                            from..from + c.len_utf8(),
-                            level.is_rtl(),
-                            spec,
-                        ),
-                    });
+                    let range = from..from + c.len_utf8();
+                    let word = self.shape_word(fs, line, range, level.is_rtl(), spec);
+                    self.add_word(word, &mut glyphs, &mut words);
                 }
             }
             start_word = end_lb;
         }
-        for word in &mut words {
-            for sg in &mut word.glyphs {
+        for word in &words {
+            let word = &mut glyphs[word.clone()];
+            for sg in word.iter_mut() {
                 sg.glyph.span_level = SpanLevel(level);
             }
-            marks_after_base(&mut word.glyphs, spec.size);
+            marks_after_base(word, spec.size);
         }
-        Span { level, words }
+        Span {
+            level,
+            glyphs,
+            words,
+        }
+    }
+
+    /// 後の面の整形の入れ物を、次の整形に回す。
+    fn recycle(&mut self, mut fallback: Vec<Sg>, missing: Vec<usize>) {
+        fallback.clear();
+        self.swap.fallback = fallback;
+        self.swap.spare_missing = missing;
+    }
+
+    /// 整形した語を区間の末尾に足し、空いた入れ物を次の語の整形に回す。
+    fn add_word(
+        &mut self,
+        mut word: Vec<Sg>,
+        glyphs: &mut Vec<Sg>,
+        words: &mut Vec<std::ops::Range<usize>>,
+    ) {
+        let from = glyphs.len();
+        glyphs.append(&mut word);
+        words.push(from..glyphs.len());
+        self.spare = word;
     }
 
     /// 約物 2 つの間の切れ目で、その 2 文字が合字になるか、文脈によって別の字形になるか。
@@ -753,14 +1073,45 @@ impl NativeShaper {
         #[cfg(test)]
         PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let probe = format!("{c1}{c2}");
-        let candidates = self.candidates(fs, spec, &[], &probe);
-        let Some((id, face)) = candidates.groups().find_map(|group| {
-            group
-                .iter()
-                .find_map(|&id| fs.face(id, spec.weight.0).map(|face| (id, face)))
-        }) else {
+        // 並びの面は、字ごとに受け持ち字体に字がある最初の面。2 字の面が違えば、合字にならない。
+        let mut owner = |c: char| {
+            spec.group.and_then(|group| {
+                group.members.iter().position(|member| {
+                    if !member.covers(c) {
+                        return false;
+                    }
+                    let weight = member_weight(fs, spec, member).0;
+                    fs.face(member.id, weight)
+                        .is_some_and(|face| has_char(&harfrust::ShaperFont::new(&face.font), c))
+                })
+            })
+        };
+        let first = owner(c1);
+        if first != owner(c2) {
+            return false;
+        }
+        let member = spec.group.zip(first).and_then(|(group, at)| {
+            let member = &group.members[at];
+            let spec = member_spec(fs, spec, member);
+            fs.face(member.id, spec.weight.0)
+                .map(|face| (member.id, face, spec))
+        });
+        let found = member.or_else(|| {
+            let candidates = self.candidates(fs, spec, &[], &probe);
+            // 並びの面は、受け持たない字には使わない。
+            let listed = |id| spec.group.is_some_and(|group| group.member(id).is_some());
+            let found = candidates.groups().find_map(|group| {
+                group
+                    .iter()
+                    .filter(|&&id| !listed(id))
+                    .find_map(|&id| fs.face(id, spec.weight.0).map(|face| (id, face, *spec)))
+            });
+            found
+        });
+        let Some((id, face, spec)) = found else {
             return false;
         };
+        let spec = &spec;
         // 本文の整形と同じに、もう使わない面と、字形の上限（語ごとと章の残り）を守る。使えない面なら、
         // 合字にならないものとして切る。
         let chars = probe.chars().count();
@@ -779,6 +1130,7 @@ impl NativeShaper {
             spec,
             &features_of(spec),
             (self.is_stopped(id), allowed),
+            None,
         );
         self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
         if outcome != Outcome::Shaped {
@@ -799,6 +1151,68 @@ impl NativeShaper {
             }
         }
         false
+    }
+
+    /// `shape_face` と同じ結果を返す。前後の文脈の無い短い語は、この章の覚えから答える。
+    fn shape_remembered(
+        &mut self,
+        face: &Face,
+        part: Run<'_>,
+        spec: &Spec<'_>,
+        features: &[harfrust::Feature],
+        (stopped, allowed): (bool, usize),
+    ) -> (Vec<Sg>, Vec<usize>, Outcome) {
+        let run = &part.line[part.start..part.end];
+        let cache = &mut self.cache;
+        #[cfg(test)]
+        let stopped_here = stopped || cache.off;
+        #[cfg(not(test))]
+        let stopped_here = stopped;
+        if stopped_here
+            || part.context.is_some()
+            || run.len() > CACHE_MAX_RUN
+            || spec.features.len() > CACHE_MAX_FEATURES
+        {
+            return shape_face(face, part, spec, features, (stopped, allowed), None);
+        }
+        let key = cache.key(face.id, part.rtl, spec, run);
+        if let Some(&e) = cache.entries.get(&key) {
+            // 余地が覚えた字形より小さいときは、整形し直して、上限の扱いを通す。
+            if let Some(units) = cache
+                .units_of(e, face.id, part.rtl, spec, run)
+                .filter(|units| units.len() <= allowed)
+            {
+                #[cfg(test)]
+                {
+                    cache.hits += 1;
+                }
+                let units = cache.units[units].iter().copied();
+                let (glyphs, missing) = glyphs_of(
+                    units,
+                    face,
+                    part.start..part.end,
+                    part.rtl,
+                    spec,
+                    std::mem::take(&mut self.spare),
+                    std::mem::take(&mut self.swap.spare_missing),
+                );
+                return (glyphs, missing, Outcome::Shaped);
+            }
+            return shape_face(face, part, spec, features, (stopped, allowed), None);
+        }
+        cache.scratch.clear();
+        let result = shape_face(
+            face,
+            part,
+            spec,
+            features,
+            (stopped, allowed),
+            Some(&mut cache.scratch),
+        );
+        if result.2 == Outcome::Shaped {
+            cache.remember(key, face.id, part.rtl, spec, run);
+        }
+        result
     }
 
     fn candidates(
@@ -868,6 +1282,48 @@ impl NativeShaper {
         spec: &Spec<'_>,
     ) -> Vec<Sg> {
         let word_chars = line[range.clone()].chars().count();
+        // 語の全体が 1 字で、その字を同じ書式でもう組んだなら、候補の面を辿らない。長い語を分けた片は、
+        // 前後の字を文脈に取るので、表を通さない。
+        let single = (word_chars == 1 && range == *whole && !self.singles.off)
+            .then(|| line[range.clone()].chars().next())
+            .flatten();
+        #[cfg(test)]
+        let single = single.filter(|_| !self.cache.off);
+        if let Some((kept, unit)) = single.and_then(|c| self.singles.get(spec, rtl, c)) {
+            #[cfg(test)]
+            {
+                self.cache.hits += 1;
+            }
+            let KeptFace {
+                face,
+                weight,
+                italic,
+            } = kept;
+            // 並びの無い指定は、覚えた面も指定のとおりに引くので、写さない。
+            let own;
+            let spec = if spec.group.is_some() {
+                own = Spec {
+                    weight,
+                    declared_italic: italic,
+                    ..*spec
+                };
+                &own
+            } else {
+                spec
+            };
+            let (glyphs, _) = glyphs_of(
+                std::iter::once(unit),
+                &face,
+                range,
+                rtl,
+                spec,
+                std::mem::take(&mut self.spare),
+                Vec::new(),
+            );
+            return glyphs;
+        }
+        // 表に持てる結果か。
+        let mut simple = single.is_some();
         // 語の一部を整形するときは、語の中の前後の字を文脈として渡す。
         let context = (range != *whole).then(|| {
             let before = &line[whole.start..range.start];
@@ -886,7 +1342,11 @@ impl NativeShaper {
         let mut scripts = std::mem::take(&mut self.scripts);
         scripts.clear();
         for c in line[range.clone()].chars() {
-            match c.script() {
+            // ASCII の字は欧文か共通の文字種なので、表を引かない。
+            if c.is_ascii() {
+                continue;
+            }
+            match script_of(c) {
                 Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
                 script => {
                     if !scripts.contains(&script) {
@@ -932,19 +1392,63 @@ impl NativeShaper {
         let mut features = std::mem::take(&mut self.features);
         features.clear();
         features.extend(spec.features.iter().map(feature));
-        let mut faces = candidates.groups().filter_map(|group| {
-            let id = *group
-                .iter()
-                .find(|&&id| fs.face(id, spec.weight.0).is_some())?;
-            if tried.contains(&id) {
-                return None;
-            }
-            tried.push(id);
-            fs.face(id, spec.weight.0).map(|face| (id, face))
+        let broken = std::cell::Cell::new(false);
+        // 並びの面を先に引き、そのあとに候補の並び。並びの面は候補の側では引かない（範囲の外の字を
+        // 持っていても、並びの範囲に従う）。
+        let members = spec.group.map(|group| &**group);
+        let mut owned = std::mem::take(&mut self.owned);
+        let narrowed = members
+            .and_then(|group| group.owners.as_ref())
+            .map(|owners| owners.find(&line[range.clone()], &mut owned))
+            .is_some();
+        let mut at = 0;
+        let mut listed = std::iter::from_fn(|| {
+            let next = if narrowed {
+                *owned.get(at)? as usize
+            } else {
+                at
+            };
+            at += 1;
+            members?.members.get(next)
         });
+        let mut groups = candidates.groups();
+        let run = &line[range.clone()];
+        // 引いた面が並びの面なら、その面と太さ。候補の面の道には値を増やさないので、ここで渡す。
+        let picked = std::cell::Cell::new(None::<(&Member, Weight)>);
+        let mut next_face = || {
+            if members.is_some() {
+                let (member, face, weight, lost) = next_member(fs, &mut listed, run, spec);
+                if lost {
+                    broken.set(true);
+                }
+                if let (Some(member), Some(face)) = (member, face) {
+                    picked.set(Some((member, weight)));
+                    return Some((member.id, face));
+                }
+                picked.set(None);
+            }
+            loop {
+                let found = groups.next()?.iter().find_map(|&id| {
+                    if members.is_some_and(|members| members.member(id).is_some()) {
+                        return None;
+                    }
+                    let face = fs.face(id, spec.weight.0);
+                    if face.is_none() && fs.db().face(id).is_some_and(crate::fonts::is_book_face) {
+                        broken.set(true);
+                    }
+                    face.map(|face| (id, face))
+                });
+                let Some((id, face)) = found else {
+                    continue;
+                };
+                if !tried.contains(&id) {
+                    tried.push(id);
+                    return Some((id, face));
+                }
+            }
+        };
         let allowed = word_glyph_limit(word_chars).min(word_chars.saturating_add(self.remaining));
         let by_budget = allowed < word_glyph_limit(word_chars);
-        let run = &line[range.clone()];
         let part = Run {
             line,
             start: range.start,
@@ -962,21 +1466,52 @@ impl NativeShaper {
         let mut unusable: Option<(Vec<Sg>, Vec<usize>)> = None;
         let mut first: Option<(Vec<Sg>, Vec<usize>)> = None;
         // 整形を飛ばした最初の面。その字形が結果に残るときだけ、あとで整形する。
-        let mut skipped: Option<Arc<Face>> = None;
+        let mut skipped: Option<(Arc<Face>, Picked<'_>)> = None;
         // `first` を整形した面。
         let mut first_face: Option<Arc<Face>> = None;
-        for (id, face) in faces.by_ref() {
+        // 面が受け持たないまとまりは、字が無いものと同じに扱う。
+        let outside = |member: Option<&Member>, start: usize| {
+            member.is_some_and(|member| {
+                line[start..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !member.covers(c))
+            })
+        };
+        while let Some((id, face)) = next_face() {
+            let own;
+            let (member, spec) = match picked.get() {
+                Some((member, weight)) => {
+                    own = member_weighted(spec, member, weight);
+                    (Some(member), &own)
+                }
+                None => (None, spec),
+            };
             if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
-                first = Some(all_missing(&face, run, range.start, rtl, spec));
-                skipped = Some(face);
+                let spare = (
+                    std::mem::take(&mut self.spare),
+                    std::mem::take(&mut self.swap.spare_missing),
+                );
+                first = Some(all_missing(&face, run, range.start, rtl, spec, spare));
+                skipped = Some((face, picked.get()));
                 break;
             }
             let (glyphs, missing, outcome) =
-                shape_face(&face, part, spec, &features, (self.is_stopped(id), allowed));
+                self.shape_remembered(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
+            simple &= outcome == Outcome::Shaped && glyphs.len() <= 1;
             if outcome == Outcome::Shaped {
                 if let Some(plain) = plain {
                     self.remember_blank(&face, run, plain, spec, (glyphs.len(), missing.len()));
+                }
+                let mut missing = missing;
+                if member.is_some() {
+                    missing.extend(
+                        glyphs
+                            .iter()
+                            .map(|sg| sg.glyph.start)
+                            .filter(|&start| outside(member, start)),
+                    );
                 }
                 first = Some((glyphs, missing));
                 first_face = Some(face);
@@ -986,7 +1521,8 @@ impl NativeShaper {
         }
         // 最初の面の字形の並びは、そのまま結果にする。
         let (mut out, missing) = first.or(unusable).unwrap_or_default();
-        let mut missing: std::collections::BTreeSet<usize> = missing.into_iter().collect();
+        self.swap.missing.reset(range.clone(), &missing);
+        self.swap.spare_missing = missing;
         // 分解して組み、記号を置けなかったまとまり。合成済みの字を持つ後ろの面があれば差し替え、
         // どの面にも無ければ、分解した結果のまま残す。
         let mut split: std::collections::BTreeMap<usize, char> = first_face
@@ -997,24 +1533,38 @@ impl NativeShaper {
             .collect();
         // 分けて組んだまとまりの字の種類。面ごとの cmap の引き直しを、字の種類の数で済ませる。
         let mut wanted: std::collections::BTreeSet<char> = split.values().copied().collect();
-        while !missing.is_empty() || !split.is_empty() {
-            let Some((id, face)) = faces.next() else {
+        while !self.swap.missing.is_empty() || !split.is_empty() {
+            let Some((id, face)) = next_face() else {
                 break;
+            };
+            let own;
+            let (member, spec) = match picked.get() {
+                Some((member, weight)) => {
+                    own = member_weighted(spec, member, weight);
+                    (Some(member), &own)
+                }
+                None => (None, spec),
             };
             if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
                 continue;
             }
             // 分解したまとまりだけが残るときは、どれかの字を持つ面だけを整形する。
-            if missing.is_empty() && {
+            if self.swap.missing.is_empty() && {
                 let font = harfrust::ShaperFont::new(&face.font);
                 !wanted.iter().any(|&c| has_char(&font, c))
             } {
                 continue;
             }
+            // 語の結果の入れ物とは別の入れ物で受ける。
+            if self.spare.capacity() == 0 {
+                self.spare = std::mem::take(&mut self.swap.fallback);
+            }
             let (mut fallback, fb_missing, outcome) =
-                shape_face(&face, part, spec, &features, (self.is_stopped(id), allowed));
+                self.shape_remembered(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
+            simple &= outcome == Outcome::Shaped && fallback.len() <= 1;
             if outcome != Outcome::Shaped {
+                self.recycle(fallback, fb_missing);
                 continue;
             }
             if let Some(plain) = plain {
@@ -1025,59 +1575,116 @@ impl NativeShaper {
             if plain.is_some_and(|(_, chars)| {
                 !fallback.is_empty()
                     && fb_missing.is_empty()
-                    && missing.len() == chars
+                    && self.swap.missing.len() == chars
                     && out.len() == chars
+                    && member.is_none_or(|member| run.chars().all(|c| member.covers(c)))
             }) {
-                out = fallback;
+                self.swap.fallback = std::mem::replace(&mut out, fallback);
+                self.swap.spare_missing = fb_missing;
                 break;
             }
-            let fb_missing: std::collections::HashSet<usize> = fb_missing.into_iter().collect();
+            let mut fb_missing = fb_missing;
+            if member.is_some() {
+                fb_missing.extend(
+                    fallback
+                        .iter()
+                        .map(|sg| sg.glyph.start)
+                        .filter(|&start| outside(member, start)),
+                );
+            }
+            // 右から左の語では後ろの字が先に来る。あとで 2 分探索するので並べる。
+            fb_missing.sort_unstable();
+            // 前の面が複数の字を 1 つのまとまりにした所は、この面のまとまりがちょうど埋めるときだけ
+            // まとめて差し替える。埋まらなければ、そのまとまりは差し替えない。
+            // 1 字より広いまとまりが無ければ、埋め方を調べる物は無い。
+            let spans_more = |sg: &Sg| {
+                let (start, end) = (sg.glyph.start, sg.glyph.end);
+                self.swap.missing.contains(start) && line[start..end].chars().nth(1).is_some()
+            };
+            let wide = if out.iter().any(spans_more) {
+                wide_clusters(&out, &self.swap.missing, &fallback, &fb_missing)
+            } else {
+                Wide::default()
+            };
+            for &(start, end) in &wide.unfilled {
+                self.swap.missing.remove(start);
+                if let Err(at) = fb_missing.binary_search(&start) {
+                    fb_missing.insert(at, start);
+                }
+                debug_assert!(start < end);
+            }
+            for &(start, end) in &wide.filled {
+                for sg in &fallback {
+                    if (start..end).contains(&sg.glyph.start) {
+                        self.swap.missing.insert(sg.glyph.start);
+                    }
+                }
+            }
             let fb_split: std::collections::BTreeMap<usize, char> =
                 decomposed_clusters(&face, line, &fallback)
                     .into_iter()
                     .collect();
             // 無かった cluster を、この面の字形に差し替える。差し替える cluster（始まり、終わり、字形）を
             // 集め、`out` を前から 1 回だけ走査して差し替える（長さに比例する手数で終わる）。
-            let mut groups: Vec<(usize, usize, Vec<Sg>)> = Vec::new();
+            self.swap.arena.clear();
+            self.swap.groups.clear();
             let mut taken = fallback.drain(..).peekable();
             while let Some(first_glyph) = taken.next() {
                 let start = first_glyph.glyph.start;
                 let end = first_glyph.glyph.end;
-                let fills = missing.contains(&start) && !fb_missing.contains(&start);
+                let fills =
+                    self.swap.missing.contains(start) && fb_missing.binary_search(&start).is_err();
                 let composes = split.contains_key(&start)
-                    && !fb_missing.contains(&start)
+                    && fb_missing.binary_search(&start).is_err()
                     && !fb_split.contains_key(&start);
                 if !fills && !composes {
                     continue;
                 }
-                let gone: Vec<usize> = missing.range(start..end).copied().collect();
-                for m in gone {
-                    missing.remove(&m);
+                for gone in start..end {
+                    self.swap.missing.remove(gone);
                 }
                 if let Some(&c) = fb_split.get(&start).filter(|_| fills) {
                     split.insert(start, c);
                 } else {
                     split.remove(&start);
                 }
-                let mut group = vec![first_glyph];
+                let from = self.swap.arena.len();
+                self.swap.arena.push(first_glyph);
                 while let Some(next) = taken.peek() {
                     if next.glyph.start >= start && next.glyph.end <= end {
-                        group.extend(taken.next());
+                        self.swap.arena.extend(taken.next());
                     } else {
                         break;
                     }
                 }
-                groups.push((start, end, group));
+                self.swap
+                    .groups
+                    .push((start, end, from..self.swap.arena.len()));
             }
-            if groups.is_empty() {
+            drop(taken);
+            self.recycle(fallback, fb_missing);
+            if self.swap.groups.is_empty() {
                 continue;
             }
+            let Swap {
+                arena,
+                groups,
+                order,
+                emitted,
+                next,
+                ..
+            } = &mut self.swap;
+            merge_wide(groups, arena, &wide.filled);
             // 置けた字は、後ろの面で探さない。
-            wanted = split.values().copied().collect();
-            let mut order: Vec<usize> = (0..groups.len()).collect();
-            order.sort_by_key(|&g| groups[g].0);
-            let mut emitted = vec![false; groups.len()];
-            let mut next_out: Vec<Sg> = Vec::with_capacity(out.len());
+            wanted.clear();
+            wanted.extend(split.values().copied());
+            order.clear();
+            order.extend(0..groups.len());
+            order.sort_unstable_by_key(|&g| (groups[g].0, g));
+            emitted.clear();
+            emitted.resize(groups.len(), false);
+            next.clear();
+            next.reserve(out.len());
             for sg in out.drain(..) {
                 // `sg` を覆う cluster（始まりが `sg` の始まり以下で、いちばん後ろのもの）。
                 let at = order.partition_point(|&g| groups[g].0 <= sg.glyph.start);
@@ -1089,24 +1696,37 @@ impl NativeShaper {
                     Some(g) => {
                         if !emitted[g] {
                             emitted[g] = true;
-                            next_out.append(&mut groups[g].2);
+                            next.extend_from_slice(&arena[groups[g].2.clone()]);
                         }
                     }
-                    None => next_out.push(sg),
+                    None => next.push(sg),
                 }
             }
-            for g in 0..groups.len() {
-                if !emitted[g] {
-                    next_out.append(&mut groups[g].2);
-                }
+            for (group, _) in groups
+                .iter()
+                .zip(emitted.iter())
+                .filter(|(_, done)| !**done)
+            {
+                next.extend_from_slice(&arena[group.2.clone()]);
             }
-            out = next_out;
+            std::mem::swap(&mut out, next);
         }
+        #[cfg(test)]
+        let skipped_id = skipped.as_ref().map(|(face, _)| face.id);
         // 飛ばした面の「字が無い」字形が残るときは、その面で整形した字形（送り幅を持つ）に差し替える。
-        if let Some(face) = skipped {
+        if let Some((face, picked)) = skipped {
+            let own;
+            let spec = match picked {
+                Some((member, weight)) => {
+                    own = member_weighted(spec, member, weight);
+                    &own
+                }
+                None => spec,
+            };
             let left = |sg: &Sg| sg.glyph.font_id == face.id && sg.glyph.glyph_id == 0;
             if out.iter().any(left) {
-                let (real, _, _) = shape_face(&face, part, spec, &features, (false, allowed));
+                let (real, _, _) =
+                    self.shape_remembered(&face, part, spec, &features, (false, allowed));
                 for sg in out.iter_mut().filter(|sg| left(sg)) {
                     if let Some(found) = real.iter().find(|r| r.glyph.start == sg.glyph.start) {
                         sg.glyph = found.glyph.clone();
@@ -1115,9 +1735,42 @@ impl NativeShaper {
                 }
             }
         }
-        drop(faces);
+        // 読めない面を通った語は、次の章も同じ道を通って知らせる。
+        simple &= !broken.get();
+        #[cfg(test)]
+        if let Some(members) = members {
+            assert_covered_once(&out);
+            let head = first_face.as_deref().map(|face| face.id);
+            assert_ranges_kept(&out, members, line, head.or(skipped_id));
+        }
+        self.broken_face |= broken.get();
+        self.owned = owned;
         self.tried = tried;
         self.features = features;
+        if let Some(c) = single.filter(|_| simple && self.swap.missing.is_empty()) {
+            if let [sg] = out.as_slice() {
+                let id = sg.glyph.font_id;
+                let found = (sg.glyph.glyph_id != 0)
+                    .then(|| self.cache.single(id, rtl, spec, run))
+                    .flatten();
+                if let Some(unit) = found {
+                    if let Some(slot) = self.singles.slot_for(spec, rtl) {
+                        let used = match members.and_then(|members| members.member(id)) {
+                            Some(member) => member_spec(fs, spec, member),
+                            None => *spec,
+                        };
+                        if let Some(face) = fs.face(id, used.weight.0) {
+                            let kept = KeptFace {
+                                face,
+                                weight: used.weight,
+                                italic: used.declared_italic,
+                            };
+                            self.singles.store(slot, c, kept, unit);
+                        }
+                    }
+                }
+            }
+        }
         self.remaining = self
             .remaining
             .saturating_sub(out.len().saturating_sub(word_chars));
@@ -1268,6 +1921,171 @@ fn adjust_levels(para: &unicode_bidi::Paragraph<'_, '_>) -> Vec<unicode_bidi::Le
     levels
 }
 
+/// 無い字の差し替えで、語をまたいで使い回す入れ物。
+#[derive(Default)]
+struct Swap {
+    /// 後の面の整形を受ける字形の入れ物。
+    fallback: Vec<Sg>,
+    /// 整形の結果の「字が無い」位置を受ける入れ物。
+    spare_missing: Vec<usize>,
+    missing: Marks,
+    /// 差し替えるまとまりの字形を、続けて持つ。
+    arena: Vec<Sg>,
+    /// まとまりの始まり、終わり、`arena` の中の字形。
+    groups: Vec<(usize, usize, std::ops::Range<usize>)>,
+    order: Vec<usize>,
+    emitted: Vec<bool>,
+    /// 差し替えた結果を組む入れ物。
+    next: Vec<Sg>,
+}
+
+/// 語の中の、まだ字の無い位置（行の中のバイト位置）の集まり。
+#[derive(Default)]
+struct Marks {
+    base: usize,
+    on: Vec<bool>,
+    count: usize,
+}
+
+impl Marks {
+    fn reset(&mut self, range: std::ops::Range<usize>, marked: &[usize]) {
+        self.on.clear();
+        self.count = 0;
+        if marked.is_empty() {
+            return;
+        }
+        self.base = range.start;
+        self.on.resize(range.len(), false);
+        for &at in marked {
+            self.insert(at);
+        }
+    }
+
+    fn contains(&self, at: usize) -> bool {
+        at.checked_sub(self.base)
+            .and_then(|at| self.on.get(at))
+            .is_some_and(|&on| on)
+    }
+
+    fn insert(&mut self, at: usize) {
+        if let Some(on) = at.checked_sub(self.base).and_then(|at| self.on.get_mut(at)) {
+            self.count += usize::from(!*on);
+            *on = true;
+        }
+    }
+
+    fn remove(&mut self, at: usize) {
+        if let Some(on) = at.checked_sub(self.base).and_then(|at| self.on.get_mut(at)) {
+            self.count -= usize::from(*on);
+            *on = false;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// 前の面の複数の字のまとまりのうち、差し替える物（`filled`）と差し替えられない物。
+#[derive(Default)]
+struct Wide {
+    filled: Vec<(usize, usize)>,
+    unfilled: Vec<(usize, usize)>,
+}
+
+fn wide_clusters(out: &[Sg], missing: &Marks, fallback: &[Sg], fb_missing: &[usize]) -> Wide {
+    let mut wide = Wide::default();
+    let mut ends: Option<HashMap<usize, usize, foldhash::fast::RandomState>> = None;
+    for sg in out {
+        let (start, end) = (sg.glyph.start, sg.glyph.end);
+        if !missing.contains(start) {
+            continue;
+        }
+        let ends = ends.get_or_insert_with(|| {
+            fallback
+                .iter()
+                .map(|sg| (sg.glyph.start, sg.glyph.end))
+                .collect()
+        });
+        // 同じ始まりで同じかそれより広いまとまりは、そのまま差し替えられる。
+        let Some(&first) = ends.get(&start).filter(|&&first| first < end) else {
+            continue;
+        };
+        let mut at = first;
+        let mut fits = fb_missing.binary_search(&start).is_err();
+        while fits && at < end {
+            match ends.get(&at) {
+                Some(&next) if fb_missing.binary_search(&at).is_err() && next > at => at = next,
+                _ => fits = false,
+            }
+        }
+        let list = if fits && at == end {
+            &mut wide.filled
+        } else {
+            &mut wide.unfilled
+        };
+        if list.last() != Some(&(start, end)) {
+            list.push((start, end));
+        }
+    }
+    wide
+}
+
+/// `wide` のまとまりを埋める、この面のまとまりを 1 つにまとめる。
+fn merge_wide(
+    groups: &mut Vec<(usize, usize, std::ops::Range<usize>)>,
+    arena: &mut Vec<Sg>,
+    wide: &[(usize, usize)],
+) {
+    for &(start, end) in wide {
+        let from = arena.len();
+        groups.retain(|(at, _, glyphs)| {
+            let inside = *at >= start && *at < end;
+            if inside {
+                arena.extend_from_within(glyphs.clone());
+            }
+            !inside
+        });
+        groups.push((start, end, from..arena.len()));
+    }
+}
+
+/// 後の面に差し替えた 1 字のまとまりは、その面の範囲の字。どの面にも無い字は、頭の面の字形が残る。
+#[cfg(test)]
+fn assert_ranges_kept(out: &[Sg], members: &GroupFaces, line: &str, head: Option<ID>) {
+    for sg in out {
+        let (start, end, id) = (sg.glyph.start, sg.glyph.end, sg.glyph.font_id);
+        let mut chars = line[start..end].chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        if sg.glyph.glyph_id != 0 && head.is_some_and(|head| head != id) {
+            if let Some(member) = members.member(id) {
+                assert!(member.covers(c), "{c:?} is outside the range of its face");
+            }
+        }
+    }
+}
+
+/// どの字も、ちょうど 1 つのまとまりが受け持つ。
+#[cfg(test)]
+fn assert_covered_once(out: &[Sg]) {
+    let mut clusters: Vec<(usize, usize)> = out
+        .iter()
+        .map(|sg| (sg.glyph.start, sg.glyph.end))
+        .collect();
+    clusters.sort_unstable();
+    clusters.dedup();
+    assert!(
+        clusters.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+        "{clusters:?}"
+    );
+}
+
 /// `line[start_run..end_run]` を `face` で整形する。字形番号 0 の字の位置（行の中のバイト）も返す。
 #[cfg(test)]
 fn shape_with_face(
@@ -1294,6 +2112,7 @@ fn shape_with_face(
             false,
             word_glyph_limit(line[start_run..end_run].chars().count()),
         ),
+        None,
     );
     (glyphs, missing)
 }
@@ -1320,6 +2139,502 @@ enum Outcome {
     TooMany,
 }
 
+/// `c.script()` と同じ答え。和文の字の大半を占める仮名と漢字は、表を引かずに答える。
+fn script_of(c: char) -> Script {
+    match c {
+        '\u{3001}'..='\u{3003}' | '\u{300C}'..='\u{300F}' => Script::Common,
+        '\u{3041}'..='\u{3096}' => Script::Hiragana,
+        '\u{30A1}'..='\u{30FA}' => Script::Katakana,
+        '\u{4E00}'..='\u{9FFF}' => Script::Han,
+        _ => c.script(),
+    }
+}
+
+/// 覚える語の長さ（バイト）の上限。日本語は 1 字ずつ、欧文は改行できる位置ごとの語が入る。
+const CACHE_MAX_RUN: usize = 32;
+/// 1 章で覚える語の数、語の字（バイト）の合計、字形の合計の上限。どれかに当たったら足さない
+/// （よく出る語は章の早いうちに入る）。覚えのメモリは、これで 1 章あたり 1 MB より小さい。
+const CACHE_MAX_ENTRIES: usize = 3584;
+const CACHE_MAX_TEXT: usize = 32 * 1024;
+const CACHE_MAX_GLYPHS: usize = 8 * 1024;
+/// 覚える語の機能の指定の並びの、種類と長さの上限。
+const CACHE_MAX_FEATURE_LISTS: usize = 8;
+const CACHE_MAX_FEATURES: usize = 16;
+
+/// 機能の指定の並び。
+type FeatureList = Box<[([u8; 4], u32)]>;
+
+/// 同じ章で同じ語を同じ面に整形させた結果の覚え。鍵が同じなら整形器の出力は同じで、位置と字の
+/// 大きさは当たったときに付ける。
+#[derive(Default)]
+struct ShapeCache {
+    /// 鍵の hash ごとに 1 件。hash が重なった語は覚えない。
+    entries: HashMap<u64, Remembered, foldhash::fast::RandomState>,
+    /// 鍵の hash を作る。鍵は本の字なので、種を持つ。
+    hasher: foldhash::fast::RandomState,
+    /// 覚えた語の字と字形を、続けて持つ。
+    text: String,
+    units: Vec<Unit>,
+    /// 覚えた語の機能の指定の並び。
+    features: Vec<FeatureList>,
+    /// 覚える前の字形を受ける入れ物。
+    scratch: Vec<Unit>,
+    /// 覚えから答えた回数。
+    #[cfg(test)]
+    hits: usize,
+    /// 覚えを使わない（出力を比べる試験用）。
+    #[cfg(test)]
+    off: bool,
+}
+
+/// 覚えの 1 件。鍵の欄と、字と字形の置き場所。
+#[derive(Clone, Copy)]
+struct Remembered {
+    face: ID,
+    weight: u16,
+    rtl: bool,
+    top_to_bottom: bool,
+    features: u8,
+    run_at: u32,
+    run_len: u8,
+    units_at: u32,
+    units_len: u16,
+}
+
+impl ShapeCache {
+    fn key(&self, face: ID, rtl: bool, spec: &Spec<'_>, run: &str) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut h = self.hasher.build_hasher();
+        (face, spec.weight.0, rtl, spec.top_to_bottom, run).hash(&mut h);
+        spec.features.hash(&mut h);
+        h.finish()
+    }
+
+    /// `e` が同じ鍵の欄を持つとき、覚えた字形の置き場所。
+    fn units_of(
+        &self,
+        e: Remembered,
+        face: ID,
+        rtl: bool,
+        spec: &Spec<'_>,
+        run: &str,
+    ) -> Option<std::ops::Range<usize>> {
+        let text = e.run_at as usize..e.run_at as usize + usize::from(e.run_len);
+        (e.face == face
+            && e.weight == spec.weight.0
+            && e.rtl == rtl
+            && e.top_to_bottom == spec.top_to_bottom
+            && self.text[text] == *run
+            && *self.features[usize::from(e.features)] == *spec.features)
+            .then(|| e.units_at as usize..e.units_at as usize + usize::from(e.units_len))
+    }
+
+    /// 覚えが、この語を字形 1 つと覚えているときの、その字形。
+    fn single(&self, face: ID, rtl: bool, spec: &Spec<'_>, run: &str) -> Option<Unit> {
+        let e = *self.entries.get(&self.key(face, rtl, spec, run))?;
+        let units = self.units_of(e, face, rtl, spec, run)?;
+        (units.len() == 1).then(|| self.units[units.start])
+    }
+
+    /// `scratch` に受けた字形を、上限の内なら覚える。整形に失敗した（字形が無い）語は覚えない。
+    fn remember(&mut self, key: u64, face: ID, rtl: bool, spec: &Spec<'_>, run: &str) {
+        let glyphs = self.scratch.len();
+        if glyphs == 0
+            || self.entries.len() >= CACHE_MAX_ENTRIES
+            || self.text.len() + run.len() > CACHE_MAX_TEXT
+            || self.units.len() + glyphs > CACHE_MAX_GLYPHS
+        {
+            return;
+        }
+        let features = match self.features.iter().position(|f| **f == *spec.features) {
+            Some(at) => at,
+            None if self.features.len() < CACHE_MAX_FEATURE_LISTS => {
+                self.features.push(spec.features.into());
+                self.features.len() - 1
+            }
+            None => return,
+        };
+        self.entries.insert(
+            key,
+            Remembered {
+                face,
+                weight: spec.weight.0,
+                rtl,
+                top_to_bottom: spec.top_to_bottom,
+                features: features as u8,
+                run_at: self.text.len() as u32,
+                run_len: run.len() as u8,
+                units_at: self.units.len() as u32,
+                units_len: glyphs as u16,
+            },
+        );
+        self.text.push_str(run);
+        self.units.extend_from_slice(&self.scratch);
+    }
+}
+
+/// 1 字の語の表が持つ、書式の枠の数。
+const SINGLE_SLOTS: usize = 4;
+/// 全部の枠を合わせた、字の数の上限。表は字が増えるたびに広がり、これで 1 章あたり 256 KB より小さい。
+const SINGLE_ENTRIES: usize = 4096;
+/// 1 つの枠が持つ面の数の上限。
+const SINGLE_FACES: usize = 255;
+/// 1 章で枠を捨てる回数の上限。枠の数より多くの書式が語ごとに替わる章では、捨てては作るだけで表が
+/// 効かないので、この回数の後は新しい書式の枠を作らない（今ある枠は使い続ける）。
+pub(super) const SINGLE_EVICTIONS: u32 = 16;
+/// これより字の少ない章では、表を持たない。同じ字がくり返し出ないうちに章が終わり、表の確保が増える
+/// だけになる。章の字数は `limit_to_chapter` で受け取るので、呼ばない使い方では表を持つ。
+const SINGLE_MIN_CHARS: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで、1 字の語の表の枠を捨てた回数。
+    pub(super) static SINGLE_EVICTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// 1 字の語の結果の表。仮名や漢字は 1 字ずつの語になるので、同じ書式で同じ字をもう 1 度組むときは、
+/// 候補の面を辿らず、字だけで引く。
+///
+/// 持つのは、候補を辿るあいだに試した面がどれも字形を 1 つ以下で返し、結果が字形 1 つで、その字が
+/// ある語だけ。そういう語の結果は、章の残りの余地にも、字形が多すぎた回数にもよらない。面を使わなく
+/// なったときは、全部捨てる。
+#[derive(Default)]
+struct Singles {
+    slots: Vec<Slot>,
+    /// 全部の枠の字の数。
+    total: usize,
+    /// いまの区間の書式で引いた結果（右から左か、枠の番号。枠が無ければ `None`）。区間の中では
+    /// 書式が変わらないので、語ごとに書式を比べない（右から左かは語ごとに違いうる）。
+    current: Option<(bool, Option<usize>)>,
+    /// 区間の頭で枠を引くたびに進める。いちばん長く使っていない枠を捨てるのに使う。
+    clock: u64,
+    /// この章で枠を捨てた回数。章の頭（`NativeShaper::start_chapter`）で 0 に戻す。
+    evictions: u32,
+    /// 短い章では覚えない。
+    off: bool,
+}
+
+/// 表が覚える面と、その面で引いた太さと宣言の傾き。
+#[derive(Clone)]
+struct KeptFace {
+    face: Arc<Face>,
+    weight: Weight,
+    italic: Option<bool>,
+}
+
+/// 書式 1 つ分の表。
+struct Slot {
+    format: Format,
+    chars: HashMap<char, Single, foldhash::fast::RandomState>,
+    faces: Vec<KeptFace>,
+    /// 最後に使ったときの `clock`。
+    used: u64,
+}
+
+/// 1 字の語の結果を変える、字のほかの全部。字の大きさと斜体の見せかけは、引いた後で字形に付ける。
+struct Format {
+    /// 面の組。同じ組は同じ物なので、番地で比べる。
+    group: Option<Arc<GroupFaces>>,
+    /// 家族の名前。総称の家族は `generic` に持つ。
+    name: String,
+    generic: Option<Family<'static>>,
+    monospace: bool,
+    mincho: bool,
+    weight: Weight,
+    stretch: Stretch,
+    style: Style,
+    features: FeatureList,
+    extra_forbidden: Vec<String>,
+    han: crate::font_order::HanForm,
+    han_decided: bool,
+    top_to_bottom: bool,
+    rtl: bool,
+}
+
+/// 字 1 つの結果。面は枠の `faces` の番号で持つ。
+#[derive(Clone, Copy)]
+struct Single {
+    face: u8,
+    glyph: u16,
+    advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+}
+
+fn generic(family: Family<'_>) -> Option<Family<'static>> {
+    match family {
+        Family::Name(_) => None,
+        Family::Serif => Some(Family::Serif),
+        Family::SansSerif => Some(Family::SansSerif),
+        Family::Cursive => Some(Family::Cursive),
+        Family::Fantasy => Some(Family::Fantasy),
+        Family::Monospace => Some(Family::Monospace),
+    }
+}
+
+impl Format {
+    fn of(spec: &Spec<'_>, rtl: bool) -> Self {
+        Self {
+            group: spec.group.cloned(),
+            name: match spec.family {
+                Family::Name(name) => name.to_owned(),
+                _ => String::new(),
+            },
+            generic: generic(spec.family),
+            monospace: spec.monospace,
+            mincho: spec.mincho,
+            weight: spec.weight,
+            stretch: spec.stretch,
+            style: spec.style,
+            features: spec.features.into(),
+            extra_forbidden: spec
+                .extra_forbidden
+                .iter()
+                .map(|&family| family.to_owned())
+                .collect(),
+            han: spec.han,
+            han_decided: spec.han_decided,
+            top_to_bottom: spec.top_to_bottom,
+            rtl,
+        }
+    }
+
+    fn is(&self, spec: &Spec<'_>, rtl: bool) -> bool {
+        self.weight == spec.weight
+            && self.group.as_ref().map(Arc::as_ptr) == spec.group.map(Arc::as_ptr)
+            && self.rtl == rtl
+            && self.top_to_bottom == spec.top_to_bottom
+            && self.style == spec.style
+            && self.stretch == spec.stretch
+            && self.monospace == spec.monospace
+            && self.mincho == spec.mincho
+            && self.han == spec.han
+            && self.han_decided == spec.han_decided
+            && match spec.family {
+                Family::Name(name) => self.generic.is_none() && self.name == name,
+                family => self.generic == generic(family),
+            }
+            && *self.features == *spec.features
+            && self
+                .extra_forbidden
+                .iter()
+                .map(String::as_str)
+                .eq(spec.extra_forbidden.iter().copied())
+    }
+}
+
+impl Singles {
+    /// 書式の違う区間に移る前に呼ぶ。
+    fn new_section(&mut self) {
+        self.current = None;
+    }
+
+    /// `spec` は、前の `new_section` の後で同じでなければならない。
+    fn find(&mut self, spec: &Spec<'_>, rtl: bool) -> Option<usize> {
+        if let Some((of, at)) = self.current {
+            if of == rtl {
+                debug_assert!(at.is_none_or(|at| self.slots[at].format.is(spec, rtl)));
+                return at;
+            }
+        }
+        let at = self.slots.iter().position(|slot| slot.format.is(spec, rtl));
+        if let Some(at) = at {
+            self.touch(at);
+        }
+        self.current = Some((rtl, at));
+        at
+    }
+
+    fn touch(&mut self, at: usize) {
+        self.clock += 1;
+        self.slots[at].used = self.clock;
+    }
+
+    fn get(&mut self, spec: &Spec<'_>, rtl: bool, c: char) -> Option<(KeptFace, Unit)> {
+        let at = self.find(spec, rtl)?;
+        let slot = &self.slots[at];
+        let single = *slot.chars.get(&c)?;
+        let unit = Unit {
+            cluster: 0,
+            glyph: single.glyph,
+            advance: single.advance,
+            x_offset: single.x_offset,
+            y_offset: single.y_offset,
+        };
+        Some((slot.faces[usize::from(single.face)].clone(), unit))
+    }
+
+    /// この書式の字を覚える枠。無ければ作り、枠が足りなければ、いちばん長く使っていない枠を捨てる。
+    /// 覚えられないときは `None`。
+    fn slot_for(&mut self, spec: &Spec<'_>, rtl: bool) -> Option<usize> {
+        if self.off {
+            return None;
+        }
+        if let Some(at) = self.find(spec, rtl) {
+            return (self.total < SINGLE_ENTRIES).then_some(at);
+        }
+        let at = if self.slots.len() < SINGLE_SLOTS {
+            if self.total >= SINGLE_ENTRIES {
+                return None;
+            }
+            self.slots.push(Slot {
+                format: Format::of(spec, rtl),
+                chars: HashMap::default(),
+                faces: Vec::new(),
+                used: 0,
+            });
+            self.slots.len() - 1
+        } else {
+            if self.evictions >= SINGLE_EVICTIONS {
+                return None;
+            }
+            self.evict_oldest(Format::of(spec, rtl))
+        };
+        self.touch(at);
+        self.current = Some((rtl, Some(at)));
+        (self.total < SINGLE_ENTRIES).then_some(at)
+    }
+
+    /// `slot_for` が返した枠に覚える。
+    fn store(&mut self, at: usize, c: char, face: KeptFace, unit: Unit) {
+        let slot = &mut self.slots[at];
+        let same = |kept: &KeptFace| {
+            kept.face.id == face.face.id && kept.weight == face.weight && kept.italic == face.italic
+        };
+        let face = match slot.faces.iter().position(same) {
+            Some(at) => at,
+            None if slot.faces.len() < SINGLE_FACES => {
+                slot.faces.push(face);
+                slot.faces.len() - 1
+            }
+            None => return,
+        };
+        let single = Single {
+            face: face as u8,
+            glyph: unit.glyph,
+            advance: unit.advance,
+            x_offset: unit.x_offset,
+            y_offset: unit.y_offset,
+        };
+        if slot.chars.insert(c, single).is_none() {
+            self.total += 1;
+        }
+    }
+
+    /// いちばん長く使っていない枠を `format` の枠にして、その番号を返す。表の入れ物は使い回す。
+    // 捨てる回数を、測るときに呼び出しの数で数えられるようにする。
+    #[inline(never)]
+    fn evict_oldest(&mut self, format: Format) -> usize {
+        self.evictions += 1;
+        #[cfg(test)]
+        SINGLE_EVICTED.set(SINGLE_EVICTED.get() + 1);
+        let mut at = 0;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.used < self.slots[at].used {
+                at = i;
+            }
+        }
+        let slot = &mut self.slots[at];
+        self.total -= slot.chars.len();
+        slot.chars.clear();
+        slot.faces.clear();
+        slot.format = format;
+        at
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.total = 0;
+        self.current = None;
+    }
+}
+
+/// 整形器が出した字形 1 つ。長さは字体の単位で、字の大きさを持たない。
+#[derive(Clone, Copy)]
+struct Unit {
+    /// まとまりの番号（語の頭からのバイト位置）。
+    cluster: u32,
+    glyph: u16,
+    /// 前進幅。上から下へ整形した語では縦の送り（下へ向かって正）。
+    advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+}
+
+/// 整形器の字形から、行の中の位置と字の大きさを付けた字形と、字が無い位置を作る。
+fn glyphs_of(
+    units: impl ExactSizeIterator<Item = Unit>,
+    face: &Face,
+    run: std::ops::Range<usize>,
+    rtl: bool,
+    spec: &Spec<'_>,
+    mut glyphs: Vec<Sg>,
+    mut missing: Vec<usize>,
+) -> (Vec<Sg>, Vec<usize>) {
+    let (start_run, end_run) = (run.start, run.end);
+    let slanted = match spec.declared_italic {
+        Some(declared) if face.book => declared,
+        _ => face.italic_or_oblique,
+    };
+    let fake_italic = !slanted && (spec.style == Style::Italic || spec.style == Style::Oblique);
+    let flags = if fake_italic {
+        GlyphFlags::FAKE_ITALIC
+    } else {
+        GlyphFlags::empty()
+    };
+    missing.clear();
+    glyphs.clear();
+    glyphs.reserve(units.len());
+    for unit in units {
+        let start = start_run + unit.cluster as usize;
+        let glyph_id = unit.glyph;
+        if glyph_id == 0 {
+            missing.push(start);
+        }
+        glyphs.push(Sg {
+            glyph: RawGlyph {
+                start,
+                end: end_run,
+                font_id: face.id,
+                glyph_id,
+                font_weight: spec.weight,
+                cache_key_flags: flags,
+                font_size: spec.size,
+                w: 0.0,
+                x_offset: spec.size * unit.x_offset as f32 / face.units_per_em,
+                y_offset: spec.size * unit.y_offset as f32 / face.units_per_em,
+                span_level: SpanLevel(unicode_bidi::Level::ltr()),
+            },
+            x_advance: unit.advance as f32 / face.units_per_em,
+        });
+    }
+    // 字形の終わりは、次の字形の始まり（右から左では、前の字形の始まり）。
+    if rtl && !spec.top_to_bottom {
+        for i in 1..glyphs.len() {
+            let next_start = glyphs[i - 1].glyph.start;
+            let next_end = glyphs[i - 1].glyph.end;
+            let prev = &mut glyphs[i].glyph;
+            prev.end = if prev.start == next_start {
+                next_end
+            } else {
+                next_start
+            };
+        }
+    } else {
+        for i in (1..glyphs.len()).rev() {
+            let next_start = glyphs[i].glyph.start;
+            let next_end = glyphs[i].glyph.end;
+            let prev = &mut glyphs[i - 1].glyph;
+            prev.end = if prev.start == next_start {
+                next_end
+            } else {
+                next_start
+            };
+        }
+    }
+    (glyphs, missing)
+}
+
 /// `shape_with_face` に、この字体をもう使わないか（`stopped`）と、字形の数の上限（`allowed`）を渡し、
 /// 結果の種類（3 つ目）も返す。使えなかった面（`Stopped`・`TooMany`）の字は、無いものとして返す。
 fn shape_face(
@@ -1328,6 +2643,7 @@ fn shape_face(
     spec: &Spec<'_>,
     features: &[harfrust::Feature],
     (stopped, allowed): (bool, usize),
+    mut kept: Option<&mut Vec<Unit>>,
 ) -> (Vec<Sg>, Vec<usize>, Outcome) {
     let Run {
         line,
@@ -1338,7 +2654,7 @@ fn shape_face(
     } = part;
     let run = &line[start_run..end_run];
     if stopped {
-        let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec);
+        let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec, Default::default());
         return (glyphs, missing, Outcome::Stopped);
     }
     let mut buffer = BUFFER.with(|b| b.take()).unwrap_or_default();
@@ -1383,70 +2699,37 @@ fn shape_face(
     // この語の字を無いものとして、次の面に回す。
     if infos.len() > allowed || !buffer.allocation_successful() {
         buffer.clear();
-        let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec);
+        let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec, Default::default());
         return (glyphs, missing, Outcome::TooMany);
     }
-    let fake_italic =
-        !face.italic_or_oblique && (spec.style == Style::Italic || spec.style == Style::Oblique);
-    let flags = if fake_italic {
-        GlyphFlags::FAKE_ITALIC
-    } else {
-        GlyphFlags::empty()
-    };
-    let mut missing = Vec::new();
-    let mut glyphs: Vec<Sg> = Vec::with_capacity(infos.len());
-    for (info, position) in infos.iter().zip(positions.iter()) {
-        let start = start_run + info.cluster as usize;
-        // 字形の番号が 16 ビットに収まらない字体（壊れた字体）の字形は、無いものとして扱う。
-        let glyph_id = u16::try_from(info.glyph_id).unwrap_or(0);
-        if glyph_id == 0 {
-            missing.push(start);
-        }
-        glyphs.push(Sg {
-            glyph: RawGlyph {
-                start,
-                end: end_run,
-                font_id: face.id,
-                glyph_id,
-                font_weight: spec.weight,
-                cache_key_flags: flags,
-                font_size: spec.size,
-                w: 0.0,
-                x_offset: spec.size * position.x_offset as f32 / face.units_per_em,
-                y_offset: spec.size * position.y_offset as f32 / face.units_per_em,
-                span_level: SpanLevel(unicode_bidi::Level::ltr()),
-            },
-            x_advance: if spec.top_to_bottom {
-                -position.y_advance as f32 / face.units_per_em
-            } else {
-                position.x_advance as f32 / face.units_per_em
-            },
-        });
-    }
-    // 字形の終わりは、次の字形の始まり（右から左では、前の字形の始まり）。
-    if rtl && !spec.top_to_bottom {
-        for i in 1..glyphs.len() {
-            let next_start = glyphs[i - 1].glyph.start;
-            let next_end = glyphs[i - 1].glyph.end;
-            let prev = &mut glyphs[i].glyph;
-            prev.end = if prev.start == next_start {
-                next_end
-            } else {
-                next_start
-            };
-        }
-    } else {
-        for i in (1..glyphs.len()).rev() {
-            let next_start = glyphs[i].glyph.start;
-            let next_end = glyphs[i].glyph.end;
-            let prev = &mut glyphs[i - 1].glyph;
-            prev.end = if prev.start == next_start {
-                next_end
-            } else {
-                next_start
-            };
-        }
-    }
+    let (glyphs, missing) = glyphs_of(
+        infos
+            .iter()
+            .zip(positions.iter())
+            .map(|(info, position)| Unit {
+                cluster: info.cluster,
+                // 字形の番号が 16 ビットに収まらない字体（壊れた字体）の字形は、無いものとして扱う。
+                glyph: u16::try_from(info.glyph_id).unwrap_or(0),
+                advance: if spec.top_to_bottom {
+                    -position.y_advance
+                } else {
+                    position.x_advance
+                },
+                x_offset: position.x_offset,
+                y_offset: position.y_offset,
+            })
+            .inspect(|&unit| {
+                if let Some(kept) = kept.as_deref_mut() {
+                    kept.push(unit);
+                }
+            }),
+        face,
+        start_run..end_run,
+        rtl,
+        spec,
+        Vec::new(),
+        Vec::new(),
+    );
     // 次の語で使い回す。大きくなりすぎた入れ物は持ち続けない。入れ物の容量は `harfrust` から読めないが、
     // 容量は、入れた字の数と出た字形の数の大きいほうより小さくならないので、その大きいほうで決める
     // （字形が少ない結果でも、長い語を入れた入れ物は、大きいまま残る）。
@@ -1475,9 +2758,10 @@ fn all_missing(
     start_run: usize,
     rtl: bool,
     spec: &Spec<'_>,
+    (mut glyphs, mut missing): (Vec<Sg>, Vec<usize>),
 ) -> (Vec<Sg>, Vec<usize>) {
-    let mut missing: Vec<usize> = Vec::new();
-    let mut glyphs: Vec<Sg> = Vec::new();
+    glyphs.clear();
+    missing.clear();
     for (i, c) in run.char_indices() {
         let start = start_run + i;
         missing.push(start);
@@ -1589,6 +2873,14 @@ mod tests {
     /// 字数）。値は、cosmic-text で整形していた前の実装の出力（字の位置と前進幅も
     /// 同じだった）と同じで、見本の字体は `HayateTestIndic.ttf`。
     /// 速い道に入れる字は、全部の符号位置で、左から右の段落でも向きが変わらない種類の字と同じ。
+    #[test]
+    fn the_quick_answer_for_the_script_is_the_answer_of_the_table_for_every_character() {
+        use unicode_script::UnicodeScript;
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            assert_eq!(super::script_of(c), c.script(), "U+{:04X}", u32::from(c));
+        }
+    }
+
     #[test]
     fn the_fast_path_takes_the_characters_of_the_left_to_right_classes() {
         use unicode_bidi::BidiClass::{BN, CS, EN, ES, ET, L, NSM, ON, S, WS};
@@ -1991,7 +3283,7 @@ mod tests {
         for weight in [100u16, 400, 700, 900, 400, 400] {
             let mut shaper = Shaper::new(&mut fs);
             let mut weighted = style(&bomb);
-            weighted.weight = weight;
+            std::sync::Arc::make_mut(&mut weighted.shape).weight = weight;
             shaper.shape("あ", 18.0, false, &weighted, 0);
         }
         // 別の `Shaper` は、前の `Shaper` の数を知らず、同じ結果になる。
@@ -2006,10 +3298,9 @@ mod tests {
         let mut style = RunStyle::from_computed(
             &crate::css::ComputedStyle::default(),
             &crate::LayoutSettings::default(),
-            &[],
+            &Default::default(),
         );
-        style.family = FamilyChoice::Name(family.to_string());
-        style.fallback_family = style.family.clone();
+        std::sync::Arc::make_mut(&mut style.shape).family = FamilyChoice::Name(family.into());
         style
     }
 
@@ -2070,11 +3361,14 @@ mod tests {
             .expect("アラビア文字の面");
         let face = fs.face(id, 400).expect("読める");
         let spec = super::Spec {
+            group: None,
+            declared_italic: None,
             size: 18.0,
             family: fontdb::Family::Name("Noto Sans Arabic"),
             monospace: false,
             mincho: false,
             weight: fontdb::Weight(400),
+            asked: fontdb::Weight(400),
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,
             features: &[],
@@ -2120,11 +3414,14 @@ mod tests {
 
     fn spec_for(family: &str) -> super::Spec<'_> {
         super::Spec {
+            group: None,
+            declared_italic: None,
             size: 18.0,
             family: fontdb::Family::Name(family),
             monospace: false,
             mincho: false,
             weight: fontdb::Weight(400),
+            asked: fontdb::Weight(400),
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,
             features: &[],
@@ -2213,6 +3510,7 @@ mod tests {
         let mut warm = super::NativeShaper::new(usize::MAX);
         for weight in [400, 900, 400, 900] {
             let spec = super::Spec {
+                group: None,
                 weight: fontdb::Weight(weight),
                 ..spec_for("HayateTestVariable")
             };
@@ -2270,6 +3568,23 @@ mod tests {
         assert_eq!(shaper.work.cmap.get(), text.chars().count());
     }
 
+    /// 無いと答えた後で覚えた組も、次に引くと在ると答える。
+    #[test]
+    fn a_face_learned_after_a_miss_is_found() {
+        let (mut fs, family) = fonts_with_a_face_without_japanese();
+        let spec = spec_for(&family);
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        // 2 語目は、機能の並びを覚えた後で、文字種の違う組を覚える。
+        for (count, text) in [(1, "あ"), (2, "ア")] {
+            shaper.shape_line(&mut fs, text, &spec, &ShapeLevels::Detect);
+            let learned: Vec<super::Blank> = shaper.blanks.iter().copied().collect();
+            assert_eq!(learned.len(), count);
+            for key in learned {
+                assert!(shaper.known_blank(key.id, (key.script, key.chars), &spec));
+            }
+        }
+    }
+
     /// 要素ごとに機能の指定が違う本でも、覚える組と機能の並びは上限までで、本の大きさで増えない。
     #[test]
     fn many_different_feature_lists_do_not_make_each_word_slower() {
@@ -2281,6 +3596,7 @@ mod tests {
             let name = [b'z', b'a' + (i % 26) as u8, b'a' + (i / 26) as u8, b'a'];
             let features = [(name, 1)];
             let spec = super::Spec {
+                group: None,
                 features: &features,
                 ..spec_for(&family)
             };
@@ -2294,6 +3610,7 @@ mod tests {
         // 指定の数が多い語は、覚えることも比べることもしない。
         let features = [(*b"zzzz", 1); super::BLANK_MAX_FEATURES + 1];
         let spec = super::Spec {
+            group: None,
             features: &features,
             ..spec_for(&family)
         };
@@ -2311,6 +3628,7 @@ mod tests {
         use crate::font_order::{HanForm, Os};
         let shape = |fs: &mut FontSystem, shaper: &mut super::NativeShaper, decided: bool| {
             let spec = super::Spec {
+                group: None,
                 han: HanForm::Ko,
                 han_decided: decided,
                 stop: None,
@@ -2367,6 +3685,67 @@ mod tests {
             assert!(glyphs.iter().all(|g| g.glyph_id != 0));
             took
         });
+    }
+
+    /// 並びの面のうち、合字を調べる面は、字を受け持ち字体に字がある面。並びに無い 2 字は、並びの面の
+    /// 字体で調べない。
+    #[test]
+    fn the_pair_probe_asks_the_face_that_draws_the_characters() {
+        use super::{Cover, GroupFaces, Member};
+        use crate::chapter_fonts::{FaceGroup, GroupFace};
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestBang.ttf").to_vec());
+        let faces: Vec<_> = db
+            .faces()
+            .map(|face| (face.id, face.families[0].0.clone()))
+            .collect();
+        let [(without, _), (bang, family)] = &faces[..] else {
+            panic!("two faces");
+        };
+        let elsewhere = std::sync::Arc::new(FaceGroup {
+            faces: vec![GroupFace {
+                actual: String::new(),
+                ranges: Box::new([(0x3042, 0x3042)]),
+            }],
+        });
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let mut probe = |covers: Vec<(fontdb::ID, Cover)>| {
+            let members: Box<[Member]> = covers
+                .into_iter()
+                .map(|(id, cover)| Member {
+                    id,
+                    cover,
+                    italic: None,
+                })
+                .collect();
+            let (by_id, owners) = GroupFaces::index(&members);
+            let group = std::sync::Arc::new(GroupFaces {
+                list: std::sync::Arc::from([]),
+                weight: 400,
+                italic: false,
+                cjk: false,
+                members,
+                tail: crate::layout::FamilyChoice::Body,
+                deferred: None,
+                by_id,
+                owners,
+            });
+            let spec = super::Spec {
+                group: Some(&group),
+                ..spec_for(family)
+            };
+            let mut shaper = super::NativeShaper::new(usize::MAX);
+            assert!(!shaper.probe_keeps_together(&mut fs, "!!", 1, &spec));
+            shaper.blowups.get(bang).copied()
+        };
+        // 範囲には入るが字体に字の無い面が先にあれば、字のある次の面で調べる。
+        assert_eq!(
+            probe(vec![(*without, Cover::All), (*bang, Cover::All)]),
+            Some(1)
+        );
+        // 2 字とも並びに無ければ、並びの面の字体で調べない。
+        assert_eq!(probe(vec![(*bang, Cover::Range(elsewhere, 0))]), None);
     }
 
     /// 約物 2 つの間の切れ目を調べる整形も、字形が多すぎる面は「合字にならない」ものとして切り、章の
@@ -2666,5 +4045,351 @@ mod tests {
         // 分けた結果は、行の並び（左から右）で返るので、整形の並び（右から左）に直す。
         split.reverse();
         assert_eq!(split, whole);
+    }
+
+    /// 覚えを使う整形と使わない整形を並べて、語の列を整形し、結果・余地・上限の知らせが毎回同じことを
+    /// 確かめる。覚えから答えた回数を返す。
+    fn assert_cache_changes_nothing(
+        fs: &mut FontSystem,
+        specs: &[super::Spec<'_>],
+        texts: &[&str],
+        limit: usize,
+    ) -> usize {
+        let mut kept = super::NativeShaper::new(limit);
+        let mut plain = super::NativeShaper::new(limit);
+        plain.cache.off = true;
+        for round in 0..3 {
+            for (i, spec) in specs.iter().enumerate() {
+                for text in texts {
+                    let a = kept.shape_line(fs, text, spec, &ShapeLevels::Detect);
+                    let b = plain.shape_line(fs, text, spec, &ShapeLevels::Detect);
+                    let at = format!("{text:?} spec {i} round {round}");
+                    assert_eq!(format!("{a:?}"), format!("{b:?}"), "{at}");
+                    assert_eq!(kept.remaining(), plain.remaining(), "{at}");
+                    assert_eq!(kept.take_limit_hit(), plain.take_limit_hit(), "{at}");
+                }
+            }
+        }
+        assert_eq!(plain.cache.hits, 0);
+        kept.cache.hits
+    }
+
+    /// 同じ語を覚えから答えても、整形し直したときと結果が同じ。字の大きさ・斜体・縦組み・機能の指定が
+    /// 違う指定を混ぜ、右から左の語と、どの面にも無い字も通す。
+    #[test]
+    fn a_word_answered_from_the_cache_shapes_as_it_did() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.load_font_data(include_bytes!("../../tests/fonts/rtl/HayateTestArabic.ttf").to_vec());
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let off: &[([u8; 4], u32)] = &[(*b"liga", 0)];
+        let mut specs = Vec::new();
+        for family in ["HayateTestSerif", "HayateTestLigatures"] {
+            let base = spec_for(family);
+            specs.push(base);
+            let mut s = spec_for(family);
+            s.size = 31.0;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.style = fontdb::Style::Italic;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.top_to_bottom = true;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.features = off;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.weight = fontdb::Weight(700);
+            specs.push(s);
+        }
+        let texts = [
+            "あ",
+            "。",
+            "「",
+            "fi ffi fi ",
+            "abc abc abc",
+            "\u{627}\u{644}\u{644}\u{647} \u{627}\u{644}\u{644}\u{647}",
+            "か\u{3099}",
+            "\u{3400}",
+        ];
+        assert!(assert_cache_changes_nothing(&mut fs, &specs, &texts, usize::MAX) > 0);
+    }
+
+    /// 章の余地が尽きかけているときも、覚えの有無で結果が変わらない。1 字を多くの字形にする字体を使い、
+    /// 覚えた字形より余地が小さくなるところを通す。
+    #[test]
+    fn the_cache_does_not_get_past_the_glyph_allowance() {
+        let (mut fs, family) = fonts_with_bomb();
+        let specs = [spec_for(&family)];
+        let texts = ["あ", "い", "ああ", "あ", "abc"];
+        for limit in [0, 1, 2, 5, 40, 70_000, 200_000] {
+            assert_cache_changes_nothing(&mut fs, &specs, &texts, limit);
+        }
+        let (mut fs, family) = fonts_with_indic();
+        let specs = [spec_for(&family)];
+        let texts = ["\u{915}\u{93f}", "\u{915}\u{94d}\u{937}", "\u{e01}\u{e33}"];
+        for limit in [0, 1, 2, 3, 5, 100] {
+            assert_cache_changes_nothing(&mut fs, &specs, &texts, limit);
+        }
+    }
+
+    /// 1 字の語の表を使っても使わなくても、結果が同じ。仮名・漢字・約物・欧文・右から左の字に、異体字の
+    /// 選択子・結合文字・タブ・どの面にも無い字を混ぜた行を、くじで作る。枠の数より多い書式を行き来する。
+    #[test]
+    fn lines_drawn_by_lot_shape_the_same_with_the_table_of_single_characters() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.load_font_data(include_bytes!("../../tests/fonts/rtl/HayateTestArabic.ttf").to_vec());
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let upright: &[([u8; 4], u32)] = &[(*b"vert", 1), (*b"vrt2", 1)];
+        let mut specs = Vec::new();
+        for family in ["HayateTestSerif", "HayateTestLigatures"] {
+            specs.push(spec_for(family));
+            let mut s = spec_for(family);
+            s.size = 9.0;
+            s.style = fontdb::Style::Italic;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.top_to_bottom = true;
+            s.features = upright;
+            specs.push(s);
+            let mut s = spec_for(family);
+            s.weight = fontdb::Weight(700);
+            s.mincho = true;
+            specs.push(s);
+        }
+        let pool: Vec<&str> = [
+            "あ",
+            "い",
+            "う",
+            "漢",
+            "字",
+            "。",
+            "、",
+            "「",
+            "」",
+            "（",
+            "a",
+            "f",
+            "i",
+            " ",
+            "1",
+            "12",
+            "\t",
+            "\u{FE00}",
+            "\u{E0100}",
+            "\u{3099}",
+            "\u{301}",
+            "\u{E000}",
+            "\u{10FFFD}",
+            "\u{627}",
+            "\u{644}",
+            "\u{3400}",
+            "―",
+            "…",
+            "！？",
+        ]
+        .into();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut lot = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let lines: Vec<String> = (0..60)
+            .map(|_| (0..1 + lot(30)).map(|_| pool[lot(pool.len())]).collect())
+            .collect();
+        let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+        for limit in [usize::MAX, 0] {
+            assert!(assert_cache_changes_nothing(&mut fs, &specs, &texts, limit) > 0);
+        }
+    }
+
+    /// 表の字の数は、捨てた枠の分を引いて数え、枠の数は上限を超えない。
+    #[test]
+    fn the_table_of_single_characters_counts_what_it_holds() {
+        let (mut fs, ids) = crate::test_faces::font_system("ja");
+        assert!(fs.face(ids[0], 400).is_some());
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        let held = |shaper: &super::NativeShaper| {
+            let chars: usize = shaper.singles.slots.iter().map(|s| s.chars.len()).sum();
+            assert_eq!(shaper.singles.total, chars);
+            assert!(shaper.singles.slots.len() <= super::SINGLE_SLOTS);
+            chars
+        };
+        for weight in [100, 200, 300, 400, 500, 600] {
+            let mut spec = spec_for("DejaVu Sans");
+            spec.weight = fontdb::Weight(weight);
+            shaper.shape_line(&mut fs, "a b c", &spec, &ShapeLevels::Detect);
+            assert!(held(&shaper) > 0);
+        }
+        assert_eq!(shaper.singles.slots.len(), super::SINGLE_SLOTS);
+
+        let face = fs.face(ids[0], 400).expect("a face");
+        let unit = super::Unit {
+            cluster: 0,
+            glyph: 1,
+            advance: 1,
+            x_offset: 0,
+            y_offset: 0,
+        };
+        let spec = spec_for("DejaVu Sans");
+        shaper.singles.new_section();
+        for c in (0x4E00..)
+            .filter_map(char::from_u32)
+            .take(2 * super::SINGLE_ENTRIES)
+        {
+            if let Some(at) = shaper.singles.slot_for(&spec, false) {
+                let kept = super::KeptFace {
+                    face: face.clone(),
+                    weight: spec.weight,
+                    italic: None,
+                };
+                shaper.singles.store(at, c, kept, unit);
+            }
+        }
+        assert_eq!(held(&shaper), super::SINGLE_ENTRIES);
+    }
+
+    /// 枠が足りないときは、いちばん長く使っていない枠を捨て、捨てる回数は上限で止まる。
+    #[test]
+    fn the_table_of_single_characters_evicts_the_slot_unused_the_longest() {
+        let (mut fs, _) = crate::test_faces::font_system("ja");
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        let shape = |shaper: &mut super::NativeShaper, fs: &mut _, weight| {
+            let mut spec = spec_for("DejaVu Sans");
+            spec.weight = fontdb::Weight(weight);
+            shaper.shape_line(fs, "a", &spec, &ShapeLevels::Detect);
+        };
+        let weights = |shaper: &super::NativeShaper| {
+            let mut weights: Vec<u16> = shaper
+                .singles
+                .slots
+                .iter()
+                .map(|slot| slot.format.weight.0)
+                .collect();
+            weights.sort_unstable();
+            weights
+        };
+        // 400 は間で使い続けるので、後から出た書式に押し出されない。
+        for weight in [400, 100, 200, 300, 400, 500, 400, 600] {
+            shape(&mut shaper, &mut fs, weight);
+        }
+        assert_eq!(weights(&shaper), [300, 400, 500, 600]);
+        assert_eq!(shaper.singles.evictions, 2);
+
+        for turn in 0..10 {
+            for weight in [100, 200, 300, 500, 600, 700, 800] {
+                shape(&mut shaper, &mut fs, weight + turn);
+            }
+        }
+        assert_eq!(shaper.singles.evictions, super::SINGLE_EVICTIONS);
+        assert_eq!(shaper.singles.slots.len(), super::SINGLE_SLOTS);
+        let chars: usize = shaper.singles.slots.iter().map(|s| s.chars.len()).sum();
+        assert_eq!(shaper.singles.total, chars);
+
+        // 上限に達した章の後でも、次の章では新しい書式の枠を作れる。覚えた字は残る。
+        shape(&mut shaper, &mut fs, 900);
+        assert!(!weights(&shaper).contains(&900));
+        shaper.start_chapter();
+        assert_eq!(shaper.singles.total, chars);
+        shape(&mut shaper, &mut fs, 900);
+        assert!(weights(&shaper).contains(&900));
+        assert_eq!(shaper.singles.evictions, 1);
+    }
+
+    /// 短い章では表を持たない。
+    #[test]
+    fn a_short_chapter_keeps_no_table_of_single_characters() {
+        let (mut fs, _) = crate::test_faces::font_system("ja");
+        for (chars, held) in [
+            (super::SINGLE_MIN_CHARS - 1, 0),
+            (super::SINGLE_MIN_CHARS, 1),
+        ] {
+            let mut shaper = super::NativeShaper::new(usize::MAX);
+            shaper.limit_to_chapter(chars);
+            shaper.shape_line(&mut fs, "a", &spec_for("DejaVu Sans"), &ShapeLevels::Detect);
+            assert_eq!(shaper.singles.total, held, "{chars}");
+        }
+    }
+
+    /// 面を使わなくなったときは、表を捨てる。
+    #[test]
+    fn the_table_of_single_characters_is_dropped_when_a_face_is_stopped() {
+        let (mut fs, bomb) = fonts_with_bomb();
+        let good = spec_for("HayateTestSerif");
+        let bad = spec_for(&bomb);
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        shaper.shape_line(&mut fs, "あ", &good, &ShapeLevels::Detect);
+        assert_eq!(shaper.singles.total, 1);
+        // 結果を捨てた語は表に入らないので、同じ字を組むたびに数える。
+        for _ in 0..super::BLOWUP_LIMIT {
+            shaper.shape_line(&mut fs, "あ", &bad, &ShapeLevels::Detect);
+        }
+        assert!(shaper.blowups.values().any(|&n| n >= super::BLOWUP_LIMIT));
+        assert_eq!(shaper.singles.total, 0);
+    }
+
+    /// 覚える量は章ごとの上限で止まり、超えた語は毎回整形する。
+    #[test]
+    fn the_cache_stops_growing_at_its_limits() {
+        let (mut fs, ids) = crate::test_faces::font_system("ja");
+        let spec = spec_for("DejaVu Sans");
+        assert!(fs.face(ids[0], 400).is_some());
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        for i in 0..super::CACHE_MAX_ENTRIES + 500 {
+            shaper.shape_line(&mut fs, &format!("w{i:05}"), &spec, &ShapeLevels::Detect);
+        }
+        let cache = &shaper.cache;
+        assert!(cache.entries.len() <= super::CACHE_MAX_ENTRIES);
+        assert!(cache.text.len() <= super::CACHE_MAX_TEXT);
+        assert!(cache.units.len() <= super::CACHE_MAX_GLYPHS);
+        assert!(cache.entries.len() > 1_000, "{}", cache.entries.len());
+    }
+}
+
+#[cfg(test)]
+mod owners_tests {
+    use super::Owners;
+
+    #[test]
+    fn the_table_finds_the_same_faces_as_a_scan() {
+        let mut seed = 0x2545_f491u32;
+        let mut next = |limit: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % limit
+        };
+        for round in 0..200 {
+            let faces = 1 + next(40);
+            let ranges: Vec<(u32, u32, u32)> = (0..next(120))
+                .map(|_| {
+                    let lo = 0x41 + next(64);
+                    (lo, lo + next(8), next(faces))
+                })
+                .collect();
+            let others: Vec<u32> = (0..faces).filter(|at| at % 11 == round % 11).collect();
+            let table = Owners::from_ranges(ranges.clone(), others.clone());
+            let run: String = (0..next(4) + 1)
+                .filter_map(|_| char::from_u32(0x41 + next(80)))
+                .collect();
+            let mut want = others;
+            for c in run.chars().map(u32::from) {
+                let held = ranges.iter().filter(|(lo, hi, _)| (*lo..=*hi).contains(&c));
+                want.extend(held.map(|&(.., at)| at));
+            }
+            want.sort_unstable();
+            want.dedup();
+            let mut found = Vec::new();
+            table.find(&run, &mut found);
+            assert_eq!(found, want, "{run:?} {ranges:?}");
+        }
     }
 }

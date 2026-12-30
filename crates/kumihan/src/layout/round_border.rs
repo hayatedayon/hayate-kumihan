@@ -893,6 +893,26 @@ fn bands(
     }
 }
 
+/// ページや段で分かれた箱の、切れ目の側の辺（上・右・下・左の順）。`cut` は、行を積む向きの前と後が
+/// 切れ目か。切れ目の辺と角は描かない（`box-decoration-break: slice`）。`clone` は未対応。
+pub(super) fn cut_sides((before, after): (bool, bool), vertical: bool) -> [bool; 4] {
+    let mut sides = [false; 4];
+    sides[usize::from(vertical)] = before;
+    sides[if vertical { 3 } else { 2 }] = after;
+    sides
+}
+
+/// 切れ目の辺の両端の角を丸めない。`radius` は左上から時計回り。
+pub(super) fn cut_radius(mut radius: [f32; 4], sides: [bool; 4]) -> [f32; 4] {
+    for (side, cut) in sides.into_iter().enumerate() {
+        if cut {
+            radius[side] = 0.0;
+            radius[(side + 1) % 4] = 0.0;
+        }
+    }
+    radius
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

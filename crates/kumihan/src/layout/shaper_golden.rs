@@ -7,7 +7,7 @@
 //! （テスト用の字体の一覧で、文字の種類の見本を、太さ・傾き・幅・縦横・機能の組み合わせで回した全部）。
 //! 入力は `corpus` が持つ。
 
-use super::{FamilyChoice, Glyph, RunStyle};
+use super::{FamilyChoice, Glyph, GlyphMarks, RunStyle};
 use crate::fonts::{FontSystem, BOOK_FAMILY_MARKER};
 /// 字形 1 つの、比べる欄。字体の面は番号ではなく、面の名前（家族名・太さ・傾きと幅の番号）で書く。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,7 +82,7 @@ pub(super) fn records(fs: &FontSystem, glyphs: &[Glyph]) -> Vec<GlyphRecord> {
             font_size_bits: g.font_size.to_bits(),
             weight: g.weight.0,
             ch: g.ch,
-            turned: g.turned,
+            turned: g.marks.turned(),
             offset: g.offset,
         })
         .collect()
@@ -142,14 +142,13 @@ impl Input {
         let mut style = RunStyle::from_computed(
             &crate::css::ComputedStyle::default(),
             &crate::LayoutSettings::default(),
-            &[],
+            &Default::default(),
         );
-        style.family = family.clone();
-        style.fallback_family = family;
-        style.weight = self.weight;
-        style.italic = self.italic;
-        style.font_stretch = self.stretch;
-        style.font_features = self.features.clone();
+        std::sync::Arc::make_mut(&mut style.shape).family = family;
+        std::sync::Arc::make_mut(&mut style.shape).weight = self.weight;
+        std::sync::Arc::make_mut(&mut style.shape).italic = self.italic;
+        std::sync::Arc::make_mut(&mut style.shape).font_stretch = self.stretch;
+        std::sync::Arc::make_mut(&mut style.shape).font_features = self.features.clone();
         style
     }
 
@@ -497,10 +496,8 @@ mod tests {
             char_offset: 11,
             char_len: 2,
             ch: '“',
-            annotation: false,
-            turned: true,
-            joined: false,
-            before_soft_hyphen: false,
+            marks: GlyphMarks::default().with_turned(true),
+            level: 0,
             wrap: crate::layout::word_joins::WordWrap::Normal,
             offset: [0, 0],
             effects: None,
@@ -534,7 +531,7 @@ mod tests {
         assert!(differs(&|g| g.font_size = 19.0));
         assert!(differs(&|g| g.weight = fontdb::Weight(400)));
         assert!(differs(&|g| g.ch = '”'));
-        assert!(differs(&|g| g.turned = false));
+        assert!(differs(&|g| g.marks.set_turned(false)));
         let other_face = fs
             .db()
             .faces()

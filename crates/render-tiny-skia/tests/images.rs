@@ -3,8 +3,8 @@
 
 use hayate_kumihan::cache::PaginationCache;
 use hayate_kumihan::{
-    Book, CancelToken, Chapter, DisplayItem, Engine, ErrorKind, LayoutSettings, LayoutWarningKind,
-    Limit, Page,
+    BookBuilder, CancelToken, Engine, ErrorKind, Item, LayoutSettings, LayoutWarningKind, Limit,
+    Page,
 };
 use hayate_kumihan_render_tiny_skia::{
     PixelRect, RenderOptions, Rendered, Renderer, RendererOptions,
@@ -45,15 +45,12 @@ fn lay_out(
     images: &[(&str, Vec<u8>)],
     body: &str,
 ) -> (Vec<Page>, Vec<(LayoutWarningKind, String)>) {
-    let mut book = Book::default();
+    let xhtml = format!("<html><body>{body}</body></html>");
+    let mut book = BookBuilder::new().chapter_html("OEBPS/chap1.xhtml", xhtml);
     for (name, bytes) in images {
-        book.insert_image(format!("OEBPS/{name}"), bytes.clone());
+        book = book.image(format!("OEBPS/{name}"), bytes.clone());
     }
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = book.build().unwrap();
     let mut engine = Engine::new();
     let mut settings = LayoutSettings::default();
     settings.font_family = engine
@@ -76,8 +73,7 @@ fn lay_out(
 
 fn images_of(page: &Page) -> usize {
     page.items()
-        .iter()
-        .filter(|item| matches!(item, DisplayItem::Image(_)))
+        .filter(|item| matches!(item, Item::Image(_)))
         .count()
 }
 
@@ -95,9 +91,8 @@ fn pages_hold_the_files_of_raster_images() {
     assert!(warnings.is_empty(), "{warnings:?}");
     let image = pages[0]
         .items()
-        .iter()
         .find_map(|item| match item {
-            DisplayItem::Image(img) => Some(img.image()),
+            Item::Image(img) => Some(img.image()),
             _ => None,
         })
         .unwrap();
@@ -371,13 +366,14 @@ fn a_damaged_mask_is_counted_and_the_box_is_drawn() {
 
 #[test]
 fn a_chapter_typeset_from_a_saved_pagination_warns_again() {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/bad.png".to_string(), b"not an image".to_vec());
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = "<html><body><p>a</p><img src=\"bad.png\"/></body></html>".to_string();
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .image("OEBPS/bad.png", b"not an image".to_vec())
+        .chapter_html(
+            "OEBPS/chap1.xhtml",
+            "<html><body><p>a</p><img src=\"bad.png\"/></body></html>",
+        )
+        .build()
+        .unwrap();
     let engine = Engine::new();
     let settings = LayoutSettings::default();
     let mut session = engine.session(book.clone()).unwrap();
@@ -598,7 +594,7 @@ fn lay_out_svg(svg: &str) -> (Option<hayate_kumihan::display::ImageHandle>, usiz
         .iter()
         .flat_map(|page| page.items())
         .find_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.image().clone()),
+            Item::Image(image) => Some(image.image().clone()),
             _ => None,
         });
     (image, warnings.len())
@@ -637,7 +633,7 @@ fn the_cost_of_an_svg_counts_its_text_its_shapes_and_its_dashes() {
     let cost = |body: &str| {
         let (image, warnings) = lay_out_svg(&svg_with(body));
         assert_eq!(warnings, 0, "{body:.60}");
-        image.expect("the SVG is placed").decode_cost(16, 16)
+        image.expect("the SVG is placed").decode_cost((16, 16))
     };
     // 1,000 letters: 12 KiB each, and not only the 16 bytes a byte of the file.
     let text = format!("<text y='20' font-size='4'>{}</text>", "a".repeat(1000));
@@ -899,7 +895,6 @@ fn a_mask_of_an_svg_takes_its_cost_from_the_budget() {
     let (pages, _) = lay_out(&images, &body);
     let masks = pages[0]
         .items()
-        .iter()
         .filter(|item| item.effects().mask_image.is_some())
         .count();
     assert_eq!(masks, 3);
@@ -1035,18 +1030,18 @@ fn preload_does_not_make_an_svg_of_which_nothing_is_shown() {
 
 #[test]
 fn preload_makes_the_image_a_picture_with_media_shows() {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/light.png", noise_png(1));
-    // 暗い画面の絵は壊しておく。先読みが読もうとすれば、知らせに名前が出る。
-    book.insert_image("OEBPS/dark.png", cut_png(2));
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = "<html><body><picture>\
+    let book = BookBuilder::new()
+        .image("OEBPS/light.png", noise_png(1))
+        // 暗い画面の絵は壊しておく。先読みが読もうとすれば、知らせに名前が出る。
+        .image("OEBPS/dark.png", cut_png(2))
+        .chapter_html(
+            "OEBPS/chap1.xhtml",
+            "<html><body><picture>\
         <source srcset=\"dark.png\" media=\"(prefers-color-scheme: dark)\"/>\
-        <img src=\"light.png\" alt=\"\"/></picture></body></html>"
-        .to_string();
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+        <img src=\"light.png\" alt=\"\"/></picture></body></html>",
+        )
+        .build()
+        .unwrap();
     for (scheme, failed) in [
         (hayate_kumihan::ColorScheme::Light, None),
         (hayate_kumihan::ColorScheme::Dark, Some("OEBPS/dark.png")),
@@ -1264,7 +1259,7 @@ fn drawing_one_page_of_a_spread_again_keeps_the_other() {
 
 #[test]
 fn pages_without_preloaded_images_stay_protected_only_up_to_half() {
-    let none = Page::new(10.0, 10.0);
+    let none = Page::new((10.0, 10.0));
     let mut renderer = one_at_a_time(4);
     let at = RenderOptions::new(1.0);
     assert!(renderer.plan_preload(&none, &at).unwrap().is_empty());

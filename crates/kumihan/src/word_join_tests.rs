@@ -1,6 +1,7 @@
 //! 分かち書きする文字の語と、`word-break: keep-all` の字の並びが、行の途中で切れないことのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::ChapterPart;
+use crate::book::Inner;
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::{BookSession, Engine, Hyphenation, LayoutSettings};
 
@@ -20,17 +21,18 @@ fn engine() -> Engine {
 
 /// 字 21 px、行の長さ `width` px で組んだ、全部のページ。
 fn pages(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Page> {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
         vertical,
         css: format!("p {{ text-indent: 0; margin: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let settings = LayoutSettings {
         page_width: if vertical { 400.0 } else { width + 80.0 },
         page_height: if vertical { width + 80.0 } else { 400.0 },
@@ -524,9 +526,11 @@ fn many_inline_elements_do_not_take_quadratic_time() {
 }
 
 /// 要素で分かれた語をハイフンの位置まで戻して分けるときは、行末にハイフンを描く。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn a_hyphenated_word_split_by_an_element_draws_its_hyphen() {
-    let body = "<p>consider<em>ation</em> consider<em>ation</em> consider<em>ation</em></p>";
+    let body =
+        "<p lang=\"en\">consider<em>ation</em> consider<em>ation</em> consider<em>ation</em></p>";
     let text: Vec<char> = "consideration consideration consideration"
         .chars()
         .collect();
@@ -638,16 +642,17 @@ fn keep_all_stays_across_soft_hyphens_when_hyphens_are_none() {
 
 /// 横書きの本文 1 つ分の組版。幅と設定を変えて何度も組む。
 fn session(body: &str, css: &str) -> BookSession {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html lang=\"en\"><body>{body}</body></html>"),
+            xhtml: format!("<html lang=\"en\"><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
         css: format!("p {{ text-indent: 0; margin: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     engine().session(book).unwrap()
 }
 
@@ -779,6 +784,7 @@ fn a_line_never_ends_inside_a_word_without_a_hyphen() {
     assert!(drawn > 0);
 }
 
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn a_line_in_a_column_or_a_cell_never_ends_inside_a_word_without_a_hyphen() {
     let text = "A little consideration of the international organization is necessary.";
@@ -935,6 +941,7 @@ fn justified_lines_open_no_gap_at_a_soft_hyphen_in_a_spaced_script() {
 }
 
 /// 分ける位置の前後にルビがある語でも、語の途中でハイフンなしに行が終わらず、字が消えない。
+#[cfg(feature = "hyphenation-en")]
 #[test]
 fn words_next_to_ruby_never_break_without_a_hyphen() {
     let ruby = "<ruby>語<rt>ごのよみ</rt></ruby>";
@@ -947,7 +954,7 @@ fn words_next_to_ruby_never_break_without_a_hyphen() {
         let mut lines = rows(&mut laid, Hyphenation::Auto, width as f32);
         lines
             .iter_mut()
-            .for_each(|line| line.retain(|g| !g.annotation || g.ch == '-'));
+            .for_each(|line| line.retain(|g| !g.annotation() || g.ch == '-'));
         lines.retain(|line| !line.is_empty());
         let letters: String = lines
             .iter()
@@ -976,4 +983,37 @@ fn words_next_to_ruby_never_break_without_a_hyphen() {
             );
         }
     }
+}
+
+/// タブの展開で組む字が本文より長くなっても、要素で分かれた語は、本文の同じ所で分ける。
+#[cfg(feature = "hyphenation-en")]
+#[test]
+fn an_expanded_tab_does_not_move_the_hyphenation_points() {
+    let body = |gap: &str| {
+        format!(
+            "<p lang=\"en\">aaaaaaaa{gap}incompre<em>hensibili</em>ties{gap}\
+             incompre<em>hensibili</em>ties</p>"
+        )
+    };
+    // 行末にハイフンを描いた所の、次の行の頭の本文の位置。
+    let splits = |gap: &str| -> std::collections::BTreeSet<u32> {
+        let mut out = std::collections::BTreeSet::new();
+        for width in (140..420).step_by(3) {
+            let lines = lines(
+                &body(gap),
+                "p { white-space: pre-wrap; tab-size: 4 }",
+                false,
+                width as f32,
+            );
+            for pair in lines.windows(2) {
+                if pair[0].iter().any(|g| g.ch == '-') {
+                    out.extend(pair[1].iter().map(|g| g.char_offset).min());
+                }
+            }
+        }
+        out
+    };
+    let (space, tab) = (splits(" "), splits("\t"));
+    assert!(!tab.is_empty());
+    assert_eq!(tab, space);
 }

@@ -129,18 +129,21 @@ pub(crate) fn assert_reaches_layout(book: &Book, want: HanForm) {
 /// 入口で開いた本のメタデータ（言語）が、組版で漢字の字体を選ぶところまで届く。本そのものは、
 /// 本が名指しする字体や書き方で組みが変わりうるので、同じメタデータを持つ素朴な本で確かめる。
 pub(crate) fn assert_metadata_reaches_layout(opened: &Book, want: HanForm) {
-    assert_eq!(opened.metadata.han_form(), Some(want));
+    assert_eq!(opened.han_form(), Some(want));
     let mut plain = BookParts {
         title: "題".into(),
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: "<html><body><p>漢字の本文です。</p></body></html>".into(),
+            xhtml: "<html><body><p>漢字の本文です。</p></body></html>"
+                .to_string()
+                .into(),
             linear: true,
             spine_index: 0,
             idref: None,
             semantic_types: Vec::new(),
             continued: false,
             itemref_id: None,
+            marks: Default::default(),
         }],
         ..BookParts::default()
     };
@@ -179,13 +182,15 @@ pub(crate) fn plain_book(language: Option<&str>, chapters: usize) -> Book {
                 xhtml: format!(
                     "<html><body><p>{}</p></body></html>",
                     "漢字本文".repeat(400)
-                ),
+                )
+                .into(),
                 linear: true,
                 spine_index,
                 idref: None,
                 semantic_types: Vec::new(),
                 continued: false,
                 itemref_id: None,
+                marks: Default::default(),
             })
             .collect(),
         ..BookParts::default()
@@ -257,7 +262,7 @@ mod tests {
     #[test]
     fn text_reaches_layout() {
         let book = crate::open_bytes(AOZORA.as_bytes(), Format::Aozora).unwrap();
-        assert_eq!(book.metadata.han_form(), Some(HanForm::Ja));
+        assert_eq!(book.han_form(), Some(HanForm::Ja));
         assert_reaches_layout(&book, HanForm::Ja);
     }
 
@@ -292,7 +297,7 @@ mod tests {
                 ("c.xhtml", chapter.as_bytes()),
             ]);
             let book = crate::open_bytes(&bytes, Format::Epub).unwrap();
-            assert_eq!(book.metadata.han_form(), Some(want), "{languages}");
+            assert_eq!(book.han_form(), Some(want), "{languages}");
             assert_reaches_layout(&book, want);
         }
     }
@@ -310,7 +315,7 @@ mod tests {
             ("1.png", b"\x89PNG\r\n\x1a\n"),
         ]);
         let book = crate::open_bytes(&bytes, Format::Cbz).unwrap();
-        assert_eq!(book.metadata.han_form(), Some(HanForm::Tc));
+        assert_eq!(book.han_form(), Some(HanForm::Tc));
         assert_metadata_reaches_layout(&book, HanForm::Tc);
     }
 
@@ -321,7 +326,7 @@ mod tests {
             "<FictionBook><description><title-info><book-title>題</book-title><lang>ko</lang></title-info></description><body><section><p>{HAN_TEXT}</p></section></body></FictionBook>"
         );
         let book = crate::open_bytes(fb2.as_bytes(), Format::Fb2).unwrap();
-        assert_eq!(book.metadata.han_form(), Some(HanForm::Ko));
+        assert_eq!(book.han_form(), Some(HanForm::Ko));
         assert_reaches_layout(&book, HanForm::Ko);
     }
 
@@ -337,7 +342,7 @@ mod tests {
             ("c1.xhtml", chapter.as_bytes()),
         ]);
         let book = crate::open_bytes(&bytes, Format::Webpub).unwrap();
-        assert_eq!(book.metadata.han_form(), Some(HanForm::Tc));
+        assert_eq!(book.han_form(), Some(HanForm::Tc));
         assert_reaches_layout(&book, HanForm::Tc);
     }
 
@@ -353,7 +358,7 @@ mod tests {
             crate::open_bytes(html.as_bytes(), Format::Html).unwrap(),
             crate::open_bytes(markdown.as_bytes(), Format::Markdown).unwrap(),
         ] {
-            assert_eq!(book.metadata.han_form(), None);
+            assert_eq!(book.han_form(), None);
             for os in [Os::Unix, Os::Windows, Os::Macos] {
                 // 既定の言語が無ければ、OS の言語。
                 assert_eq!(
@@ -388,15 +393,15 @@ mod tests {
         // 地域を決めない言語は飛ばし、次の言語を見る。
         book.metadata.language = Some("en".to_string());
         book.metadata.languages = vec!["en".to_string(), "ko".to_string(), "ja".to_string()];
-        assert_eq!(book.metadata.han_form(), Some(HanForm::Ko));
+        assert_eq!(book.han_form(), Some(HanForm::Ko));
         assert_reaches_layout(&book, HanForm::Ko);
         // `language` が決めるなら、`languages` は見ない。
         book.metadata.language = Some("ja".to_string());
-        assert_eq!(book.metadata.han_form(), Some(HanForm::Ja));
+        assert_eq!(book.han_form(), Some(HanForm::Ja));
         // どれも決めなければ、本の言語は無いのと同じ。
         book.metadata.language = None;
         book.metadata.languages = vec!["en".to_string(), "".to_string()];
-        assert_eq!(book.metadata.han_form(), None);
+        assert_eq!(book.han_form(), None);
     }
 
     /// 言語の無い本で、設定の既定の言語が OS の言語に勝つ。決められない既定の言語は無いのと同じで、
@@ -492,9 +497,9 @@ mod tests {
         let mut book = plain_book(None, 1);
         book.metadata.languages = (0..16).map(|_| "en".to_string()).collect();
         book.metadata.languages.push("ko".to_string());
-        assert_eq!(book.metadata.han_form(), None);
+        assert_eq!(book.han_form(), None);
         book.metadata.languages[15] = "ko".to_string();
-        assert_eq!(book.metadata.han_form(), Some(HanForm::Ko));
+        assert_eq!(book.han_form(), Some(HanForm::Ko));
         // 読まない言語は、組版にも鍵にも効かない。
         book.metadata.languages[15] = "en".to_string();
         assert_eq!(

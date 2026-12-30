@@ -1,6 +1,7 @@
 //! 配色の設定（`LayoutSettings::color_scheme`）。`@media (prefers-color-scheme)` の評価に使う。
 
-use crate::book::{Book, Chapter};
+use crate::book::Inner;
+use crate::book::{Book, ChapterPart};
 use crate::display::{DisplayItem, Page};
 use crate::{cache, ColorScheme, Engine, LayoutSettings};
 
@@ -9,16 +10,17 @@ const BOOK_CSS: &str = "body { background-color: #fff } p { color: #111111 } \
     @media (prefers-color-scheme: light) { p.l { color: #0000ff } }";
 
 fn first_page(body: &str, settings: impl FnOnce(&mut LayoutSettings)) -> Page {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
         css: BOOK_CSS.to_string(),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -133,15 +135,16 @@ fn picture_width_in(body: &str, scheme: ColorScheme) -> f32 {
             .unwrap();
         png.into_inner()
     };
-    let mut book = Book {
-        chapters: vec![Chapter {
+    let mut book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
         ..Default::default()
-    };
+    }
+    .into_test_book();
     for (name, side) in [("a.png", 10), ("b.png", 20), ("c.png", 30)] {
         book.insert_image(name, png(side));
     }
@@ -294,16 +297,17 @@ fn the_scheme_of_the_document_is_always_that_of_the_settings() {
                 "<html{style}><head>{head}</head><body><p style=\"{colour}\">あ</p></body></html>"
             );
             for (scheme, expected) in [(ColorScheme::Light, RED), (ColorScheme::Dark, BLUE)] {
-                let book = Book {
-                    chapters: vec![Chapter {
+                let book = Inner {
+                    chapters: vec![ChapterPart {
                         href: "c.xhtml".into(),
-                        xhtml: xhtml.clone(),
+                        xhtml: xhtml.clone().into(),
                         linear: true,
                         ..Default::default()
                     }],
                     css: css.clone(),
                     ..Default::default()
-                };
+                }
+                .into_test_book();
                 let mut engine = Engine::builder().system_fonts(false).build();
                 let family = engine
                     .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -405,19 +409,21 @@ fn a_style_element_for_a_dark_screen_is_read_only_in_dark() {
 
 #[test]
 fn the_image_list_takes_the_img_of_a_picture_with_media() {
-    let mut book = Book {
-        chapters: vec![Chapter {
+    let mut book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: "<html><body><picture><source srcset=\"b.svg\" media=\"screen\"/>\
                 <img src=\"a.svg\" alt=\"\"/></picture></body></html>"
+                .to_string()
                 .into(),
             linear: true,
             ..Default::default()
         }],
         ..Default::default()
-    };
+    }
+    .into_test_book();
     book.insert_image("a.svg", Vec::new());
-    let images = crate::contents::book_images(&book);
+    let images = book.chapter_images().unwrap();
     assert_eq!(images.len(), 1);
     assert_eq!(
         images[0].source,
@@ -428,17 +434,17 @@ fn the_image_list_takes_the_img_of_a_picture_with_media() {
 #[test]
 fn a_custom_property_from_a_style_attribute_is_read_without_a_sheet_that_names_it() {
     // 本のシートに配色の語が無くても、`style` 属性から継いだ値は解く。
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: "<html><body><div style=\"--c: light-dark(red, blue)\"><p>あ</p></div></body></html>"
-                .into(),
+                .to_string().into(),
             linear: true,
             ..Default::default()
         }],
         css: "p { color: var(--c) }".into(),
         ..Default::default()
-    };
+    }.into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))

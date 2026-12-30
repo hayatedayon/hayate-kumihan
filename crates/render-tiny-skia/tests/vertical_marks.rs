@@ -1,9 +1,7 @@
 //! In vertical text the dots and lines of a mark run along the column, seen
 //! in the images of the glyphs that are drawn.
 
-use hayate_kumihan::{
-    display::GlyphOrientation, Book, DisplayItem, Engine, LayoutSettings, WritingMode,
-};
+use hayate_kumihan::{display::GlyphOrientation, Book, Engine, Item, LayoutSettings, WritingMode};
 
 const SERIF: &[u8] = include_bytes!("../../kumihan/tests/fonts/HayateTestSerif.ttf");
 const DASH: &[u8] = include_bytes!("../../kumihan/tests/fonts/HayateTestDash.ttf");
@@ -57,10 +55,14 @@ fn draw(font: &[u8], paragraphs: &[String], css: &str) -> Vec<Ink> {
     let mut inks = Vec::new();
     for page in &layout.pages {
         let fonts = page.fonts().expect("the fonts of the page");
-        for item in page.items() {
-            let DisplayItem::Glyph(g) = item else {
-                continue;
-            };
+        for g in page
+            .items()
+            .filter_map(|item| match item {
+                Item::Glyphs(run) => Some(run),
+                _ => None,
+            })
+            .flat_map(|run| run.glyphs())
+        {
             let mark = g.source_char();
             if !MARKS.contains(&mark) {
                 continue;

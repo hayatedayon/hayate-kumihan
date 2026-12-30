@@ -1,9 +1,11 @@
 //! A photograph with an EXIF orientation shows turned as the orientation says,
 //! unless `image-orientation: none` asks for the pixels as they are stored.
 
+mod items;
 use hayate_kumihan::display::ImageHandle;
-use hayate_kumihan::{Book, Chapter, DisplayItem, Engine, LayoutSettings};
+use hayate_kumihan::{BookBuilder, Engine, LayoutSettings};
 use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage};
+use items::{flat, Flat};
 
 /// An 8 x 4 picture, red on the left and blue on the right, whose EXIF
 /// orientation asks for a quarter turn clockwise: it shows 4 x 8 with red on
@@ -61,13 +63,14 @@ fn webp() -> Vec<u8> {
 
 /// The handles of the images a chapter with `body` places.
 fn placed(name: &str, bytes: &[u8], body: &str) -> Vec<ImageHandle> {
-    let mut book = Book::default();
-    book.insert_image(format!("OEBPS/{name}"), bytes.to_vec());
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .image(format!("OEBPS/{name}"), bytes.to_vec())
+        .chapter_html(
+            "OEBPS/chap1.xhtml",
+            format!("<html><body>{body}</body></html>"),
+        )
+        .build()
+        .unwrap();
     let pages = Engine::new()
         .session(book)
         .unwrap()
@@ -76,9 +79,9 @@ fn placed(name: &str, bytes: &[u8], body: &str) -> Vec<ImageHandle> {
         .pages;
     pages
         .iter()
-        .flat_map(|page| page.items())
+        .flat_map(flat)
         .filter_map(|item| match item {
-            DisplayItem::Image(img) => Some(img.image().clone()),
+            Flat::Image(img) => Some(img.image().clone()),
             _ => None,
         })
         .collect()
@@ -89,7 +92,7 @@ fn shape(image: &ImageHandle) -> (u32, u32, bool, bool) {
     let pixels = image.decode().unwrap();
     let red = |row: u32| {
         let at = (row * pixels.width() * 4) as usize;
-        pixels.rgba()[at] > 200 && pixels.rgba()[at + 2] < 80
+        pixels.to_rgba()[at] > 200 && pixels.to_rgba()[at + 2] < 80
     };
     assert_eq!(
         (image.width(), image.height()),
@@ -144,8 +147,10 @@ fn a_background_is_turned_the_same_way() {
 
 #[test]
 fn the_size_of_an_image_of_a_book_is_the_size_it_shows() {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/a.jpg".to_string(), jpeg());
+    let book = BookBuilder::new()
+        .image("OEBPS/a.jpg", jpeg())
+        .build()
+        .unwrap();
     let info = book.image_info("OEBPS/a.jpg").unwrap();
     assert_eq!((info.width, info.height), (Some(4), Some(8)));
 }

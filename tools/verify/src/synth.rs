@@ -6,7 +6,9 @@
 //! 本ごとに「書字方向」と「組み方」（ページ割り・スクロール・固定レイアウト）が決まっていて、
 //! 基準の 1 ファイルが 1 つの組に当たる。
 
+use hayate_kumihan::Format;
 use hayate_kumihan::WritingMode;
+use hayate_kumihan::{LayoutSettings, LinePitchMode};
 
 use crate::{png, stored_zip, synthetic_fixed_epub, synthetic_fixed_files, LayoutKind};
 
@@ -24,8 +26,33 @@ pub(crate) struct Case {
     pub page: Option<PageSize>,
     pub epub: Vec<u8>,
     pub kind: LayoutKind,
+    /// 本の形式。
+    pub format: Format,
+    /// 行の送りの設定。
+    pub pitch: Pitch,
     /// 書字方向。`None` なら本の CSS に任せる。
     pub mode: Option<WritingMode>,
+}
+
+/// 行の送りの設定。`line-height` を読むのは `Book` と `Base` だけ。
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Pitch {
+    /// 基準の設定の送りで全部の行を組む。
+    Fixed,
+    /// 送りを指定せず、本に従う。
+    Book,
+    /// 基準の設定の送りを `body` の行の高さに置き換える。
+    Base,
+}
+
+impl Pitch {
+    pub(crate) fn apply(self, settings: &mut LayoutSettings) {
+        match self {
+            Pitch::Fixed => {}
+            Pitch::Book => settings.line_pitch = None,
+            Pitch::Base => settings.line_pitch_mode = LinePitchMode::Base,
+        }
+    }
 }
 
 /// 小さいページの大きさ。箱の組の本は短い文で何度もページが変わるように、小さく組む。
@@ -456,6 +483,14 @@ fn adjacent_tables() -> Book {
     )
 }
 
+/// 段落・見出し・引用・一覧の入ったセル。`colspan`・`rowspan` と空のセルを含む。
+fn cell_blocks() -> Book {
+    boxed(
+        "p{margin:0}h3{margin:0}blockquote{margin:0}table{border-collapse:collapse}td,th{border:1px solid #333;padding:2px}",
+        "<table><tr><th><h3>表の題</h3></th><th colspan=\"2\"><p>段落の一</p><p>段落の二</p></th></tr><tr><td rowspan=\"2\"><div>項目一</div></td><td><ol start=\"3\"><li>一号の項</li><li>二号の項<ul><li>中の項</li></ul></li></ol></td><td>三<div>四</div>五</td></tr><tr><td><blockquote>引用の一。</blockquote></td><td><div></div></td></tr></table><p>後の段落です。</p>",
+    )
+}
+
 /// 段落を持つリストの項目と、緩いリスト。
 fn loose_list() -> Book {
     boxed(
@@ -576,6 +611,58 @@ fn border_styles() -> Book {
     )
 }
 
+/// 箱ごとの効果（`opacity`・`filter`・`clip-path`・`mask`・`mix-blend-mode`・`transform`）を、子のある箱と
+/// 葉の箱と画像に掛ける。まとまりで描く組み方に変えるときに、動く所を見る。
+fn box_effects() -> Book {
+    boxed_with_images(
+        "p{margin:0}div{margin:2px 0}.o{opacity:.5}.g{filter:grayscale(1)}.c{clip-path:circle(40%);background:#9cf}.m{-webkit-mask-image:linear-gradient(to right,#000,transparent);mask-image:linear-gradient(to right,#000,transparent)}.b{background:#fc9}.x{mix-blend-mode:multiply;background:#9fc}.t{transform:translate(8px,2px);opacity:.5;background:#eef}.r{overflow:hidden;border-radius:10px;border:1px solid #333}.d{border:2px solid #369;background:#eef}.z{position:relative;z-index:2;background:#fee}img{width:24px}",
+        "<p class=\"o\">字だけのあわい段落。</p><p><img class=\"o\" src=\"img/a.png\" alt=\"図\"/></p><div class=\"o\"><p>あわい箱の字。</p><p><img src=\"img/b.png\" alt=\"図\"/></p></div><div class=\"o d\"><p>わくと地のあるあわい箱。</p></div><div class=\"o\"><p class=\"o\">あわい箱の中のあわい段落。</p></div><div class=\"g\"><p>はいいろにする箱の字。</p><p><img src=\"img/a.png\" alt=\"図\"/></p></div><p class=\"c\">まるくきる段落の字の列。</p><p class=\"m\">あわくなる段落の字の列。</p><div class=\"b\"><div class=\"x\"><p>地の上の重ねの字。</p></div></div><p class=\"t\">ずらしてあわい箱。</p><div class=\"o\"><p>ページの先まで続くあわい箱。吾輩は猫である。名前はまだ知らぬ。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。横に長い路を、一人で歩いて行く。</p></div><div class=\"r\"><p><img src=\"img/b.png\" alt=\"図\"/></p></div><div class=\"o\"><p class=\"z\">あわい箱の中の手前の字。</p></div>",
+    )
+}
+
+/// `display: table`・`table-row`・`table-cell`・`table-caption`・`inline-table` の `div`。今はタグが
+/// `table` の要素だけを表にする。
+fn display_table() -> Book {
+    boxed(
+        "p{margin:0}div{margin:2px 0}.t{display:table}.i{display:inline-table}.r{display:table-row}.c{display:table-cell;border:1px solid #333;padding:2px}.h{display:table-caption}",
+        "<div class=\"t\"><div class=\"h\">表の題</div><div class=\"r\"><div class=\"c\">左の列</div><div class=\"c\">右の列</div></div><div class=\"r\"><div class=\"c\">下の左</div><div class=\"c\">下の右</div></div></div><div class=\"t\"><div class=\"c\">行のない列一</div><div class=\"c\">行のない列二</div></div><p>前の字<span class=\"i\"><span class=\"c\">内の列</span></span>後の字。</p>",
+    )
+}
+
+/// ラッパーの `break-inside`・`break-before`・`break-after` の `avoid`。今は段落の指定だけが効く。
+fn avoid_wrapper() -> Book {
+    boxed(
+        "p{margin:0}.i{break-inside:avoid;border:1px solid #333}.a{break-after:avoid}.b{break-before:avoid}",
+        "<p>吾輩は猫である。名前はまだ知らぬ。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。</p><p>横に長い路を歩く。</p><div class=\"i\"><p>割らない箱の一。窓から海と船が見える。</p><p>割らない箱の二。新しい本を開いた。</p></div><p>横に長い路を、一人で歩いて行く。吾輩は猫である。</p><div class=\"a\"><p>後ろと離さない箱。</p></div><p>後ろの段落。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。</p><div class=\"b\"><p>前と離さない箱。</p></div><p>後の段落。</p>",
+    )
+}
+
+/// `content-visibility: hidden`・`visibility: hidden`／`collapse`・`display: none` の中身と、その後の文。
+fn hidden_boxes() -> Book {
+    boxed(
+        "p{margin:0}div{margin:2px 0}table{border-collapse:collapse}td{border:1px solid #333;padding:2px}.c{content-visibility:hidden;border:1px solid #333}.h{visibility:hidden}.k{visibility:collapse}.n{display:none}",
+        "<p>前の文。</p><div class=\"c\"><p>隠す中身の字。</p></div><p class=\"c\">段落の隠す中身。</p><div class=\"h\"><p>見えないが場ところを取る。</p></div><div class=\"k\"><p>たたむ箱の字。</p></div><table><tr><td>一行目</td></tr><tr class=\"k\"><td>たたむ行</td></tr><tr><td>三行目</td></tr></table><div class=\"n\"><p>出さない字。</p></div><p>後の文。</p>",
+    )
+}
+
+/// 本文に直接書いた `svg`（行の中・塊）。置き場と代わりの文を見る。
+fn written_svg() -> Book {
+    let svg = |attrs: &str, content: &str| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" width=\"1em\" height=\"1em\"{attrs}>{content}<circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>"
+        )
+    };
+    boxed(
+        "p{margin:0}",
+        &format!(
+            "<p>行の中の{}絵と{}絵。</p><div>{}</div><p>後の文。</p>",
+            svg(" aria-label=\"図\"", ""),
+            svg("", "<title>絵</title>"),
+            svg("", ""),
+        ),
+    )
+}
+
 /// 箱の組の本の一覧。
 fn box_books() -> Vec<(&'static str, Book)> {
     vec![
@@ -602,13 +689,107 @@ fn box_books() -> Vec<(&'static str, Book)> {
         ("table-wrap-1", table_wrap()),
         ("contents-1", contents_box()),
         ("cell-valign-1", cell_valign()),
+        ("cell-blocks-1", cell_blocks()),
         ("overflow-1", overflow_box()),
         ("inline-block-1", inline_block()),
         ("column-break-1", column_break()),
         ("background-layers-1", background_layers()),
         ("border-style-1", border_styles()),
         ("math-1", math_box()),
+        ("effects-1", box_effects()),
+        ("display-table-1", display_table()),
+        ("avoid-wrap-1", avoid_wrapper()),
+        ("hidden-1", hidden_boxes()),
+        ("svg-1", written_svg()),
     ]
+}
+
+/// `line-height` を書かない本。
+fn lh_none() -> Book {
+    boxed(
+        "p{margin:0}h2{margin:0;font-size:1.5em}.b{font-size:2em}td{border:1px solid #333}",
+        "<h2>本のままの見出し</h2><p>朝の光で<span class=\"b\">大きい字</span>を見ていた。<ruby>車<rt>くるま</rt></ruby>は海から来た。</p><p style=\"-webkit-text-emphasis:dot\">港の船の音が町に寄る。</p><table><tr><td>朝</td><td>光と音</td></tr></table><p>新しい本を開いて、ゆっくり読んだ。横に長い路を、一人で歩いて行く。窓から海が見える朝であった。</p>",
+    )
+}
+
+/// `body` の指定、切り上げの止まる見出し、大きさの混ざる行、長さと数の指定、`sup`。
+fn lh_body(body: &str) -> Book {
+    let css = format!(
+        "body{{line-height:{body}}}p{{margin:0}}h1,h2,h3{{margin:0}}.b{{font-size:2em}}.px{{line-height:24px}}.n{{line-height:1.1}}sup{{line-height:0}}"
+    );
+    boxed(
+        &css,
+        "<h1>大見出し</h1><h2>中見出し</h2><h3>小見出し</h3><p>地の文に<big>大きな字</big>と<span class=\"b\">二倍の字</span>を入れる。</p><p class=\"px\">長さで書いた段落。<span class=\"b\">大きい字</span>の後も続く。</p><p class=\"n\">数で書いた段落。<span class=\"b\">大きい字</span>の後も続く。</p><p>注の号<sup>1</sup>のある段落。風は海から来て、港の船の音がゆっくりと町に寄る。新しい本を開いて、ゆっくり読んだ。</p><p>横に長い路を、一人で歩いて行く。窓から海が見える朝であった。</p>",
+    )
+}
+
+/// 詰めた段落の、左右のルビと両側の圏点。ページの頭と終わりに来る。
+fn lh_ruby() -> Book {
+    boxed(
+        "p{margin:0;line-height:1.2}.l ruby{ruby-position:under}.e{-webkit-text-emphasis:dot}.u{-webkit-text-emphasis:dot;text-emphasis-position:under}",
+        "<p><ruby>朝<rt>あさ</rt></ruby>の<ruby>光<rt>ひかり</rt></ruby>が差し込み、本の上の紙を白く見せていた。</p><p class=\"l\"><ruby>車<rt>くるま</rt></ruby>は<ruby>海<rt>うみ</rt></ruby>から来て、港の船の音がゆっくりと町に寄る。</p><p><span class=\"e\">上の点</span>と<span class=\"u\">下の点</span>を置く段落。新しい本を開いて、ゆっくり読んだ。</p><p>横に長い路を、一人で歩いて行く。<ruby>窓<rt>まど</rt></ruby>から海が見える朝であった。名前はまだ知らぬ。</p><p><ruby>船<rt>ふね</rt></ruby>が出る。<span class=\"u\">下の点</span>がページの終わりに来る。</p>",
+    )
+}
+
+/// 段組みの中の、高さの違う段落。ページをまたぐ長さにする。
+fn lh_columns() -> Book {
+    let pair = "<p class=\"a\">詰めた段落。吾輩は猫である。名前はまだ知らぬ。窓から海と船が見える朝であった。</p><p class=\"c\">空きのある段落。新しい本を開いて、ゆっくり読んだ。</p>";
+    boxed(
+        "p{margin:0}.m{column-count:2;column-gap:12px}.a{line-height:1}.c{line-height:3}",
+        &format!(
+            "<div class=\"m\">{}</div><p>段の後の段落。</p>",
+            pair.repeat(4)
+        ),
+    )
+}
+
+/// 字より低い行の下線・縁取り・行内の式。
+fn lh_tight() -> Book {
+    boxed(
+        "p{margin:0;line-height:0.5}.u{text-decoration:underline}.s{-webkit-text-stroke:1px #c00}",
+        "<p><span class=\"u\">下線のある詰めた行。吾輩は猫である。</span></p><p class=\"s\">線のある詰めた行。名前はまだ知らぬ。</p><p>式<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>のある行。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。</p>",
+    )
+}
+
+/// 青空文庫の本文。注記の行内の `line-height: 0` を通る。
+fn lh_aozora() -> Book {
+    let text = "自作の本\n自作の著者\n\n朝の光《ひかり》が差し込み、本の上の紙を白く見せていた。\n［＃「大きな字」は２段階大きな文字］大きな字の行と、［＃「小さな字」は１段階小さな文字］小さな字の行。\n風は海から来て、港の船の音がゆっくりと町に寄る。\n新しい本を開いて、ゆっくり読んだ。\n";
+    Book {
+        epub: text.as_bytes().to_vec(),
+        // 注記はページに出ないので、字体に要る字に数えない。
+        text: "自作の本自作の著者朝の光ひかりが差し込み、本の上の紙を白く見せていた。大きな字の行と、小さな字の行。風は海から来て、港の船の音がゆっくりと町に寄る。新しい本を開いて、ゆっくり読んだ。".to_string(),
+    }
+}
+
+/// `line_pitch` を指定しない設定と `Base` で組む本。
+fn line_height_cases() -> Vec<Case> {
+    let (h, v) = (Some(WritingMode::Horizontal), Some(WritingMode::Vertical));
+    let case = |name: &str, book: Book, pitch, mode| Case {
+        name: name.into(),
+        set: "line-height",
+        page: Some(BOX_PAGE),
+        epub: book.epub,
+        kind: LayoutKind::Pages,
+        format: Format::Epub,
+        pitch,
+        mode,
+    };
+    let mut list = vec![
+        case("h-lh-none", lh_none(), Pitch::Book, h),
+        case("v-lh-none", lh_none(), Pitch::Book, v),
+        case("h-lh-body", lh_body("1.6"), Pitch::Book, h),
+        case("v-lh-ruby", lh_ruby(), Pitch::Book, v),
+        case("h-lh-columns", lh_columns(), Pitch::Book, h),
+        case("h-lh-base", lh_body("3"), Pitch::Base, h),
+        case("h-lh-base-zero", lh_body("0"), Pitch::Base, h),
+        case("v-lh-base", lh_ruby(), Pitch::Base, v),
+        case("h-lh-tight", lh_tight(), Pitch::Book, h),
+    ];
+    list.push(Case {
+        format: Format::Aozora,
+        ..case("h-lh-aozora", lh_aozora(), Pitch::Book, h)
+    });
+    list
 }
 
 /// 基準に使う本の一覧（名前順ではなく、足した順）。
@@ -619,6 +800,8 @@ pub(crate) fn cases() -> Vec<Case> {
         page: None,
         epub: book.epub,
         kind,
+        format: Format::Epub,
+        pitch: Pitch::Fixed,
         mode,
     };
     let v = Some(WritingMode::Vertical);
@@ -639,6 +822,8 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "fixed-layout".into(),
             epub: synthetic_fixed_epub(),
             kind: LayoutKind::Fixed,
+            format: Format::Epub,
+            pitch: Pitch::Fixed,
             mode: h,
         },
         Case {
@@ -647,6 +832,8 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "scroll-flow".into(),
             epub: scroll_book(5).epub,
             kind: LayoutKind::Flow,
+            format: Format::Epub,
+            pitch: Pitch::Fixed,
             mode: h,
         },
         Case {
@@ -655,6 +842,8 @@ pub(crate) fn cases() -> Vec<Case> {
             name: "scroll-stacked".into(),
             epub: scroll_book(5).epub,
             kind: LayoutKind::Stacked,
+            format: Format::Epub,
+            pitch: Pitch::Fixed,
             mode: v,
         },
     ];
@@ -666,10 +855,13 @@ pub(crate) fn cases() -> Vec<Case> {
                 page: Some(BOX_PAGE),
                 epub: book.epub.clone(),
                 kind: LayoutKind::Pages,
+                format: Format::Epub,
+                pitch: Pitch::Fixed,
                 mode,
             });
         }
     }
+    list.extend(line_height_cases());
     list
 }
 
@@ -685,6 +877,12 @@ pub(crate) fn used_chars() -> std::collections::BTreeSet<char> {
         bidi(),
         long_horizontal(),
         monospace_mix(),
+        lh_none(),
+        lh_body("1.6"),
+        lh_ruby(),
+        lh_columns(),
+        lh_tight(),
+        lh_aozora(),
     ];
     for book in &books {
         set.extend(book.text.chars());

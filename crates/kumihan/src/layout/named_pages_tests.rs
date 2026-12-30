@@ -1,21 +1,23 @@
 //! 名前付きの `@page` と `:first`・`:left`・`:right`。
 
-use crate::book::{Book, Chapter, PageProgressionDirection};
+use crate::book::Inner;
+use crate::book::{Book, ChapterPart, PageProgressionDirection};
 use crate::display::{DisplayItem, Page, Rect};
 use crate::{BookPosition, CharOffset, Engine, LayoutSettings, PageSide, ScrollMode, WritingMode};
 
 /// 600×900 のページ、余白の指定なし（本に `@page` が無ければ 45）、字は 21px。
 fn book_and_engine(css: &str, body: &str) -> (Book, Engine, LayoutSettings) {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
         css: format!("p {{ margin: 0; text-indent: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_test_book();
     let mut engine = Engine::builder().system_fonts(false).build();
     let family = engine
         .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
@@ -329,17 +331,20 @@ fn a_scroll_and_a_fixed_layout_text_page_get_no_blank_page() {
         href: "c.xhtml".to_string(),
         idref: None,
         linear: true,
+        reflowable: false,
+        stretched: Default::default(),
         width: Some(600),
         height: Some(900),
         image: None,
         page_spread: None,
+        text_map: None,
+        has_more_than_image: false,
     }];
     settings.first_page_side = Some(PageSide::Left);
     let page = engine
         .session(book)
         .unwrap()
-        .fixed_layout_single_page_typeset(0, 600.0, 900.0, &settings)
-        .unwrap()
+        .fixed_layout_single_page_typeset(0, crate::Size::new(600.0, 900.0), &settings)
         .unwrap()
         .page;
     assert_eq!(glyph_count(&page), 5);
@@ -429,4 +434,48 @@ fn a_blank_page_at_the_start_is_skipped_by_position_and_blank_pages_do_not_pile_
     );
     assert!(pages.len() <= 3, "{}", pages.len());
     assert_eq!(glyph_count(pages.last().unwrap()), 1);
+}
+
+/// 100 行の表。1 行は 1 字の行。
+fn long_table() -> String {
+    format!("<table>{}</table>", "<tr><td>あ</td></tr>".repeat(100))
+}
+
+#[test]
+fn a_table_that_goes_over_pages_fits_each_page() {
+    let pages = laid(
+        "@page :left { margin-bottom: 500px }",
+        &long_table(),
+        Some(PageSide::Right),
+    );
+    assert!(pages.len() > 2, "{}", pages.len());
+    assert_ne!(rects(&pages)[0], rects(&pages)[1]);
+    assert_inside(&pages);
+}
+
+#[test]
+fn a_table_stops_at_the_page_and_item_limits() {
+    let body = format!("{}<p>ん</p>", long_table());
+    let lay = |builder: crate::EngineBuilder| {
+        let (book, _, mut settings) = book_and_engine("", &body);
+        let mut engine = builder.build();
+        settings.font_family = engine
+            .load_user_font_bytes(include_bytes!("../../tests/fonts/HayateTestSerif.ttf"))
+            .unwrap()
+            .families[0]
+            .clone();
+        pages(book, &engine, &settings)
+    };
+    let full = lay(Engine::builder().system_fonts(false)).len();
+    for builder in [
+        Engine::builder().system_fonts(false).max_pages(2),
+        Engine::builder().system_fonts(false).max_display_items(30),
+    ] {
+        let cut = lay(builder);
+        assert!(cut.len() <= 2 && cut.len() < full, "{} {full}", cut.len());
+        assert!(!cut
+            .iter()
+            .flat_map(|p| &p.items)
+            .any(|i| matches!(i, DisplayItem::Glyph(g) if g.ch == 'ん')));
+    }
 }

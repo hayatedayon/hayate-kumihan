@@ -1,7 +1,7 @@
 //! A window has the same pixels as that part of the whole page.
 
 use hayate_kumihan::{
-    Book, Chapter, Color, Engine, ErrorKind, LayoutSettings, Page, Rect, RectPlacement,
+    BookBuilder, Color, Engine, ErrorKind, Item, Items, LayoutSettings, Page, Rect, RectPlacement,
 };
 use hayate_kumihan_render_tiny_skia::{PixelRect, RenderOptions, Rendered, Renderer};
 
@@ -207,15 +207,12 @@ fn block(random: &mut Random, depth: u32) -> String {
 fn pages(seed: u64) -> (Engine, Vec<Page>) {
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let body: String = (0..12).map(|_| block(&mut random, 0)).collect();
-    let mut book = Book::default();
+    let xhtml = format!("<html><body>{body}</body></html>");
+    let mut book = BookBuilder::new().chapter_html("OEBPS/chap1.xhtml", xhtml);
     for i in 0..3 {
-        book.insert_image(format!("OEBPS/p{i}.png"), image_png(&mut random));
+        book = book.image(format!("OEBPS/p{i}.png"), image_png(&mut random));
     }
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = book.build().unwrap();
     let (engine, mut settings) = engine_and_settings();
     settings.page_width = 360.0;
     settings.page_height = 520.0;
@@ -303,7 +300,6 @@ fn a_window_of_a_decorated_page_is_that_part_of_the_page() {
         for (n, page) in pages.iter().enumerate() {
             backdrops += page
                 .items()
-                .iter()
                 .filter(|item| !item.effects().backdrop_filter.is_empty())
                 .count();
             let scale = [1.0, 1.7, 0.6, 2.0][random.below(4) as usize];
@@ -362,12 +358,10 @@ fn a_small_window_of_far_reaching_effects_is_that_part_of_the_page() {
         )
     })
     .collect();
-    let mut chapter = Chapter::default();
-    chapter.href = "chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{boxes}</body></html>");
-    chapter.linear = true;
-    let mut book = Book::default();
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{boxes}</body></html>"))
+        .build()
+        .unwrap();
     let (engine, mut settings) = engine_and_settings();
     settings.page_width = 360.0;
     settings.page_height = 520.0;
@@ -405,9 +399,6 @@ fn a_small_window_of_far_reaching_effects_is_that_part_of_the_page() {
 #[test]
 fn a_page_longer_than_a_pixmap_is_drawn_in_windows() {
     let scroll = |paragraphs: usize| {
-        let mut chapter = Chapter::default();
-        chapter.href = "chap1.xhtml".to_string();
-        chapter.linear = true;
         let body: String = (0..paragraphs)
             .map(|i| match i % 5 {
                 0 => {
@@ -419,9 +410,10 @@ fn a_page_longer_than_a_pixmap_is_drawn_in_windows() {
                 _ => "<p>本の字の行。</p>",
             })
             .collect();
-        chapter.xhtml = format!("<html><body>{body}</body></html>");
-        let mut book = Book::default();
-        book.chapters = vec![chapter];
+        let book = BookBuilder::new()
+            .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+            .build()
+            .unwrap();
         let (engine, mut settings) = engine_and_settings();
         settings.page_width = 300.0;
         settings.page_height = 600.0;
@@ -476,7 +468,7 @@ fn a_page_longer_than_a_pixmap_is_drawn_in_windows() {
 #[test]
 fn sizes_that_cannot_be_drawn_are_errors() {
     let mut renderer = Renderer::new();
-    let page = Page::new(100.0, 100.0);
+    let page = Page::new((100.0, 100.0));
     let kind = |renderer: &mut Renderer, page: &Page, options: RenderOptions| {
         renderer
             .render(page, &options)
@@ -517,7 +509,7 @@ fn sizes_that_cannot_be_drawn_are_errors() {
     assert_eq!(
         kind(
             &mut renderer,
-            &Page::new(f32::NAN, 10.0),
+            &Page::new((f32::NAN, 10.0)),
             RenderOptions::new(1.0)
         ),
         Err(ErrorKind::InvalidInput)
@@ -526,7 +518,7 @@ fn sizes_that_cannot_be_drawn_are_errors() {
         assert_eq!(
             kind(
                 &mut renderer,
-                &Page::new(side, 10.0),
+                &Page::new((side, 10.0)),
                 RenderOptions::new(1.0)
             ),
             Err(ErrorKind::LimitExceeded),
@@ -534,7 +526,7 @@ fn sizes_that_cannot_be_drawn_are_errors() {
         );
     }
     // Items with sizes that are not numbers, or past any page.
-    let mut odd = Page::new(100.0, 100.0);
+    let mut odd = Page::new((100.0, 100.0));
     for v in [
         f32::NAN,
         f32::INFINITY,
@@ -594,7 +586,21 @@ fn a_page_is_drawn_after_its_engine_is_dropped() {
     assert!(after.report().is_clean());
     assert_eq!(after.report().items_skipped(), 0);
     assert_eq!(before.into_pixmap(), after.into_pixmap());
-    assert!(Page::new(10.0, 10.0).fonts().is_none());
+    assert!(Page::new((10.0, 10.0)).fonts().is_none());
+}
+
+/// Every glyph, rectangle and image of `items`, one at a time, as its debug
+/// form and its paint bounds.
+fn one_by_one(items: Items<'_>) -> impl Iterator<Item = (String, Rect)> + '_ {
+    items.flat_map(|item| match item {
+        Item::Glyphs(run) => run
+            .glyphs()
+            .map(|glyph| (format!("{glyph:?}"), glyph.paint_bounds()))
+            .collect(),
+        Item::Rect(rect) => vec![(format!("{rect:?}"), item.paint_bounds())],
+        Item::Image(image) => vec![(format!("{image:?}"), item.paint_bounds())],
+        _ => Vec::new(),
+    })
 }
 
 /// `items_in` gives the items whose paint bounds meet the rectangle.
@@ -613,12 +619,12 @@ fn items_in_is_the_items_whose_paint_bounds_meet() {
             random.px(1.0, 120.0),
             random.px(1.0, 120.0),
         );
-        let found: Vec<_> = page.items_in(rect).map(std::ptr::from_ref).collect();
-        let expected: Vec<_> = page
-            .items()
-            .iter()
-            .filter(|item| meets(item.paint_bounds(), rect))
-            .map(std::ptr::from_ref)
+        let found: Vec<_> = one_by_one(page.items_in(rect))
+            .map(|(item, _)| item)
+            .collect();
+        let expected: Vec<_> = one_by_one(page.items())
+            .filter(|(_, bounds)| meets(*bounds, rect))
+            .map(|(item, _)| item)
             .collect();
         assert_eq!(found, expected);
     }
@@ -634,7 +640,7 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
     for seed in 0..BOOKS.min(12) {
         let (_engine, pages) = pages(seed);
         let page = &pages[0];
-        let count = page.items().len();
+        let count = one_by_one(page.items()).count();
         for index in (0..count).step_by(1 + count / 60) {
             let mut alone = page.clone();
             let mut at = 0;
@@ -645,7 +651,8 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
             alone.set_background(Some(Color::TRANSPARENT));
             for scale in [1.0f32, 2.0] {
                 let drawn = renderer.render(&alone, &RenderOptions::new(scale)).unwrap();
-                let bounds = alone.items()[0].paint_bounds();
+                let only = alone.items().next().expect("one item");
+                let bounds = only.paint_bounds();
                 let width = drawn.pixmap().width();
                 for (i, pixel) in drawn.pixmap().pixels().iter().enumerate() {
                     if pixel.alpha() == 0 {
@@ -658,7 +665,7 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
                             && (y + 1.0) / scale > bounds.y
                             && y / scale < bounds.y + bounds.height,
                         "seed {seed} item {index} at {scale}: ({x}, {y}) is outside {bounds:?}: {:?}",
-                        alone.items()[0]
+                        only.bounds()
                     );
                 }
                 checked += 1;
@@ -671,12 +678,10 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
 /// One chapter of horizontal text on a narrow page, laid out as pages or,
 /// with `flow`, as one long page.
 fn boxes_page(body: &str, flow: bool) -> Page {
-    let mut chapter = Chapter::default();
-    chapter.href = "chap1.xhtml".to_string();
-    chapter.linear = true;
-    chapter.xhtml = format!("<html><body>{body}</body></html>");
-    let mut book = Book::default();
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+        .build()
+        .unwrap();
     let (engine, mut settings) = engine_and_settings();
     settings.page_width = 300.0;
     settings.page_height = 600.0;
@@ -747,6 +752,86 @@ fn a_window_of_transformed_and_clipped_boxes_is_that_part_of_the_page() {
     ]);
     let page = boxes_page(&body, false);
     small_windows_agree(&page, "transforms", 0..300);
+}
+
+/// Glyphs far from a window are passed over; the ones whose ink or stroke
+/// reaches into it are not.
+#[test]
+fn a_window_of_large_text_with_wide_lines_is_that_part_of_the_page() {
+    let body = "<p style=\"font-size:48px;-webkit-text-stroke:12px red\">永Agy永Agy永Agy</p>\
+                <p style=\"font-size:12px\">本の字の行。Agy本の字の行。</p>";
+    let page = boxes_page(body, false);
+    small_windows_agree(&page, "wide lines", 0..300);
+}
+
+/// Draw a page of the test font whose glyphs go far past their cells, and
+/// compare every strip of it, two pixels wide or high, with the whole page.
+fn far_ends_agree(writing: hayate_kumihan::WritingMode, css: &str, text: &str, name: &str) {
+    let mut engine = Engine::new();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestReach.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    settings.page_width = 600.0;
+    settings.page_height = 1000.0;
+    settings.writing_mode = Some(writing);
+    // Lines of text before, so that there is room on every side of the last
+    // one: the far ends go up, down, right and left of it.
+    let room = "あ<br/>".repeat(10);
+    let body = format!(
+        "<div style=\"margin:0 150px\">\
+         <p style=\"margin:0;text-indent:0;font-size:12px\">{room}</p>\
+         <p style=\"margin:0;text-indent:0;font-size:12px;{css}\">{text}</p></div>"
+    );
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", format!("<html><body>{body}</body></html>"))
+        .build()
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    let page = session.layout(&settings).unwrap().pages.remove(0);
+
+    let mut renderer = Renderer::new();
+    for scale in [0.5f32, 1.0, 2.0] {
+        let whole = renderer.render(&page, &RenderOptions::new(scale)).unwrap();
+        assert!(whole.report().is_clean(), "{name}: {:?}", whole.report());
+        let (width, height) = (whole.pixmap().width(), whole.pixmap().height());
+        let windows: Vec<PixelRect> = (0..width / 2)
+            .map(|x| PixelRect::new(x * 2, 0, 2, height))
+            .chain((0..height / 2).map(|y| PixelRect::new(0, y * 2, width, 2)))
+            .collect();
+        let compared = compare(&mut renderer, &page, scale, &windows, &whole, name);
+        assert_eq!(compared, windows.len(), "{name}");
+    }
+}
+
+/// A window holding only the far end of a glyph draws it, since the reach is
+/// read from the box the font states: upright, slanted, lined, moved by
+/// shaping, and turned in vertical text.
+#[test]
+fn a_window_holding_the_far_end_of_a_glyph_draws_it() {
+    use hayate_kumihan::WritingMode::{Horizontal, Vertical};
+    const ALL: &str = "ああ\u{222b}あ\u{222e}あ\u{2231}ああ";
+    far_ends_agree(Horizontal, "", ALL, "upright");
+    far_ends_agree(
+        Horizontal,
+        "font-style:italic",
+        "ああ\u{222e}ああ",
+        "slanted",
+    );
+    far_ends_agree(
+        Horizontal,
+        "-webkit-text-stroke:6em red",
+        "ああ\u{222b}ああ",
+        "lined",
+    );
+    for orientation in ["mixed", "upright", "sideways"] {
+        let css = format!("text-orientation:{orientation}");
+        far_ends_agree(Vertical, &css, ALL, orientation);
+    }
 }
 
 #[test]
@@ -834,12 +919,10 @@ fn overlapping_windows_of_a_page_longer_than_a_pixmap_agree() {
 #[test]
 fn what_is_left_out_is_counted() {
     let page = |xhtml: &str, font_size: f32| {
-        let mut book = Book::default();
-        let mut chapter = Chapter::default();
-        chapter.href = "chap1.xhtml".to_string();
-        chapter.linear = true;
-        chapter.xhtml = format!("<html><body>{xhtml}</body></html>");
-        book.chapters = vec![chapter];
+        let book = BookBuilder::new()
+            .chapter_html("chap1.xhtml", format!("<html><body>{xhtml}</body></html>"))
+            .build()
+            .unwrap();
         let (engine, mut settings) = engine_and_settings();
         settings.font_size = font_size;
         engine

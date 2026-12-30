@@ -245,73 +245,42 @@ fn every_declaration_changes_the_page() {
     assert_eq!(idle, Vec::<String>::new());
 }
 
-/// 組の数やページ数は同じで、置いた物の場所が違う。
-fn moved_items(d: &Difference) -> bool {
-    d.kind == Kind::Pages && d.detail.contains("項目 が違う")
-}
-
 #[test]
 fn a_shorthand_and_its_longhands_lay_out_alike() {
-    let known = [Known {
-        transform: "css-shorthand",
-        books: &["h/padding-4", "h/padding-1", "v/padding-4", "v/padding-1"],
-        matches: moved_items,
-        reason: "padding の短い書き方は、左の辺が行の頭の字下げにも足される",
-    }];
     let mut all = pairs("", Target::Paragraph, SHORTHAND, "h/");
     all.extend(pairs(VERTICAL_RL, Target::Paragraph, SHORTHAND, "v/"));
     assert_eq!(
-        check_pairs("css-shorthand", &all, Compare::Exact, &known),
+        check_pairs("css-shorthand", &all, Compare::Exact, &[]),
         Ok(())
     );
 }
 
 #[test]
 fn a_logical_side_and_the_physical_side_lay_out_alike() {
-    let known = [
-        Known {
-            transform: "css-logical",
-            books: &["h-margin-inline-start", "v-margin-inline-start"],
-            matches: moved_items,
-            reason: "行の方向の margin は、論理の書き方だけが字下げとして効く",
-        },
-        Known {
-            transform: "css-logical",
-            books: &[
-                "v-padding-block-start",
-                "v-padding-block",
-                "v-padding-inline-end",
-            ],
-            matches: moved_items,
-            reason: "縦書きでも、padding の論理の辺が横書きの辺に当たる",
-        },
-        Known {
-            transform: "css-logical",
-            books: &["r-margin-inline-start", "r-padding-inline-start"],
-            matches: moved_items,
-            reason: "右から左でも、行の頭の側を左から読む",
-        },
-    ];
     let mut all = pairs("", Target::Paragraph, HORIZONTAL, "");
     all.extend(pairs(VERTICAL_RL, Target::Paragraph, VERTICAL, ""));
     all.extend(pairs(RIGHT_TO_LEFT, Target::Paragraph, RTL, ""));
     all.extend(pairs("", Target::Image, HORIZONTAL_SIZES, ""));
     all.extend(pairs(VERTICAL_RL, Target::Image, VERTICAL_SIZES, ""));
     assert_eq!(
-        check_pairs("css-logical", &all, Compare::Exact, &known),
+        check_pairs("css-logical", &all, Compare::Exact, &[]),
         Ok(())
     );
 }
 
 /// 辺の名前を選んで、値を乱数で決めた指定の組を作る。
-/// 上の表の「分かっている違い」に当たる辺は、直るまで選ばない。
 fn random_case(rng: &mut chapters::Rng, vertical: bool) -> (String, String) {
     const VALUES: &[&str] = &["8px", "16px", "24px", "32px"];
     let sides: &[(&str, &str)] = if vertical {
         &[
             ("margin-right", "margin-block-start"),
             ("margin-left", "margin-block-end"),
+            ("margin-top", "margin-inline-start"),
+            ("margin-bottom", "margin-inline-end"),
+            ("padding-right", "padding-block-start"),
+            ("padding-left", "padding-block-end"),
             ("padding-top", "padding-inline-start"),
+            ("padding-bottom", "padding-inline-end"),
             ("border-right", "border-block-start"),
             ("border-left", "border-block-end"),
             ("border-top", "border-inline-start"),
@@ -321,6 +290,8 @@ fn random_case(rng: &mut chapters::Rng, vertical: bool) -> (String, String) {
         &[
             ("margin-top", "margin-block-start"),
             ("margin-bottom", "margin-block-end"),
+            ("margin-left", "margin-inline-start"),
+            ("margin-right", "margin-inline-end"),
             ("padding-top", "padding-block-start"),
             ("padding-bottom", "padding-block-end"),
             ("padding-left", "padding-inline-start"),

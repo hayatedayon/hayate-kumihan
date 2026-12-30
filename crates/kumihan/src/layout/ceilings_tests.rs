@@ -1,23 +1,26 @@
 //! `EngineBuilder` が下げる、組むときの上限。
 
-use crate::book::{Book, Chapter};
+use crate::book::Inner;
+use crate::book::{Book, ChapterPart};
 use crate::{Engine, LayoutSettings, LayoutWarningKind, Limit};
 
 const SERIF: &[u8] = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
 
 fn book() -> Book {
-    Book {
-        chapters: vec![Chapter {
+    Inner {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: format!(
                 "<html><body>{}</body></html>",
                 "<p>あいうえお</p>".repeat(200)
-            ),
+            )
+            .into(),
             linear: true,
             ..Default::default()
         }],
         ..Default::default()
     }
+    .into_test_book()
 }
 
 fn laid(engine: &Engine) -> (usize, Vec<LayoutWarningKind>) {
@@ -100,7 +103,8 @@ fn a_user_font_over_the_lowered_size_is_refused() {
 #[test]
 fn one_long_paragraph_is_cut_at_the_limits() {
     let mut long = book();
-    long.chapters[0].xhtml = format!("<html><body><p>{}</p></body></html>", "あ".repeat(20_000));
+    long.chapters[0].xhtml =
+        format!("<html><body><p>{}</p></body></html>", "あ".repeat(20_000)).into();
     let cut = |engine: Engine| {
         let layout = engine
             .session(long.clone())
@@ -130,7 +134,8 @@ fn a_cut_page_keeps_no_link_or_margin_box_past_the_limit() {
     let mut linked = book();
     linked.chapters[0].xhtml = "<html><body><p><ruby>あ<rt>いいいいいいいい</rt></ruby>\
         <a href=\"https://example.com/\">う</a></p></body></html>"
-        .to_string();
+        .to_string()
+        .into();
     let css = "@page { @bottom-center { content: \"うううううううう\" } }".to_string();
     linked.css_files = vec![("style.css".to_string(), css.clone())];
     linked.css = css;

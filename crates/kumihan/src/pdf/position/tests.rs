@@ -53,7 +53,8 @@ fn read(font: &str, resources: &str, content: &str, extra: &[String]) -> PageCon
         &content,
         page_resources(&doc, id),
         page_box(&doc, id),
-        &mut MetricsCache::default(),
+        Some(&mut MetricsCache::default()),
+        &mut Default::default(),
     );
     // 場所を持つページは、本文の行と字数が 1 対 1 に並ぶ。
     if !page.text.lines.is_empty() {
@@ -346,7 +347,7 @@ fn cid_widths_come_from_w_and_dw() {
 
 #[test]
 fn a_font_without_widths_is_approximate() {
-    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Test >>";
     let page = read(
         font,
         "",
@@ -356,6 +357,157 @@ fn a_font_without_widths_is_approximate() {
     let cell = cells(&page, 0)[1];
     assert!(cell.unwrap().approximate);
     expect(cell, em(15.0, 20.0, 100.0, 10.0), Direction::Right);
+}
+
+/// 幅の表の無い `name` のフォントで、`(10, 100)` から 10 pt で `shown` を置く。
+fn standard(name: &str, encoding: &str, shown: &str) -> PageContent {
+    let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} {encoding} >>");
+    let content = format!("{FULL}BT /F1 10 Tf 10 100 Td <{shown}> Tj ET");
+    read(&font, "", &content, &[])
+}
+
+/// 1 行目の字が、順に `widths`（1/1000）の幅を持つ。`None` は表に無い字で、
+/// 幅の分からない時の 500 になる。近似の印は続きごとに付くので、表に無い字が
+/// 1 つでもあれば、同じ続きの字の全部に付く。
+#[track_caller]
+fn expect_widths(page: &PageContent, widths: &[Option<u32>]) {
+    let cells = cells(page, 0);
+    assert_eq!(cells.len(), widths.len());
+    let mut x = 10.0;
+    let approximate = widths.contains(&None);
+    for (cell, width) in cells.into_iter().zip(widths) {
+        assert_eq!(cell.unwrap().approximate, approximate);
+        let next = x + f64::from(width.unwrap_or(500)) / 100.0;
+        expect(cell, em(x, next, 100.0, 10.0), Direction::Right);
+        x = next;
+    }
+}
+
+#[test]
+fn helvetica_without_widths_uses_the_width_of_each_character() {
+    expect_widths(&standard("Helvetica", "", "69696969"), &[Some(222); 4]);
+    expect_widths(&standard("Helvetica", "", "57575757"), &[Some(944); 4]);
+}
+
+#[test]
+fn each_standard_face_and_its_other_name_read_the_same_table() {
+    // `i` と `W` の幅。
+    for (names, narrow, wide) in [
+        (
+            &["Helvetica", "Helvetica-Oblique", "Arial", "Arial,Italic"][..],
+            222,
+            944,
+        ),
+        (
+            &[
+                "Helvetica-Bold",
+                "Helvetica-BoldOblique",
+                "Arial,Bold",
+                "Arial,BoldItalic",
+            ],
+            278,
+            944,
+        ),
+        (&["Times-Roman", "TimesNewRoman"], 278, 944),
+        (&["Times-Bold", "TimesNewRoman,Bold"], 278, 1000),
+        (&["Times-Italic", "TimesNewRoman,Italic"], 278, 833),
+        (&["Times-BoldItalic", "TimesNewRoman,BoldItalic"], 278, 889),
+    ] {
+        for name in names {
+            expect_widths(&standard(name, "", "6957"), &[Some(narrow), Some(wide)]);
+        }
+    }
+}
+
+#[test]
+fn the_encoding_decides_which_character_a_code_is() {
+    // `quoteright`（0x27）と `quotesingle`。
+    expect_widths(&standard("Helvetica", "", "27"), &[Some(222)]);
+    expect_widths(
+        &standard("Helvetica", "/Encoding /WinAnsiEncoding", "2780"),
+        &[Some(191), Some(556)],
+    );
+    expect_widths(
+        &standard("Helvetica", "/Encoding /MacRomanEncoding", "DB"),
+        &[Some(556)],
+    );
+    // StandardEncoding には 0x80 の字が無く、知らない符号化はどの字も分からない。
+    expect_widths(&standard("Helvetica", "", "80"), &[None]);
+    expect_widths(
+        &standard("Helvetica", "/Encoding /MacExpertEncoding", "69"),
+        &[None],
+    );
+}
+
+#[test]
+fn differences_replace_characters_and_an_unlisted_name_is_approximate() {
+    let encoding =
+        "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /W /nosuchname] >>";
+    expect_widths(
+        &standard("Helvetica", encoding, "414269"),
+        &[Some(944), None, Some(222)],
+    );
+}
+
+#[test]
+fn a_widths_array_wins_over_the_standard_table() {
+    let font = simple_font().replace("/BaseFont /Test", "/BaseFont /Helvetica");
+    let content = format!("{FULL}BT /F1 10 Tf 10 100 Td (A) Tj ET");
+    expect_widths(&read(&font, "", &content, &[]), &[Some(500)]);
+}
+
+#[test]
+fn courier_without_widths_advances_by_600() {
+    for name in [
+        "Courier",
+        "Courier-Bold",
+        "Courier-Oblique",
+        "Courier-BoldOblique",
+    ] {
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
+        let page = read(
+            &font,
+            "",
+            &format!("{FULL}BT /F1 10 Tf 10 100 Td (Ai) Tj ET"),
+            &[],
+        );
+        let cell = cells(&page, 0)[1];
+        assert!(!cell.unwrap().approximate, "{name}");
+        expect(cell, em(16.0, 22.0, 100.0, 10.0), Direction::Right);
+    }
+}
+
+#[test]
+fn a_q_left_out_at_the_limit_takes_its_q_with_it() {
+    let depth = MAX_GRAPHICS_STACK;
+    let content = format!(
+        "{} q 1 0 0 1 50 0 cm Q {} BT /F1 10 Tf 10 100 Td (A) Tj ET",
+        "q 1 0 0 1 1 0 cm ".repeat(depth),
+        "Q ".repeat(depth),
+    );
+    let page = simple(&content);
+    // 積んだ分を全部戻すので、字は元の位置にある。
+    expect(
+        cells(&page, 0)[0],
+        em(10.0, 15.0, 100.0, 10.0),
+        Direction::Right,
+    );
+}
+
+#[test]
+fn a_rotated_page_keeps_places_on_the_picture() {
+    // 回して見せる指定は、画像の上の割合を変えない。
+    let page = read(
+        &simple_font(),
+        ">> /Rotate 90 /Extra <<",
+        &format!("{FULL}BT /F1 10 Tf 10 100 Td (A) Tj ET"),
+        &[],
+    );
+    expect(
+        cells(&page, 0)[0],
+        em(10.0, 15.0, 100.0, 10.0),
+        Direction::Right,
+    );
 }
 
 #[test]

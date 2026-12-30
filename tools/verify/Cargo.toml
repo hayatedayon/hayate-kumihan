@@ -15,3 +15,7 @@ path = "src/main.rs"
 [dependencies]
 hayate-kumihan = { workspace = true, default-features = true, features = ["full"] }
 hayate-kumihan-render-tiny-skia = { workspace = true }
+
+# 試験では、組版などが落ちたら落とす。
+[dev-dependencies]
+hayate-kumihan = { workspace = true, features = ["test-strict-panics"] }

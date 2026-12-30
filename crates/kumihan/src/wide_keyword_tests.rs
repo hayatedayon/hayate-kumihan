@@ -24,6 +24,11 @@ fn ctx() -> ResolveContext<'static> {
         abs_scale: F / 16.0,
         color_scheme: crate::ColorScheme::Light,
         match_work: None,
+        media_answers: None,
+        forced_vertical: None,
+        setting_vertical: None,
+        unmarked_vertical: false,
+        turned: false,
     }
 }
 
@@ -33,6 +38,18 @@ fn p_in_div(css: &str, c: Option<&str>) -> ComputedStyle {
         &[elem("body", None), elem("div", None), elem("p", c)],
         &ctx(),
     )
+}
+
+#[test]
+fn the_wide_keywords_work_for_the_mask_and_its_mode() {
+    let css = "div { mask: url(a.png) luminance } p { mask: inherit }";
+    assert!(p_in_div(css, None).mask_luminance);
+    let css = "div { mask-mode: luminance } p { mask-mode: inherit }";
+    assert!(p_in_div(css, None).mask_luminance);
+    let css = "p { mask-mode: luminance; mask-mode: initial }";
+    assert!(!p_in_div(css, None).mask_luminance);
+    let css = "p { mask: url(a.png) luminance; mask: unset }";
+    assert!(!p_in_div(css, None).mask_luminance);
 }
 
 #[test]
@@ -123,4 +140,23 @@ fn revert_goes_back_to_the_user_agent_value() {
     let h1 = |c| sheet.resolve_path(&[elem("body", None), elem("h1", c)], &ctx());
     assert!((h1(None).font_size - 40.0 * F / 16.0).abs() < 0.01);
     assert!((h1(Some("x")).font_size - 1.5 * F).abs() < 0.01);
+}
+
+#[test]
+fn a_child_keeps_the_face_that_from_font_was_declared_with() {
+    let face = |s: &ComputedStyle| {
+        s.from_font_face
+            .as_ref()
+            .and_then(|f| f.font_family.clone())
+    };
+    let css = "div { font-family: a; font-size-adjust: from-font } p { font-family: b }";
+    assert_eq!(face(&p_in_div(css, None)).as_deref(), Some("a"));
+    // 自分で指定した要素は、自分の字体で数にする。
+    let own = format!("{css} p {{ font-size-adjust: from-font }}");
+    assert_eq!(face(&p_in_div(&own, None)), None);
+    // `inherit` は継ぐのと同じ。
+    let kept = format!("{css} p {{ font-size-adjust: inherit }}");
+    assert_eq!(face(&p_in_div(&kept, None)).as_deref(), Some("a"));
+    let off = format!("{css} p {{ font-size-adjust: 0.5 }}");
+    assert_eq!(face(&p_in_div(&off, None)), None);
 }

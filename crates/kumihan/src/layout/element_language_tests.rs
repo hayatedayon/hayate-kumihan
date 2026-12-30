@@ -28,13 +28,14 @@ pub(super) fn book_of(xhtml: &str) -> Book {
         css,
         chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
-            xhtml: body,
+            xhtml: body.into(),
             linear: true,
             spine_index: 0,
             idref: None,
             semantic_types: Vec::new(),
             continued: false,
             itemref_id: None,
+            marks: Default::default(),
         }],
         ..BookParts::default()
     }
@@ -256,10 +257,9 @@ fn assert_all_families(xhtml: &str, locale: &str, want: &[HanForm], not: &[HanFo
     }
 }
 
-/// 今の制限: ルビの字は、`<ruby>` 要素の言語で組む。`<rt>` 自身の言語は読まない（ルビの字は `<ruby>` の
-/// 文脈で 1 つの文字列として集める）。
+/// 読みの字は `<ruby>` の言語で組み、`<rt>` に言語があればそれで組む。
 #[test]
-fn ruby_text_follows_the_ruby_element() {
+fn ruby_text_follows_the_ruby_element_and_rt() {
     assert_all_families(
         "<p><ruby lang=\"ko\">文<rt>字</rt></ruby></p>",
         "en-US",
@@ -269,32 +269,31 @@ fn ruby_text_follows_the_ruby_element() {
     assert_all_families(
         "<p><ruby>文<rt lang=\"zh-TW\">字</rt></ruby></p>",
         "en-US",
-        &[HanForm::Ja],
-        &[HanForm::Tc],
+        &[HanForm::Ja, HanForm::Tc],
+        &[],
     );
 }
 
-/// 今の制限: ルビの中の要素（`rb`、親文字の `span`、`rt` の中の `span`）に付いた言語は読まない。
-/// ルビの字は `<ruby>` の文脈で 1 つの文字列として集めるので、`<ruby>` とその外側の言語で組む。
-/// 要素の木を作り替えて直すときは、この期待を替える。
+/// 親文字の中の要素（`rb`、`span`）に付いた言語は、その中の字に効く。
 #[test]
-fn a_language_on_an_rb_or_a_span_inside_ruby_is_not_read_yet() {
+fn a_language_on_an_rb_or_a_span_in_the_base_is_read() {
     for xhtml in [
         "<p><ruby><rb lang=\"ko\">文</rb><rt>字</rt></ruby></p>",
         "<p><ruby><span lang=\"ko\">文</span><rt>字</rt></ruby></p>",
     ] {
-        assert_all_families(xhtml, "en-US", &[HanForm::Ja], &[HanForm::Ko]);
+        // 読みは `<rt>` に言語が無いので `<ruby>` の言語。
+        assert_all_families(xhtml, "en-US", &[HanForm::Ja, HanForm::Ko], &[]);
     }
 }
 
-/// 今の制限: `<rt>` の中の `span` に付いた言語も読まない（`rt` 自身の言語と同じ）。
+/// `<rt>` の中の `span` に付いた言語は、その中の読みの字に効く。
 #[test]
-fn a_language_on_a_span_inside_rt_is_not_read_yet() {
+fn a_language_on_a_span_inside_rt_is_read() {
     assert_all_families(
         "<p><ruby>文<rt><span lang=\"ko\">字</span></rt></ruby></p>",
         "en-US",
-        &[HanForm::Ja],
-        &[HanForm::Ko],
+        &[HanForm::Ja, HanForm::Ko],
+        &[],
     );
 }
 
@@ -371,7 +370,7 @@ fn a_language_change_in_the_middle_of_a_word_does_not_change_the_layout() {
     let words = "漢字と文字 hello world 本語 compatibility international 読書 ";
     let plain = |lang_a: &str, lang_b: &str| {
         let mut s =
-            String::from("<html><body><p style=\"text-align: justify; letter-spacing: 0.05em\">");
+            String::from("<html><body><p style=\"text-align: justify; letter-spacing: 0.05em; hyphens: manual\">");
         for _ in 0..6 {
             s.push_str(&format!(
                 "漢<span{lang_a}>字</span>と文字 hel<span{lang_b}>lo</span> wor<span{lang_a}>ld</span> compat<span{lang_b}>ibility</span> inter<span{lang_a}>national</span> 本語読書 "
@@ -454,7 +453,7 @@ mod single_html {
             ),
         ] {
             let book = crate::open_bytes(html.as_bytes(), Format::Html).unwrap();
-            assert_eq!(book.metadata.han_form(), None);
+            assert_eq!(book.han_form(), None);
             for default in [None, Some("ja"), Some("zh-TW")] {
                 assert_regions(&book.chapters[0].xhtml, "en-US", default, &[('漢', want)]);
             }

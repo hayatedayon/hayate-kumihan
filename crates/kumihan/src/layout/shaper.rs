@@ -1,28 +1,68 @@
 //! 文字列を整形して、字形（`Glyph`）の列にする `Shaper`。
 
-use super::native_shaper::{RawGlyph, ShapeLevels};
+use super::hyphenate::{Dictionaries, WordLang};
+use super::native_shaper::{Cover, GroupFaces, Member, RawGlyph, ShapeLevels};
 use super::{
     east_asian_width, narrowed_pair, resolve_font_alias_entry, resolve_transform,
-    rotate_in_vertical, setting_families, tighten_yakumono, yakumono_pair, FamilyChoice, Glyph,
-    GlyphDeco, Item, RunStyle, SettingFamily,
+    rotate_in_vertical, setting_families, tighten_yakumono, yakumono_pair, FamilyChoice,
+    FamilyList, Glyph, GlyphDeco, GlyphMarks, Item, PaintStyle, RunStyle, SettingFamily,
+    ShapeStyle,
 };
-use crate::css::TextOrientation;
-use crate::display::DisplayEffects;
+use crate::chapter_fonts::{FontTable, GroupFace};
+use crate::css::{AdjustMetric, SizeAdjust, TextOrientation};
+use crate::display::{DisplayEffects, PaintMarks};
+use crate::fonts::cff_bound::CffMeter;
 use crate::fonts::{FontSystem, VerticalForms};
-use crate::{FontAlias, GenericFamily};
+use crate::GenericFamily;
 use fontdb::{Family, Stretch, Style, Weight};
-use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+
+/// 式の字体を引いた家族の名前を覚える数の上限。
+const MAX_MATH_NAMES: usize = 256;
 
 /// アプリが選んで入っていた総称の家族の名前（`GenericFamily` の順）。選んでいなければ `None`。
 pub(super) type ChosenGenerics = [Option<String>; GenericFamily::ALL.len()];
 
-/// 字体が持つ太さと、可変の字体の `wght` 軸の範囲。
-type BookWeight = (u16, Option<(u16, u16)>);
-
 /// 1 章の数式が、斜めの線と円に使う点の数の上限。
 pub(super) const MAX_CHAPTER_DOTS: usize = 200_000;
+
+/// 章の式の、伸ばす演算子の部品に使える字形の数の上限。
+pub(super) const MAX_CHAPTER_PIECES: usize = 200_000;
+
+/// 整形で見た、何文字かを受け持つ字形。
+struct SeenLigature {
+    /// 最初に見た字の並び。同じ並びなら分け方を作り直さない。
+    text: Box<str>,
+    /// 部分ごとの字数。分けられなければ `None`。
+    chars: Option<Box<[u16]>>,
+    /// 字間を足す前の前進幅（em）。
+    advance: f32,
+    /// 同じ鍵で、分け方の違う字の並びもあった。
+    mixed: bool,
+}
+
+/// 1 回の組版で控える、字形の無い字の種類の上限。
+const MAX_MISSING_CHARS: usize = 4096;
+
+/// `font-size-adjust` で量る量の、字の大きさに対する比の下限。
+const MIN_ASPECT: f32 = 0.05;
+
+/// `svg_script_family` の答えを覚える数の上限。超えた問いは解かずに `None` にする。書記体系は
+/// [`SVG_SCRIPT_PROBES`](super::SVG_SCRIPT_PROBES) の数までなので、超えるのは字の指定が何百通りもある本。
+/// 超えた後の絵は、面の代わりを探す並びだけで描く。
+const MAX_SVG_FAMILIES: usize = 1_024;
+
+/// `svg_script_family` の問い。
+type SvgAsked = (
+    String,
+    u16,
+    bool,
+    bool,
+    bool,
+    crate::font_order::HanForm,
+    char,
+);
 
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
@@ -31,16 +71,53 @@ pub(super) struct Shaper<'a> {
     pub(super) block_chars: Vec<(u32, char)>,
     /// 整形する文字列の字の番号から本文の位置への直し方。番号が本文の位置と同じときは `None`。
     pub(super) plain: Option<super::PlainPositions>,
+    /// 縦組みで半角と全角の空白を字形のまま出す（`pre` の空白は行の頭でも描き、タブは
+    /// タブ位置まで送るので）。ほかは幅だけの項目にする。
+    pub(super) keep_blanks: bool,
     /// 面ごとの `vert` の置き換えの覚え。
-    vertical_forms: HashMap<fontdb::ID, Rc<VerticalForms>>,
+    vertical_forms: HashMap<fontdb::ID, Arc<VerticalForms>>,
     /// 字の引き直しで、区間の中の 1 まとまりを整形している間は真。
     nested: bool,
     /// 引き直しの中の整形が取った、立てる字の差。外側の区間が引き直した字形に移して使う。
     nested_shifts: HashMap<(u32, fontdb::ID, u16), UprightDelta>,
+    /// 何文字かを受け持つ字形の分け方。分けられない字形も `None` で覚えて、字体を読み直さない。
+    ligatures: HashMap<crate::ligature::Key, SeenLigature>,
+    /// [`Shaper::note_ligatures`] が使い回す、区間の字の頭のバイトの位置。
+    starts: Vec<usize>,
+    /// 字体の合字内キャレットの覚え（鍵と部分の数ごと）。
+    carets: HashMap<(crate::ligature::Key, usize), Option<Box<[f32]>>>,
+    /// 数式の字体を家族の名前ごとに調べた結果。MATH 表が無ければ `None`。
+    math_fonts: HashMap<std::sync::Arc<str>, Option<super::math_table::MathMetrics>>,
+    /// アプリが `math` に並べた家族のうち、入っている物。式のある章でだけ表の有無を見る。
+    math_chosen: Vec<Arc<str>>,
+    math_inks: HashMap<(fontdb::ID, u16), Option<(f32, f32)>>,
+    /// `font-size-adjust` で掛け直した字の大きさの上限（`font-size` の上限と同じ）。
+    size_cap: f32,
+    /// `font-size-adjust` で量った、面ごとの量と字の大きさの比。
+    aspects: HashMap<(fontdb::ID, AdjustMetric), Option<f32>>,
+    math_glyphs: HashMap<(fontdb::ID, u16), Option<std::sync::Arc<super::math_table::GlyphMath>>>,
+    math_constructions:
+        HashMap<(fontdb::ID, u16, bool), Option<std::sync::Arc<super::math_table::Construction>>>,
     /// この章の数式が、斜めの線と円にまだ使える点の数。
     pub(super) math_dots: usize,
+    /// 部品か点の残りが足りなかった式がある。
+    pub(super) shape_spent: bool,
+    /// 字形を量る手間の上限で、量れない字形があった。
+    pub(super) bounds_spent: bool,
+    /// 章の残りの部品の字形の数。[`MAX_CHAPTER_PIECES`] から減る。
+    pub(super) math_pieces: usize,
+    /// 行内の要素の `line-height` を持つ字を作った。区間を作る所で読んで戻す。
+    pub(super) line_heights_seen: bool,
+    /// 今の区間に、組ごとに置いたルビがある。
+    pub(super) pairs_seen: bool,
+    /// 数式を分ける所を探すのに使い回す入れ物。
+    pub(super) break_scratch: super::math::BreakScratch,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
-    installed: HashMap<String, Option<String>>,
+    installed: HashMap<String, Option<Arc<str>>, foldhash::fast::RandomState>,
+    /// `svg_script_family` の答え（家族、太さ、斜体、明朝、等幅、地域、代表の字ごと）。
+    svg_families: HashMap<SvgAsked, Option<(fontdb::ID, String)>>,
+    /// `installed` を引く小文字の名前を作るのに使い回す入れ物。
+    lowercase: String,
     /// 設定の `font_family`。
     body_setting: String,
     /// アプリが選んだ総称の家族（`GenericFamily` の順）。入っている名前だけを持つ。
@@ -49,6 +126,12 @@ pub(super) struct Shaper<'a> {
     body: Option<FamilyChoice>,
     /// 欧文の本か（`latin_book`）。
     latin: bool,
+    word_lang: Option<WordLang>,
+    dictionaries: std::sync::Arc<Dictionaries>,
+    /// この章で辞書を引いた語の覚え。
+    point_cache: std::sync::Arc<super::word_runs::PointCache>,
+    /// この章で最近整形したハイフンの字形（書式、字の大きさ、横倒しか）。並びごとに整形し直さない。
+    hyphen_glyphs: Vec<(super::RunStyle, u32, bool, std::sync::Arc<Glyph>)>,
     /// 総称を書いていない字で、明朝の段を使うか（`setting_wants_mincho`）。最初に使うときに決める。
     setting_mincho: Option<bool>,
     /// システムや利用者の字体の面があるか。無いと、代わりの字体を探しても何も見つからない（本の字体は
@@ -56,9 +139,14 @@ pub(super) struct Shaper<'a> {
     has_other_fonts: bool,
     /// 組む本の `@font-face` の面（`has_other_fonts` が偽のときの、最後の頼み）。名指しの無い字は、
     /// 最初の面の家族の面から、要求の太さにいちばん近いものを選ぶ。
-    own: Vec<FontAlias>,
+    own: FontTable,
+    /// 引いた、初めて読むときにほどく面と、ほどけなかったか。
+    lazy_faces: HashMap<Arc<str>, bool>,
+    /// 本の面の、内部の家族名から番号を引く表。初めて要るときに 1 度だけ作る。
+    book_ids: Option<HashMap<String, fontdb::ID>>,
+    /// この組版で引いた組。
+    groups: Vec<Arc<GroupFaces>>,
     /// 本の字体の内部の家族名ごとの、字体が持つ太さと、可変の字体の `wght` 軸の範囲。
-    book_weights: HashMap<String, Option<BookWeight>>,
     /// 整形の状態。
     native: super::native_shaper::NativeShaper,
     /// 設定の `latin_font_family`。
@@ -74,71 +162,43 @@ pub(super) struct Shaper<'a> {
     /// 組版の呼び出しの止める印。長い本文の整形は、語の切れ目ごとに確かめて抜ける。
     shared: Option<&'a super::RunShared>,
     /// 約物の字形が字の前半分に収まるか（`ink_in_front_half`）。鍵は (字体, 字形, 縦で立てるか)。
-    front_ink: HashMap<(fontdb::ID, u16, bool), bool>,
+    front_ink: HashMap<(fontdb::ID, u16, bool), Option<bool>>,
+    /// CFF の字形を量る手間と、量った結果。章ごと。
+    cff_meter: CffMeter,
+    /// どの字体にも字形が無かった字（[`LayoutWarningKind::GlyphsMissing`](crate::LayoutWarningKind) にする）。
+    missing: std::collections::BTreeSet<char>,
+    /// 無い字の代わりに描いた U+FFFD の字形（字体と番号）。
+    missing_marks: Vec<(fontdb::ID, u16)>,
 }
 
 /// 字形の描く形が、送る向きの前半分に収まるか。横は字の左半分、縦で立てる字は上半分（和文の字体の
 /// 字の枠の上端は、基線の 0.88em 上）。外形を読めない字形（ビットマップの字体など）は、収まるとみる。
+/// 本に入った CFF・CFF2 の字体の字形で、量れない物は分からず、`None`。
 /// 描画の基線の位置（枠の上端から 0.88em）を変えるときは、この判定も一緒に変える。
-fn ink_in_front_half(fs: &FontSystem, font: fontdb::ID, glyph: u16, upright: bool) -> bool {
-    use skrifa::instance::{LocationRef, Size};
-    use skrifa::outline::{DrawSettings, OutlinePen};
-    use skrifa::{FontRef, GlyphId, MetadataProvider as _};
-    struct Extent {
-        right: f32,
-        bottom: f32,
-    }
-    impl Extent {
-        fn add(&mut self, x: f32, y: f32) {
-            self.right = self.right.max(x);
-            self.bottom = self.bottom.min(y);
-        }
-    }
-    impl OutlinePen for Extent {
-        fn move_to(&mut self, x: f32, y: f32) {
-            self.add(x, y);
-        }
-        fn line_to(&mut self, x: f32, y: f32) {
-            self.add(x, y);
-        }
-        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-            self.add(cx, cy);
-            self.add(x, y);
-        }
-        fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
-            self.add(ax, ay);
-            self.add(bx, by);
-            self.add(x, y);
-        }
-        fn close(&mut self) {}
-    }
+fn ink_in_front_half(
+    fs: &FontSystem,
+    font: fontdb::ID,
+    glyph: u16,
+    upright: bool,
+    meter: &mut CffMeter,
+    stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
+    let book = fs.db().face(font).is_some_and(crate::fonts::is_book_face);
     fs.db()
         .with_face_data(font, |data, index| {
-            let font = FontRef::from_index(data, index).ok()?;
-            let em = f32::from(
-                font.metrics(Size::unscaled(), LocationRef::default())
-                    .units_per_em,
-            );
-            let outline = font.outline_glyphs().get(GlyphId::new(glyph.into()))?;
-            let mut extent = Extent {
-                right: f32::MIN,
-                bottom: f32::MAX,
+            let mut walk = |units| meter.right_bottom_top(font, data, index, units, glyph, stopped);
+            let Some(b) = super::math_table::glyph_box(data, index, glyph, &mut walk) else {
+                return (!book || !super::math_table::needs_outline_for_box(data, index))
+                    .then_some(true);
             };
-            outline
-                .draw(
-                    DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                    &mut extent,
-                )
-                .ok()?;
             // 曲線の制御点まで含むので、少しの余りを持たせる。
             Some(if upright {
-                extent.bottom >= 0.36 * em
+                b.y_min >= 0.36 * b.units
             } else {
-                extent.right <= 0.52 * em
+                b.x_max <= 0.52 * b.units
             })
         })
-        .flatten()
-        .unwrap_or(true)
+        .unwrap_or(Some(true))
 }
 
 impl<'a> Shaper<'a> {
@@ -151,32 +211,75 @@ impl<'a> Shaper<'a> {
             fs,
             block_chars: Vec::new(),
             plain: None,
+            keep_blanks: false,
             vertical_forms: HashMap::new(),
             nested: false,
             nested_shifts: HashMap::new(),
+            ligatures: HashMap::new(),
+            starts: Vec::new(),
+            carets: HashMap::new(),
             math_dots: MAX_CHAPTER_DOTS,
-            installed: HashMap::new(),
+            shape_spent: false,
+            bounds_spent: false,
+            math_pieces: MAX_CHAPTER_PIECES,
+            line_heights_seen: false,
+            pairs_seen: false,
+            break_scratch: Default::default(),
+            math_fonts: HashMap::new(),
+            math_chosen: Vec::new(),
+            math_inks: HashMap::new(),
+            aspects: HashMap::new(),
+            size_cap: f32::MAX,
+            math_glyphs: HashMap::new(),
+            math_constructions: HashMap::new(),
+            installed: HashMap::default(),
+            lowercase: String::new(),
+            svg_families: HashMap::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
             body: None,
             latin: false,
             front_ink: HashMap::new(),
+            cff_meter: CffMeter::default(),
+            word_lang: None,
+            dictionaries: Default::default(),
+            point_cache: Default::default(),
+            hyphen_glyphs: Vec::new(),
             setting_mincho: None,
             has_other_fonts,
-            own: Vec::new(),
-            book_weights: HashMap::new(),
+            own: FontTable::default(),
+            lazy_faces: HashMap::new(),
+            book_ids: None,
+            groups: Vec::new(),
             latin_setting: None,
             latin_choice: None,
             face_ids: HashMap::new(),
             coverage: HashMap::new(),
             native: super::native_shaper::NativeShaper::new(super::MAX_DISPLAY_ITEMS),
+            missing: std::collections::BTreeSet::new(),
+            missing_marks: Vec::new(),
             han: None,
             shared: None,
         }
     }
 
+    /// `font-size-adjust` で掛け直した字の大きさも、`font-size` と同じ上限で止める。
+    pub(super) fn with_size_cap(mut self, cap: f32) -> Self {
+        self.size_cap = cap.max(1.0);
+        self
+    }
+
+    /// これまでに整形して、どの字体にも字形が無かった字を取り出す。
+    pub(super) fn take_missing(&mut self) -> std::collections::BTreeSet<char> {
+        std::mem::take(&mut self.missing)
+    }
+
     pub(super) fn with_run_shared(mut self, shared: &'a super::RunShared) -> Self {
         self.shared = Some(shared);
+        self.dictionaries = std::sync::Arc::clone(&shared.dictionaries);
+        self.point_cache = std::sync::Arc::new(super::word_runs::PointCache::new(
+            std::sync::Arc::clone(&shared.dictionaries),
+        ));
         self
     }
 
@@ -190,26 +293,8 @@ impl<'a> Shaper<'a> {
     /// 範囲に入るときしか選ばれないので、面が持つ太さ（可変なら要求を軸の範囲に収めた太さ）で引く。
     /// どの面を使うか（CSS の照合と、太字を任せるか）は、これより前に決めてある。
     fn book_weight(&mut self, name: &str, requested: u16) -> u16 {
-        if !self.book_weights.contains_key(name) {
-            let found = self
-                .fs
-                .db()
-                .faces()
-                .find(|face| {
-                    crate::fonts::is_book_face(face)
-                        && face.families.first().is_some_and(|(n, _)| n == name)
-                })
-                .map(|face| (face.id, face.weight));
-            let entry = found.map(|(id, weight)| {
-                let axis = crate::fonts::weight_axis_of(self.fs, id);
-                let range = axis.map(|(lo, hi)| (lo.ceil() as u16, hi.floor() as u16));
-                (weight.0, range)
-            });
-            self.book_weights.insert(name.to_string(), entry);
-        }
-        match self.book_weights[name] {
-            Some((_, Some((lo, hi)))) if lo <= hi => requested.clamp(lo, hi),
-            Some((face_weight, _)) => face_weight,
+        match self.book_id(name) {
+            Some(id) => self.fs.book_weight(id, requested),
             None => requested,
         }
     }
@@ -233,6 +318,11 @@ impl<'a> Shaper<'a> {
     pub(super) fn with_chapter_chars(mut self, chars: usize) -> Self {
         self.native.limit_to_chapter(chars);
         self
+    }
+
+    /// 1 回の呼び出しで章をいくつも組むときに、章の頭で呼ぶ。
+    pub(super) fn start_chapter(&mut self) {
+        self.native.start_chapter();
     }
 
     /// 本の言語（なければ設定の既定の言語）から決めた地域を渡す。
@@ -268,9 +358,18 @@ impl<'a> Shaper<'a> {
                 .flatten()
                 .map(|name| name.trim())
                 .filter(|name| !name.is_empty())
-                .find_map(|name| self.installed_name(name).map(str::to_string));
+                .find_map(|name| self.installed_name(name).map(|found| found.to_string()));
             self.generics[slot] = found;
         }
+        let math: Vec<_> = chosen
+            .get(&GenericFamily::Math)
+            .into_iter()
+            .flatten()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| self.installed_name(name).cloned())
+            .collect();
+        self.math_chosen = math;
         self.body = None;
         self.setting_mincho = None;
         self
@@ -303,7 +402,7 @@ impl<'a> Shaper<'a> {
             other => return other,
         };
         match &self.generics[generic as usize] {
-            Some(name) => FamilyChoice::Name(name.clone()),
+            Some(name) => FamilyChoice::Name(name.as_str().into()),
             None if matches!(generic, GenericFamily::Cursive | GenericFamily::Fantasy) => {
                 self.generic_choice(FamilyChoice::Serif)
             }
@@ -312,33 +411,93 @@ impl<'a> Shaper<'a> {
     }
 
     /// 欧文の本かを渡す。
+    pub(super) fn with_word_lang(mut self, lang: Option<WordLang>) -> Self {
+        self.word_lang = lang;
+        self
+    }
+
+    /// 要素が言語を示さない語の、辞書の選び方（本の言語、設定の既定の順）。
+    pub(super) fn word_lang(&self) -> Option<WordLang> {
+        self.word_lang
+    }
+
+    pub(super) fn dictionaries(&self) -> &std::sync::Arc<Dictionaries> {
+        &self.dictionaries
+    }
+
+    pub(super) fn point_cache(&self) -> &std::sync::Arc<super::word_runs::PointCache> {
+        &self.point_cache
+    }
+
+    /// 行末に描くハイフンの字形。`turned` は横倒しの語に付けるもの。
+    pub(super) fn hyphen(
+        &mut self,
+        style: &super::RunStyle,
+        size: f32,
+        turned: bool,
+    ) -> Option<std::sync::Arc<Glyph>> {
+        /// 覚える数。同じ書式の並びが続くので、少しでよい。
+        const KEEP: usize = 8;
+        let bits = size.to_bits();
+        if let Some((.., hyphen)) = self
+            .hyphen_glyphs
+            .iter()
+            .find(|(s, b, t, _)| *b == bits && *t == turned && s == style)
+        {
+            return Some(std::sync::Arc::clone(hyphen));
+        }
+        let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
+        let mut hyphen = self.shape(text, size, false, style, 0).into_iter().next()?;
+        hyphen.marks.set_annotation(true);
+        hyphen.char_len = 0;
+        if turned {
+            hyphen.marks.set_turned(true);
+        }
+        let hyphen = std::sync::Arc::new(hyphen);
+        if self.hyphen_glyphs.len() == KEEP {
+            self.hyphen_glyphs.remove(0);
+        }
+        self.hyphen_glyphs
+            .push((style.clone(), bits, turned, std::sync::Arc::clone(&hyphen)));
+        Some(hyphen)
+    }
+
     pub(super) fn with_latin(mut self, latin: bool) -> Self {
         self.latin = latin;
         self
     }
 
-    pub(super) fn with_own_fonts(mut self, aliases: &[FontAlias]) -> Self {
-        self.own = aliases.to_vec();
+    pub(super) fn with_own_fonts(mut self, aliases: &FontTable) -> Self {
+        self.own = aliases.clone();
         self
     }
 
     /// 字体を決められない字を組む、本の字体の面。
-    fn own_face(&self, style: &RunStyle) -> Option<FamilyChoice> {
+    fn own_face(&self, style: &ShapeStyle) -> Option<FamilyChoice> {
         let first = self.own.first()?;
         let alias = resolve_font_alias_entry(&self.own, &first.family, style.weight, style.italic)
             .unwrap_or(first);
         Some(FamilyChoice::Book {
-            name: alias.actual.clone(),
+            name: alias.actual.as_str().into(),
             weights: (alias.weight, alias.weight_max),
+            italic: alias.italic,
         })
     }
 
     /// `name` に当たる、字体の一覧の家族名。CSS と同じく大文字と小文字は区別しないが、字体を引くときは
     /// 一覧の綴りで引く。本の字体の面と内部の名前は数えない（大文字にした内部の名前で、ほかに開いている
     /// 本の字体を指せないように。本の字体は別名で引く）。
-    fn installed_name(&mut self, name: &str) -> Option<&str> {
-        let key = name.to_ascii_lowercase();
-        if !self.installed.contains_key(&key) {
+    fn installed_name(&mut self, name: &str) -> Option<&Arc<str>> {
+        let mut lowercase = std::mem::take(&mut self.lowercase);
+        let key: &str = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowercase.clear();
+            lowercase.push_str(name);
+            lowercase.make_ascii_lowercase();
+            &lowercase
+        } else {
+            name
+        };
+        if !self.installed.contains_key(key) {
             let mut found = None;
             let families = self
                 .fs
@@ -356,13 +515,15 @@ impl<'a> Shaper<'a> {
                     found = Some(family.clone());
                 }
             }
-            self.installed.insert(key.clone(), found);
+            self.installed.insert(key.to_string(), found.map(Arc::from));
         }
-        self.installed[&key].as_deref()
+        let found = self.installed.get(key).and_then(Option::as_ref);
+        self.lowercase = lowercase;
+        found
     }
 
     /// 字体の名前の字体が、字体の一覧にあるか。
-    fn is_installed(&mut self, name: &str) -> bool {
+    pub(super) fn is_installed(&mut self, name: &str) -> bool {
         self.installed_name(name).is_some()
     }
 
@@ -388,7 +549,7 @@ impl<'a> Shaper<'a> {
             match family {
                 SettingFamily::Name(name) => {
                     if let Some(found) = self.installed_name(name) {
-                        return FamilyChoice::Name(found.to_string());
+                        return FamilyChoice::Name(Arc::clone(found));
                     }
                     first_name.get_or_insert(name);
                 }
@@ -403,7 +564,7 @@ impl<'a> Shaper<'a> {
             return FamilyChoice::Serif;
         }
         self.mincho()
-            .unwrap_or_else(|| FamilyChoice::Name(first_name.unwrap_or_default().to_string()))
+            .unwrap_or_else(|| FamilyChoice::Name(first_name.unwrap_or_default().into()))
     }
 
     /// 総称の serif の家族の名前。その家族が入っていなければ `None`。
@@ -440,7 +601,7 @@ impl<'a> Shaper<'a> {
             return wants;
         }
         let installed = setting_families(setting).find_map(|family| match family {
-            SettingFamily::Name(name) => self.installed_name(name).map(str::to_string),
+            SettingFamily::Name(name) => self.installed_name(name).map(|found| found.to_string()),
             _ => None,
         });
         let Some(installed) = installed else {
@@ -471,7 +632,7 @@ impl<'a> Shaper<'a> {
     /// OS と地域の明朝の表の、入っている最初の家族。
     fn mincho(&mut self) -> Option<FamilyChoice> {
         self.installed_mincho()
-            .map(|name| FamilyChoice::Name(name.to_string()))
+            .map(|name| FamilyChoice::Name(name.into()))
     }
 
     /// `mincho` の家族の名前。
@@ -483,7 +644,8 @@ impl<'a> Shaper<'a> {
     /// 本文の家族が明朝のときの、その家族の名前。SVG の中の、家族を書いていない字も、この家族にする。
     pub(super) fn body_mincho(&mut self) -> Option<&'static str> {
         let mincho = self.installed_mincho()?;
-        matches!(self.body_family(), FamilyChoice::Name(name) if name == mincho).then_some(mincho)
+        matches!(self.body_family(), FamilyChoice::Name(name) if name.as_ref() == mincho)
+            .then_some(mincho)
     }
 
     /// SVG の字体の一覧で、設定の `serif` が写す家族。本文の明朝で、欧文の本は総称の serif の語
@@ -514,9 +676,143 @@ impl<'a> Shaper<'a> {
         // `cursive` と `fantasy` の本文は、アプリが選んだ家族、選んでいなければ総称の serif。
         match self.generic_choice(body) {
             FamilyChoice::Serif => self.installed_generic_serif().map(|name| (name, false)),
-            FamilyChoice::Name(name) => Some((name, false)),
+            FamilyChoice::Name(name) => Some((name.to_string(), false)),
             _ => None,
         }
+    }
+
+    /// 式の字を組む家族と、その字体の MATH 表の寸法。`math` に効く CSS の家族の並び、OS によくある
+    /// 数学用の字体の順で、表を持つ最初の家族。無ければ `None`。
+    pub(super) fn math_font(
+        &mut self,
+        style: &ShapeStyle,
+    ) -> Option<(FamilyChoice, super::math_table::MathMetrics)> {
+        let listed = std::iter::once(&style.family).chain(&style.family_rest);
+        for family in listed {
+            let found = match family {
+                // 解けない `math` は、次の家族を見る。
+                FamilyChoice::Math => self.generic_math(),
+                FamilyChoice::Name(name) => {
+                    let name = self
+                        .installed_name(name)
+                        .map_or_else(|| Arc::clone(name), Arc::clone);
+                    self.math_metrics(&name)
+                        .map(|metrics| (FamilyChoice::Name(name), metrics))
+                }
+                FamilyChoice::Book { name, .. } => self
+                    .math_metrics(name)
+                    .map(|metrics| (family.clone(), metrics)),
+                _ => continue,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.generic_math()
+    }
+
+    /// 総称の `math` の家族。アプリが並べた家族、OS によくある数学用の字体の順で、表を持つ最初の家族。
+    fn generic_math(&mut self) -> Option<(FamilyChoice, super::math_table::MathMetrics)> {
+        for i in 0..self.math_chosen.len() {
+            let name = Arc::clone(&self.math_chosen[i]);
+            if let Some(metrics) = self.math_metrics(&name) {
+                return Some((FamilyChoice::Name(name), metrics));
+            }
+        }
+        // OS の字体は字体を足し引きするまで変わらないので、答えは字体の一覧に覚える。
+        if self.fs.math_system.is_none() {
+            let found = super::math_table::SYSTEM_MATH_FONTS
+                .into_iter()
+                .find_map(|name| {
+                    let metrics = self.math_metrics(name)?;
+                    Some((Arc::<str>::from(name), metrics))
+                });
+            self.fs.math_system = Some(found);
+        }
+        self.fs
+            .math_system
+            .clone()
+            .flatten()
+            .map(|(name, metrics)| (FamilyChoice::Name(name), metrics))
+    }
+
+    /// 字形の斜体の補正と角の寄せ。引いた結果は 1024 字形まで覚える。
+    pub(super) fn glyph_math(
+        &mut self,
+        id: fontdb::ID,
+        glyph: u16,
+    ) -> Option<std::sync::Arc<super::math_table::GlyphMath>> {
+        if let Some(found) = self.math_glyphs.get(&(id, glyph)) {
+            return found.clone();
+        }
+        let found = self.fs.get_font(id).and_then(|font| {
+            super::math_table::glyph_math(font.data(), font.index(), glyph).map(std::sync::Arc::new)
+        });
+        if self.math_glyphs.len() < 1024 {
+            self.math_glyphs.insert((id, glyph), found.clone());
+        }
+        found
+    }
+
+    /// 字形を伸ばす版と部品。引いた結果は 1024 字形まで覚える。
+    pub(super) fn math_construction(
+        &mut self,
+        id: fontdb::ID,
+        glyph: u16,
+        vertical: bool,
+    ) -> Option<std::sync::Arc<super::math_table::Construction>> {
+        if let Some(found) = self.math_constructions.get(&(id, glyph, vertical)) {
+            return found.clone();
+        }
+        let found = self.fs.get_font(id).and_then(|font| {
+            super::math_table::construction(font.data(), font.index(), glyph, vertical)
+                .map(std::sync::Arc::new)
+        });
+        if self.math_constructions.len() < 1024 {
+            self.math_constructions
+                .insert((id, glyph, vertical), found.clone());
+        }
+        found
+    }
+
+    /// 字形の墨の上端と下端。数学用の字体の字だけに使い、引いた値は 4096 字形まで覚える。
+    pub(super) fn glyph_ink(&mut self, id: fontdb::ID, glyph: u16) -> Option<(f32, f32)> {
+        if let Some(found) = self.math_inks.get(&(id, glyph)) {
+            return *found;
+        }
+        let shared = self.shared;
+        let stopped = || shared.is_some_and(super::RunShared::cancelled);
+        let meter = &mut self.cff_meter;
+        let found = self.fs.get_font(id).and_then(|font| {
+            let (data, index) = (font.data(), font.index());
+            let mut walk = |units| meter.right_bottom_top(id, data, index, units, glyph, &stopped);
+            super::math_table::ink(data, index, glyph, &mut walk)
+        });
+        // 上限で量れなかった数式の字は、式の形を略したのと同じく知らせる。
+        self.bounds_spent |= meter.take_over();
+        if self.math_inks.len() < 4096 {
+            self.math_inks.insert((id, glyph), found);
+        }
+        found
+    }
+
+    fn math_metrics(&mut self, name: &str) -> Option<super::math_table::MathMetrics> {
+        if let Some(found) = self.math_fonts.get(name) {
+            return *found;
+        }
+        // 表の有無を見るだけなので、字体は読み込まない。
+        let db = self.fs.db();
+        let found = db
+            .query(&fontdb::Query {
+                families: &[Family::Name(name)],
+                ..Default::default()
+            })
+            .and_then(|id| db.with_face_data(id, super::math_table::MathMetrics::read))
+            .flatten();
+        if self.math_fonts.len() < MAX_MATH_NAMES {
+            self.math_fonts.insert(name.into(), found);
+        }
+        found
     }
 
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
@@ -526,15 +822,21 @@ impl<'a> Shaper<'a> {
     /// システムや利用者の字体が 1 つも無いときは、代わりの字体が見つからないので、本の最初の字体に向ける
     /// （総称の `serif` などと、見つからない名前も）。総称の `monospace` を引く道は、データベースの
     /// 等幅の面を見るので、本の等幅の字体は選ばれうる（`monospaced` の面は印の家族名があっても入る）。
-    pub(super) fn usable_family(&mut self, style: &RunStyle) -> FamilyChoice {
-        let chosen = match self.usable_family_of(style) {
+    pub(super) fn usable_family(&mut self, style: &ShapeStyle) -> FamilyChoice {
+        let asked = self.usable_family_of(style).clone();
+        self.resolve_usable(asked, style)
+    }
+
+    /// 指定から選んだ家族を、実際に引く家族にする。
+    fn resolve_usable(&mut self, asked: FamilyChoice, style: &ShapeStyle) -> FamilyChoice {
+        let chosen = match asked {
             FamilyChoice::Body => self.body_family(),
-            other => other.clone(),
+            other => other,
         };
         // CSS の家族名は大文字と小文字を区別しないが、字体を引くときは一覧の綴りで引く。
         let chosen = match chosen {
             FamilyChoice::Name(name) => match self.installed_name(&name) {
-                Some(found) => FamilyChoice::Name(found.to_string()),
+                Some(found) => FamilyChoice::Name(Arc::clone(found)),
                 None => FamilyChoice::Name(name),
             },
             other => self.generic_choice(other),
@@ -553,16 +855,17 @@ impl<'a> Shaper<'a> {
         }
     }
 
-    fn usable_family_of<'s>(&mut self, style: &'s RunStyle) -> &'s FamilyChoice {
-        let FamilyChoice::Name(first) = &style.family else {
-            return &style.family;
-        };
-        if self.is_installed(first) {
-            return &style.family;
+    fn usable_family_of<'s>(&mut self, style: &'s ShapeStyle) -> &'s FamilyChoice {
+        // 式の外の字では、総称の `math` は入っていない家族と同じ。
+        match &style.family {
+            FamilyChoice::Name(first) if self.is_installed(first) => return &style.family,
+            FamilyChoice::Name(_) | FamilyChoice::Math => {}
+            _ => return &style.family,
         }
         for candidate in &style.family_rest {
             match candidate {
                 FamilyChoice::Name(name) if !self.is_installed(name) => continue,
+                FamilyChoice::Math => continue,
                 other => return other,
             }
         }
@@ -572,6 +875,11 @@ impl<'a> Shaper<'a> {
 
 impl Shaper<'_> {
     /// 1 回の整形が字形の数の上限（表示項目の上限と同じ値）に当たって字形を切ったか。知らせたあとは下ろす。
+    /// 前に取り出してから、本の字体の面を読めなかったか。
+    pub(super) fn take_broken_face(&mut self) -> bool {
+        self.native.take_broken_face()
+    }
+
     pub(super) fn take_glyph_limit_hit(&mut self) -> bool {
         self.native.take_limit_hit()
     }
@@ -579,6 +887,130 @@ impl Shaper<'_> {
     /// 章の余地の初めの値。
     pub(super) fn glyph_allowance(&self) -> usize {
         self.native.allowance()
+    }
+
+    /// 本文の `svg` の字に書く、この字が選ぶ家族の名前。欧文の字体で組む字なら、その家族が先。
+    /// 入っていない家族は含めない。
+    pub(super) fn svg_family_names(&mut self, style: &ShapeStyle) -> Vec<String> {
+        let latin = if matches!(self.usable_family_of(style), FamilyChoice::Body) {
+            self.latin_family()
+        } else {
+            None
+        };
+        let head = self.usable_family(style);
+        let mut names: Vec<String> = Vec::new();
+        for choice in latin.into_iter().chain([head]) {
+            let name = match choice {
+                FamilyChoice::Book { name, .. } => Some(name.to_string()),
+                FamilyChoice::Name(name) => Some(name.to_string()),
+                FamilyChoice::Serif => Some(self.generic_name(GenericFamily::Serif, Family::Serif)),
+                FamilyChoice::SansSerif => {
+                    Some(self.generic_name(GenericFamily::SansSerif, Family::SansSerif))
+                }
+                FamilyChoice::Monospace => {
+                    Some(self.generic_name(GenericFamily::Monospace, Family::Monospace))
+                }
+                // 式の外の `math` は入っていない家族と同じなので、ここへは来ない。
+                FamilyChoice::Body
+                | FamilyChoice::Cursive
+                | FamilyChoice::Fantasy
+                | FamilyChoice::Math => None,
+            };
+            // 本の字体の面の名前は、一覧の本の字体を除いた探し方では見つからない。
+            let name = name.filter(|name| {
+                name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX) || self.is_installed(name)
+            });
+            let name = name.map(|name| super::svg::written_family(&name).to_string());
+            if let Some(name) = name.filter(|name| !names.contains(name)) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// この字の家族と太さ・斜体で本文の字が `probe` を引く面と、その家族の名前。本の字体は含めない。
+    /// 同じ問いは章の中で 1 度だけ解く。
+    pub(super) fn svg_script_family(
+        &mut self,
+        style: &ShapeStyle,
+        probe: char,
+    ) -> Option<(fontdb::ID, String)> {
+        use unicode_script::UnicodeScript as _;
+        let from_body = matches!(self.usable_family_of(style), FamilyChoice::Body);
+        let choice = match self.usable_family(style) {
+            FamilyChoice::Body => self.body_family(),
+            other => self.generic_choice(other),
+        };
+        let monospace = matches!(choice, FamilyChoice::Monospace);
+        let name = match choice {
+            FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name.to_string(),
+            FamilyChoice::Serif => self.generic_name(GenericFamily::Serif, Family::Serif),
+            FamilyChoice::SansSerif => {
+                self.generic_name(GenericFamily::SansSerif, Family::SansSerif)
+            }
+            FamilyChoice::Monospace => {
+                self.generic_name(GenericFamily::Monospace, Family::Monospace)
+            }
+            // 式の外の `math` は `usable_family` が解かないので、ここへは来ない。
+            FamilyChoice::Body
+            | FamilyChoice::Cursive
+            | FamilyChoice::Fantasy
+            | FamilyChoice::Math => return None,
+        };
+        let mincho = !monospace
+            && match style.mincho {
+                Some(mincho) if !from_body => mincho,
+                _ => self.setting_wants_mincho(),
+            };
+        let han = style.han.or(self.han).unwrap_or_else(|| self.fs.han());
+        let asked = (
+            name,
+            style.weight,
+            style.italic,
+            mincho,
+            monospace,
+            han,
+            probe,
+        );
+        if let Some(found) = self.svg_families.get(&asked) {
+            return found.clone();
+        }
+        if self.svg_families.len() >= MAX_SVG_FAMILIES {
+            return None;
+        }
+        let mut word = [0; 4];
+        let order = self.fs.candidates(
+            &[crate::fonts::BOOK_FAMILY_MARKER],
+            han,
+            &crate::font_order::Request {
+                family: Family::Name(&asked.0),
+                weight: Weight(style.weight),
+                stretch: Stretch::Normal,
+                style: if style.italic {
+                    Style::Italic
+                } else {
+                    Style::Normal
+                },
+                monospace,
+                mincho,
+            },
+            &[probe.script()],
+            probe.encode_utf8(&mut word),
+        );
+        let ids: Vec<fontdb::ID> = order.groups().flatten().copied().collect();
+        let found = ids.into_iter().find(|&id| {
+            self.fs
+                .db()
+                .face(id)
+                .is_some_and(|face| !crate::fonts::is_book_face(face))
+                && self.probe_has(id, probe)
+        });
+        let found = found.and_then(|id| {
+            let (name, _) = self.fs.db().face(id)?.families.first()?;
+            Some((id, name.clone()))
+        });
+        self.svg_families.insert(asked, found.clone());
+        found
     }
 
     /// `latin_font_family` の並びの、入っている最初の家族か総称。どれも無ければ `None`。
@@ -591,7 +1023,7 @@ impl Shaper<'_> {
             setting_families(list).find_map(|family| match family {
                 SettingFamily::Name(name) => self
                     .installed_name(name)
-                    .map(|found| FamilyChoice::Name(found.to_string())),
+                    .map(|found| FamilyChoice::Name(Arc::clone(found))),
                 SettingFamily::Serif => Some(self.generic_choice(FamilyChoice::Serif)),
                 SettingFamily::SansSerif => Some(self.generic_choice(FamilyChoice::SansSerif)),
                 SettingFamily::Monospace => Some(FamilyChoice::Monospace),
@@ -605,13 +1037,13 @@ impl Shaper<'_> {
     }
 
     /// 解いた家族の、指定の太さと斜体に近い面。字体の一覧を引くのは、家族・太さ・斜体ごとに 1 度。
-    fn face_of(&mut self, choice: &FamilyChoice, style: &RunStyle) -> Option<fontdb::ID> {
+    fn face_of(&mut self, choice: &FamilyChoice, style: &ShapeStyle) -> Option<fontdb::ID> {
         let choice = match choice {
             FamilyChoice::Body => self.body_family(),
             other => self.generic_choice(other.clone()),
         };
         let name = match choice {
-            FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name,
+            FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name.to_string(),
             FamilyChoice::Serif => self.generic_name(GenericFamily::Serif, Family::Serif),
             FamilyChoice::SansSerif => {
                 self.generic_name(GenericFamily::SansSerif, Family::SansSerif)
@@ -619,7 +1051,10 @@ impl Shaper<'_> {
             FamilyChoice::Monospace => {
                 self.generic_name(GenericFamily::Monospace, Family::Monospace)
             }
-            FamilyChoice::Body | FamilyChoice::Cursive | FamilyChoice::Fantasy => return None,
+            FamilyChoice::Body
+            | FamilyChoice::Cursive
+            | FamilyChoice::Fantasy
+            | FamilyChoice::Math => return None,
         };
         let db = self.fs.db();
         *self
@@ -639,21 +1074,119 @@ impl Shaper<'_> {
             })
     }
 
-    fn face_has(&mut self, id: fontdb::ID, c: char) -> bool {
-        use skrifa::MetadataProvider as _;
-        let db = self.fs.db();
-        *self.coverage.entry((id, c)).or_insert_with(|| {
-            db.with_face_data(id, |data, index| {
-                skrifa::FontRef::from_index(data, index)
-                    .is_ok_and(|font| font.charmap().map(c).is_some())
-            })
-            .unwrap_or(false)
+    /// `from-font`: 要素の字体の並びで最初に使う面の量を、数にしたもの。量れなければ `none`。
+    fn adjust_from_font(&mut self, style: &ShapeStyle) -> SizeAdjust {
+        let adjust = style.size_adjust;
+        // 継いだ値は、指定した要素の字体で量る。
+        let declaring = style.adjust_face.as_deref().map(|face| {
+            let mut own = style.clone();
+            (own.family, own.family_rest, own.weight, own.italic) = face.clone();
+            own
+        });
+        let style = declaring.as_ref().unwrap_or(style);
+        let choice = self.usable_family(style);
+        self.face_of(&choice, style)
+            .and_then(|id| self.aspect(id, adjust.metric))
+            .map_or(SizeAdjust::NONE, |aspect| adjust.with_number(aspect))
+    }
+
+    /// 面の量と字の大きさの比。量れなければ `None`。
+    fn aspect(&mut self, id: fontdb::ID, metric: AdjustMetric) -> Option<f32> {
+        if let Some(&found) = self.aspects.get(&(id, metric)) {
+            return found;
+        }
+        // 比がごく小さい面は、大きさを何十倍にもするので、量れない面として扱う。
+        let found = self.measure_aspect(id, metric).filter(|a| *a >= MIN_ASPECT);
+        if self.aspects.len() < 1024 {
+            self.aspects.insert((id, metric), found);
+        }
+        found
+    }
+
+    #[inline(never)]
+    fn measure_aspect(&mut self, id: fontdb::ID, metric: AdjustMetric) -> Option<f32> {
+        let font = self.fs.get_font(id)?;
+        let font = swash::FontRef::from_index(font.data(), font.index() as usize)?;
+        let metrics = font.metrics(&[]);
+        let units = f32::from(metrics.units_per_em);
+        if units <= 0.0 {
+            return None;
+        }
+        let glyph = |c: char| Some(font.charmap().map(c)).filter(|&g| g != 0);
+        let advances = font.glyph_metrics(&[]);
+        Some(match metric {
+            AdjustMetric::ExHeight if metrics.x_height > 0.0 => metrics.x_height / units,
+            // 計量の表に x の高さが無い面は、「x」の字の囲みから量る。
+            AdjustMetric::ExHeight => {
+                let x = glyph('x')?;
+                self.glyph_ink(id, x)?.0
+            }
+            AdjustMetric::CapHeight => metrics.cap_height / units,
+            AdjustMetric::ChWidth => advances.advance_width(glyph('0')?) / units,
+            AdjustMetric::IcWidth => advances.advance_width(glyph('水')?) / units,
+            AdjustMetric::IcHeight => advances.advance_height(glyph('水')?) / units,
         })
+    }
+
+    /// `font-size-adjust`: 字ごとに選んだ面の量に合わせて、大きさと送りとずれを掛け直す。
+    /// 量れない面の字はそのままにする。掛けた後の大きさは 1px から `size_cap` に収める。
+    #[inline(never)]
+    fn adjust_sizes(
+        &mut self,
+        raw: &mut [RawGlyph],
+        deltas: &mut [Option<UprightDelta>],
+        target: f32,
+        metric: AdjustMetric,
+    ) {
+        for (i, g) in raw.iter_mut().enumerate() {
+            let Some(aspect) = self.aspect(g.font_id, metric) else {
+                continue;
+            };
+            let factor = target / aspect;
+            if g.font_size <= 0.0 {
+                continue;
+            }
+            // 値の丸め（1000 分の 1）の分のずれは掛けない。`from-font` の元の面の大きさが変わらない。
+            if (factor - 1.0).abs() < 2e-3 {
+                continue;
+            }
+            let size = (g.font_size * factor).clamp(1.0, self.size_cap);
+            let factor = size / g.font_size;
+            g.font_size = size;
+            g.w *= factor;
+            g.x_offset *= factor;
+            g.y_offset *= factor;
+            if let Some(delta) = deltas.get_mut(i).and_then(Option::as_mut) {
+                delta.advance *= factor;
+                delta.x *= factor;
+                delta.y *= factor;
+            }
+        }
+    }
+
+    /// 面の字の表を読んだ数と、覚えた家族の問いの数。
+    #[cfg(test)]
+    pub(super) fn svg_reads(&self) -> (usize, usize) {
+        (self.fs.probe_count(), self.svg_families.len())
+    }
+
+    pub(super) fn face_has(&mut self, id: fontdb::ID, c: char) -> bool {
+        let db = self.fs.db();
+        *self
+            .coverage
+            .entry((id, c))
+            .or_insert_with(|| crate::fonts::face_has_char(db, id, c))
+    }
+
+    /// [`face_has`](Self::face_has) を、答えを字体の一覧と同じ間だけ持って。`c` は決まった字
+    /// （[`SVG_SCRIPT_PROBES`](super::SVG_SCRIPT_PROBES) の字と「漢」など）だけを渡す。
+    pub(super) fn probe_has(&mut self, id: fontdb::ID, c: char) -> bool {
+        self.fs.probe_has(id, c)
     }
 
     /// 設定の字体で組むときに引きうる面の全部。区間の家族に加えて、本文の家族を使う区間は、設定の
     /// 並びの入っている名前と総称、明朝の段の家族を入れる。
-    fn setting_faces(&mut self, style: &RunStyle) -> Vec<fontdb::ID> {
+    fn setting_faces(&mut self, style: &ShapeStyle) -> Vec<fontdb::ID> {
         let mut families = vec![self.usable_family(style)];
         if matches!(self.usable_family_of(style), FamilyChoice::Body) {
             let setting = std::mem::take(&mut self.body_setting);
@@ -661,7 +1194,7 @@ impl Shaper<'_> {
                 let choice = match family {
                     SettingFamily::Name(name) => self
                         .installed_name(name)
-                        .map(|found| FamilyChoice::Name(found.to_string())),
+                        .map(|found| FamilyChoice::Name(Arc::clone(found))),
                     SettingFamily::Serif => Some(FamilyChoice::Serif),
                     SettingFamily::SansSerif => Some(FamilyChoice::SansSerif),
                     SettingFamily::Monospace => Some(FamilyChoice::Monospace),
@@ -675,7 +1208,7 @@ impl Shaper<'_> {
                 let han = style.han.unwrap_or_else(|| self.region());
                 let mincho = crate::font_order::mincho(self.fs.os(), han)
                     .find(|name| self.is_installed(name));
-                families.extend(mincho.map(|name| FamilyChoice::Name(name.to_string())));
+                families.extend(mincho.map(|name| FamilyChoice::Name(name.into())));
             }
         }
         families
@@ -689,8 +1222,8 @@ impl Shaper<'_> {
     fn split_by_setting_fonts(
         &mut self,
         text: &str,
-        style: &RunStyle,
-    ) -> Option<Vec<(Rc<RunStyle>, String)>> {
+        style: &ShapeStyle,
+    ) -> Option<Vec<(Arc<ShapeStyle>, String)>> {
         if style.face_chosen {
             return None;
         }
@@ -720,10 +1253,31 @@ impl Shaper<'_> {
         } else {
             self.setting_faces(style)
         };
-        let book_faces: Vec<Option<fontdb::ID>> = style
+        // 本が名指しした家族ごとの面。組は、面ごとに持つ字を引く。
+        type BookFace<'a> = (Option<&'a GroupFace>, Option<fontdb::ID>);
+        let book_faces: Vec<Vec<BookFace<'_>>> = style
             .book_faces
             .iter()
-            .map(|(family, _)| self.face_of(family, style))
+            .map(|(family, group)| match (family, group) {
+                (
+                    FamilyChoice::Book {
+                        weights, italic, ..
+                    },
+                    Some(group),
+                ) => group
+                    .faces
+                    .iter()
+                    .map(|face| {
+                        let family = FamilyChoice::Book {
+                            name: face.actual.as_str().into(),
+                            weights: *weights,
+                            italic: *italic,
+                        };
+                        (Some(face), self.face_of(&family, style))
+                    })
+                    .collect(),
+                _ => vec![(None, self.face_of(family, style))],
+            })
             .collect();
         let choices: Vec<Option<usize>> = text
             .chars()
@@ -739,18 +1293,12 @@ impl Shaper<'_> {
                 if style.book_faces.is_empty() || own_faces.iter().any(|&id| self.face_has(id, c)) {
                     return Some(0);
                 }
-                let book =
-                    style
-                        .book_faces
-                        .iter()
-                        .zip(&book_faces)
-                        .position(|((_, ranges), id)| {
-                            (ranges.is_empty()
-                                || ranges
-                                    .iter()
-                                    .any(|(lo, hi)| (*lo..=*hi).contains(&u32::from(c))))
-                                && id.is_some_and(|id| self.face_has(id, c))
-                        });
+                let book = book_faces.iter().position(|faces| {
+                    faces.iter().any(|&(group_face, id)| {
+                        group_face.is_none_or(|face| face.covers(c))
+                            && id.is_some_and(|id| self.face_has(id, c))
+                    })
+                });
                 Some(book.map_or(0, |i| i + 2))
             })
             .collect();
@@ -770,16 +1318,20 @@ impl Shaper<'_> {
                     sub.family_rest = Vec::new();
                 }
                 book => {
-                    sub.family = style.book_faces[book - 2].0.clone();
+                    let (family, group) = &style.book_faces[book - 2];
+                    sub.family = family.clone();
+                    sub.faces = group
+                        .as_ref()
+                        .map(|group| FamilyList::from([(family.clone(), Some(Arc::clone(group)))]));
                     sub.family_rest = Vec::new();
                 }
             }
-            Rc::new(sub)
+            Arc::new(sub)
         };
         // 様式は行き先ごとに 1 度だけ作る。
-        let mut styles: Vec<Option<Rc<RunStyle>>> = vec![None; style.book_faces.len() + 2];
+        let mut styles: Vec<Option<Arc<ShapeStyle>>> = vec![None; style.book_faces.len() + 2];
         let mut styled =
-            |choice: usize| Rc::clone(styles[choice].get_or_insert_with(|| sub_style(choice)));
+            |choice: usize| Arc::clone(styles[choice].get_or_insert_with(|| sub_style(choice)));
         let mut parts = Vec::new();
         let mut run = String::new();
         for (c, choice) in text.chars().zip(&choices) {
@@ -794,24 +1346,41 @@ impl Shaper<'_> {
         Some(parts)
     }
 
+    /// 章の始まりに、量りの上限と、量った結果の覚えを戻す。章の結果が、前に組んだ章に左右されない。
+    pub(super) fn forget_measures(&mut self) {
+        self.cff_meter = CffMeter::default();
+        self.math_inks.clear();
+        self.front_ink.clear();
+    }
+
     /// 字形の描く形が、送る向きの前半分に収まるか。字ごとに 1 度だけ調べる。
     pub(super) fn ink_in_front(&mut self, g: &Glyph, upright: bool) -> bool {
         let fs = &*self.fs;
-        *self
+        let shared = self.shared;
+        let stopped = || shared.is_some_and(super::RunShared::cancelled);
+        let meter = &mut self.cff_meter;
+        let measured = *self
             .front_ink
             .entry((g.font_id, g.glyph_id, upright))
-            .or_insert_with(|| ink_in_front_half(fs, g.font_id, g.glyph_id, upright))
+            .or_insert_with(|| {
+                ink_in_front_half(fs, g.font_id, g.glyph_id, upright, meter, &stopped)
+            });
+        // 上限で量れなかった約物も、章に 1 回知らせる。
+        self.bounds_spent |= meter.take_over();
+        // 量れない本の字体は、約物を字の中央に置く繁体の地域では詰めず、ほかは詰める。
+        use crate::font_order::HanForm;
+        measured.unwrap_or(!matches!(self.han, Some(HanForm::Tc | HanForm::Hk)))
     }
 
     /// 分けて整形した `glyphs[from..]` を前とつないだ所の約物を詰める。`last` は前の部分までの、送りの
     /// ある最後の字の位置。部分ごとに前を探し直さないように、ここで進めて覚えておく。
-    fn tighten_parts(
+    pub(super) fn tighten_parts(
         &mut self,
         glyphs: &mut [Glyph],
         from: usize,
         last: &mut Option<usize>,
         vertical: bool,
-        style: &RunStyle,
+        style: &ShapeStyle,
     ) {
         if !style.spacing_trim {
             return;
@@ -846,6 +1415,215 @@ impl Shaper<'_> {
         }
     }
 
+    /// 前進幅のある字形が 1 つだけのまとまり（合字と、その上の記号）が何文字かを受け持つとき、
+    /// その字形の分け方を控える。
+    fn note_ligatures(
+        &mut self,
+        glyphs: &[Glyph],
+        text: &str,
+        base_offset: usize,
+        vertical: bool,
+        size: f32,
+    ) {
+        // 引き直しの中の整形の字形は、外側の区間の字形を置き換えるだけなので控えない。
+        if self.nested || size <= 0.0 || glyphs.iter().all(|g| g.char_len < 2) {
+            return;
+        }
+        let ascii = text.is_ascii();
+        self.starts.clear();
+        for cluster in glyphs.chunk_by(|a, b| a.char_offset == b.char_offset) {
+            let mut advancing = (0..cluster.len()).filter(|&i| cluster[i].advance > 0.0);
+            let (Some(at), None) = (advancing.next(), advancing.next()) else {
+                continue;
+            };
+            let Some(glyph) = cluster.get(at).filter(|g| g.char_len >= 2) else {
+                continue;
+            };
+            let key = crate::ligature::Key {
+                font: crate::fonts::FontId(glyph.font_id),
+                weight: crate::fonts::FontWeight(glyph.weight.0),
+                glyph: glyph.glyph_id,
+                chars: glyph.char_len,
+                upright: vertical && !glyph.rotated_in_vertical(),
+            };
+            let advance = glyph.advance / size;
+            let from = (glyph.char_offset as usize).saturating_sub(base_offset);
+            let to = from.saturating_add(usize::from(glyph.char_len));
+            let cluster_text = if ascii {
+                text.get(from..to)
+            } else {
+                if self.starts.is_empty() {
+                    self.starts
+                        .extend(text.char_indices().map(|(byte, _)| byte));
+                    self.starts.push(text.len());
+                }
+                match (self.starts.get(from), self.starts.get(to)) {
+                    (Some(&from), Some(&to)) => text.get(from..to),
+                    _ => None,
+                }
+            };
+            let cluster_text = cluster_text.unwrap_or_default();
+            match self.ligatures.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(SeenLigature {
+                        text: cluster_text.into(),
+                        chars: crate::ligature::part_lengths(cluster_text),
+                        advance,
+                        mixed: false,
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let seen = entry.into_mut();
+                    if !seen.mixed && *seen.text != *cluster_text {
+                        seen.mixed = crate::ligature::part_lengths(cluster_text) != seen.chars;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 組んだページに、章ごとの分け方の表を分け合って持たせる。`plain` は章の番号の本文を返す。同じ
+    /// 鍵で分け方の違う字の並びがある章だけ呼び、位置ごとに分け方を作る。
+    pub(super) fn keep_ligatures(
+        &mut self,
+        pages: &mut [crate::Page],
+        plain: &mut dyn FnMut(usize) -> Option<String>,
+    ) {
+        for chapter in pages.chunk_by_mut(|a, b| a.chapter_index == b.chapter_index) {
+            let table = self.chapter_table(chapter, plain);
+            for page in chapter {
+                page.ligatures = table.clone();
+            }
+        }
+    }
+
+    /// 1 章のページの字形から、分け方の表を作る。
+    fn chapter_table(
+        &mut self,
+        pages: &[crate::Page],
+        plain: &mut dyn FnMut(usize) -> Option<String>,
+    ) -> Option<Arc<crate::ligature::Table>> {
+        if self.ligatures.is_empty() {
+            return None;
+        }
+        let chapter = pages.first()?.chapter_index;
+        let number = u32::try_from(chapter).unwrap_or(u32::MAX);
+        let mut table = crate::ligature::Table::default();
+        let mut taken = HashSet::new();
+        // 分け方が位置で違う字形の、本文の位置と鍵。
+        let mut mixed = Vec::new();
+        for page in pages {
+            for &(chapter, at) in page.ligatures.iter().flat_map(|held| held.unsplit()) {
+                table.add_unsplit(chapter, at);
+            }
+            for item in page.items.read(..) {
+                let crate::DisplayItem::Glyph(g) = item else {
+                    continue;
+                };
+                if !g.may_be_ligature() {
+                    continue;
+                }
+                // 縦組みのページの中の横の行もあるので、立てた字と寝かせた字の両方を引く。
+                for upright in [false, true] {
+                    let key = crate::ligature::Key {
+                        font: g.font_id,
+                        weight: g.weight,
+                        glyph: g.glyph_id,
+                        chars: g.char_len,
+                        upright,
+                    };
+                    let Some(seen) = self.ligatures.get(&key) else {
+                        continue;
+                    };
+                    if seen.mixed {
+                        mixed.push((g.char_offset, key));
+                    } else if taken.insert(key) {
+                        let (advance, chars) = (seen.advance, seen.chars.clone());
+                        if let Some(chars) = chars {
+                            let split = self.split(key, advance, chars);
+                            table.push(number, key, None, split);
+                        }
+                    }
+                }
+            }
+        }
+        if !mixed.is_empty() {
+            // 位置の順に、本文を 1 回だけ進みながら字の並びを取り出す。
+            mixed.sort_unstable_by_key(|&(at, key)| (at, key.chars));
+            let text = plain(chapter).unwrap_or_default();
+            let mut rest = text.char_indices();
+            let mut passed = 0usize;
+            let mut here = rest.next();
+            for (at, key) in mixed {
+                while passed < at as usize && here.is_some() {
+                    here = rest.next();
+                    passed += 1;
+                }
+                let Some((from, _)) = here else {
+                    break;
+                };
+                let tail = &text[from..];
+                let length = tail
+                    .char_indices()
+                    .nth(usize::from(key.chars))
+                    .map_or(tail.len(), |(byte, _)| byte);
+                let Some(chars) = crate::ligature::part_lengths(&tail[..length]) else {
+                    continue;
+                };
+                if let Some(seen) = self.ligatures.get(&key) {
+                    let advance = seen.advance;
+                    let split = self.split(key, advance, chars);
+                    table.push(number, key, Some(at), split);
+                }
+            }
+        }
+        if table.is_empty() {
+            return None;
+        }
+        table.finish();
+        Some(Arc::new(table))
+    }
+
+    fn split(
+        &mut self,
+        key: crate::ligature::Key,
+        advance: f32,
+        chars: Box<[u16]>,
+    ) -> crate::ligature::Split {
+        // 立てた字は、字体の横の位置を使えないので等分する。
+        let carets = (!key.upright)
+            .then(|| self.font_carets(key, advance, chars.len() - 1))
+            .flatten();
+        crate::ligature::Split {
+            chars,
+            advance,
+            carets,
+        }
+    }
+
+    /// [`crate::ligature::font_carets`] を、鍵と数ごとに 1 度だけ字体から読む。
+    fn font_carets(
+        &mut self,
+        key: crate::ligature::Key,
+        advance: f32,
+        count: usize,
+    ) -> Option<Box<[f32]>> {
+        let fs = &self.fs;
+        self.carets
+            .entry((key, count))
+            .or_insert_with(|| {
+                fs.db()
+                    .with_face_data(key.font.0, |data, index| {
+                        crate::ligature::font_carets(
+                            data, index, key.glyph, key.weight, advance, count,
+                        )
+                    })
+                    .flatten()
+            })
+            .clone()
+    }
+
+    /// 整形して、塗りを付けた字形を返す。
     pub(super) fn shape(
         &mut self,
         text: &str,
@@ -854,56 +1632,243 @@ impl Shaper<'_> {
         style: &RunStyle,
         base_offset: usize,
     ) -> Vec<Glyph> {
-        // unicode-range: runs outside the primary face's range
-        // shape with the fallback family.
-        if !style.unicode_ranges.is_empty()
-            && text.chars().any(|c| {
-                !style
-                    .unicode_ranges
-                    .iter()
-                    .any(|(lo, hi)| (*lo..=*hi).contains(&(c as u32)))
-            })
-        {
-            let covered = |c: char| {
-                style
-                    .unicode_ranges
-                    .iter()
-                    .any(|(lo, hi)| (*lo..=*hi).contains(&(c as u32)))
-            };
-            let mut out = Vec::new();
-            let mut last = None;
-            let mut run = String::new();
-            let mut run_covered = None::<bool>;
-            let mut run_offset = base_offset;
-            for (offset, c) in (base_offset..).zip(text.chars()) {
-                let cov = covered(c);
-                if run_covered.is_some_and(|rc| rc != cov) && !run.is_empty() {
-                    let mut sub = style.clone();
-                    if run_covered == Some(false) {
-                        sub.family = style.fallback_family.clone();
-                    }
-                    sub.unicode_ranges = Vec::new();
-                    let from = out.len();
-                    out.extend(self.shape(&run, size, vertical, &sub, run_offset));
-                    self.tighten_parts(&mut out, from, &mut last, vertical, style);
-                    run.clear();
-                    run_offset = offset;
-                }
-                run_covered = Some(cov);
-                run.push(c);
+        let mut glyphs = self.shape_run(text, size, vertical, &style.shape, base_offset);
+        paint(&mut glyphs, style);
+        self.note_missing(&glyphs);
+        glyphs
+    }
+
+    /// 返す字形のうち、字が無くて空白か代わりの字になるものの字を控える。整形の途中の引き直しは
+    /// 使わないことがあるので、呼び手に返すものだけを見る。
+    fn note_missing(&mut self, glyphs: &[Glyph]) {
+        for g in glyphs {
+            let missing = g.glyph_id == 0 || self.missing_marks.contains(&(g.font_id, g.glyph_id));
+            if missing
+                && g.ch != '\u{fffd}'
+                && crate::fonts::needs_glyph(g.ch)
+                && self.missing.len() < MAX_MISSING_CHARS
+            {
+                self.missing.insert(g.ch);
             }
-            if !run.is_empty() {
-                let mut sub = style.clone();
-                if run_covered == Some(false) {
-                    sub.family = style.fallback_family.clone();
-                }
-                sub.unicode_ranges = Vec::new();
-                let from = out.len();
-                out.extend(self.shape(&run, size, vertical, &sub, run_offset));
-                self.tighten_parts(&mut out, from, &mut last, vertical, style);
-            }
-            return out;
         }
+    }
+
+    /// 控えた字を戻す。試すだけの整形の前に [`Shaper::take_missing`] で取り出し、後で戻す。
+    pub(super) fn restore_missing(&mut self, noted: std::collections::BTreeSet<char>) {
+        self.missing = noted;
+    }
+
+    /// 字形の形と位置を決める。色・リンク・下線などの塗り（`PaintStyle`）は付けないので、呼び手が
+    /// `paint` で後から付ける。
+    /// `from-font` の区間。整形の本体に足さないように、埋め込まない。
+    #[inline(never)]
+    fn shape_run_from_font(
+        &mut self,
+        text: &str,
+        size: f32,
+        vertical: bool,
+        style: &ShapeStyle,
+        base_offset: usize,
+    ) -> Vec<Glyph> {
+        let mut fixed = style.clone();
+        fixed.size_adjust = self.adjust_from_font(style);
+        self.shape_run(text, size, vertical, &fixed, base_offset)
+    }
+
+    /// 指定の本の面がほどけないとき、その面を無い家族にした指定。CSS の次の名前で組む。
+    /// ほどくのは、その家族で組むときだけ。
+    fn without_unreadable(&mut self, style: &ShapeStyle) -> Option<ShapeStyle> {
+        // 名前の順の並びは、整形が面ごとにほどけない面を飛ばす。
+        if style.faces.is_some() || !self.is_unreadable(&style.family) {
+            return None;
+        }
+        self.native.note_broken_face();
+        let absent = || FamilyChoice::Name("".into());
+        let mut sub = style.clone();
+        sub.family = absent();
+        for family in &mut sub.family_rest {
+            if self.is_unreadable(family) {
+                *family = absent();
+            }
+        }
+        Some(sub)
+    }
+
+    /// `style` の名前の順の面の並び。同じ指定には同じ並びを返す。
+    fn member_faces(&mut self, list: &FamilyList, style: &ShapeStyle) -> Arc<GroupFaces> {
+        // 幅があいまいな字を和文の字体にするか。要素の言語、本と設定の言語、欧文の本の順で決める。
+        let cjk = !style.han_off && (style.han.or(self.han).is_some() || !self.latin);
+        let same = |found: &&Arc<GroupFaces>| {
+            found.weight == style.weight
+                && found.italic == style.italic
+                && found.cjk == cjk
+                && found.list.len() == list.len()
+                && found.list.iter().zip(list.iter()).all(|(a, b)| {
+                    a.0 == b.0 && a.1.as_ref().map(Arc::as_ptr) == b.1.as_ref().map(Arc::as_ptr)
+                })
+        };
+        if let Some(found) = self.groups.iter().find(same) {
+            return Arc::clone(found);
+        }
+        let found = Arc::new(self.list_members(list, style, cjk));
+        self.groups.push(Arc::clone(&found));
+        found
+    }
+
+    fn list_members(&mut self, list: &FamilyList, style: &ShapeStyle, cjk: bool) -> GroupFaces {
+        let mut members = Vec::new();
+        let mut tail = FamilyChoice::Body;
+        let mut deferred = None;
+        for (at, (family, group)) in list.iter().enumerate() {
+            match family {
+                FamilyChoice::Book {
+                    name,
+                    weights,
+                    italic,
+                } => {
+                    let matched = style
+                        .weight
+                        .clamp(weights.0.min(weights.1), weights.0.max(weights.1));
+                    // 太字の無い本の面は、太字をシステムや利用者の字体に任せたあとで引く。
+                    if self.has_other_fonts && style.weight >= 600 && matched < 600 {
+                        deferred.get_or_insert(matched);
+                        continue;
+                    }
+                    let italic = Some(*italic);
+                    match group {
+                        Some(group) => {
+                            for (face, range) in group.faces.iter().enumerate() {
+                                if let Some(id) = self.book_id(&range.actual) {
+                                    let cover = Cover::Range(Arc::clone(group), face);
+                                    members.push(Member { id, cover, italic });
+                                }
+                            }
+                        }
+                        None => {
+                            if let Some(id) = self.book_id(name) {
+                                let cover = Cover::All;
+                                members.push(Member { id, cover, italic });
+                            }
+                        }
+                    }
+                }
+                FamilyChoice::Name(name) => {
+                    if !self.is_installed(name) {
+                        continue;
+                    }
+                    // 後ろに本の面があるときだけ、この名前の面を並びに入れて先へ進む。
+                    let more = list[at + 1..]
+                        .iter()
+                        .any(|(family, _)| matches!(family, FamilyChoice::Book { .. }));
+                    if !more {
+                        tail = family.clone();
+                        break;
+                    }
+                    if let Some(id) = self.face_of(family, style) {
+                        let cover = Cover::All;
+                        members.push(Member {
+                            id,
+                            cover,
+                            italic: None,
+                        });
+                    }
+                }
+                FamilyChoice::Math => {}
+                generic => {
+                    tail = generic.clone();
+                    break;
+                }
+            }
+        }
+        // 本文の家族で引く欧文の字は、欧文の字体の設定があればそれが先。
+        if tail == FamilyChoice::Body {
+            let latin = self.latin_family();
+            if let Some(id) = latin.and_then(|latin| self.face_of(&latin, style)) {
+                members.push(Member {
+                    id,
+                    cover: Cover::Latin { cjk },
+                    italic: None,
+                });
+            }
+        }
+        let (by_id, owners) = GroupFaces::index(&members);
+        GroupFaces {
+            by_id,
+            owners,
+            list: Arc::clone(list),
+            weight: style.weight,
+            italic: style.italic,
+            cjk,
+            members: members.into(),
+            tail,
+            deferred,
+        }
+    }
+
+    /// 本の面の内部の名前の、字体の一覧の番号。
+    fn book_id(&mut self, name: &str) -> Option<fontdb::ID> {
+        let db = self.fs.db();
+        let ids = self.book_ids.get_or_insert_with(|| {
+            db.faces()
+                .filter(|face| crate::fonts::is_book_face(face))
+                .flat_map(|face| {
+                    face.families
+                        .iter()
+                        .map(move |(name, _)| (name.clone(), face.id))
+                })
+                .collect()
+        });
+        ids.get(name).copied()
+    }
+
+    /// `style` の並びにある本の面 `id` の、内部の名前と宣言の傾き。
+    fn listed_book_face(&mut self, style: &ShapeStyle, id: fontdb::ID) -> Option<(Arc<str>, bool)> {
+        let members = self.member_faces(style.faces.as_ref()?, style);
+        let italic = members.members.iter().find(|m| m.id == id)?.italic?;
+        let name = self.fs.db().face(id)?.families.first()?.0.as_str().into();
+        Some((name, italic))
+    }
+
+    /// 初めて読むときにほどく本の面で、ほどけないか。
+    fn is_unreadable(&mut self, family: &FamilyChoice) -> bool {
+        let FamilyChoice::Book { name, .. } = family else {
+            return false;
+        };
+        if !self.own.is_lazy(name) {
+            return false;
+        }
+        if let Some(&broken) = self.lazy_faces.get(name) {
+            return broken;
+        }
+        let id = self.book_id(name);
+        let broken = id.is_some_and(|id| self.fs.get_font(id).is_none());
+        self.lazy_faces.insert(Arc::clone(name), broken);
+        broken
+    }
+
+    fn shape_run(
+        &mut self,
+        text: &str,
+        size: f32,
+        vertical: bool,
+        style: &ShapeStyle,
+        base_offset: usize,
+    ) -> Vec<Glyph> {
+        // `from-font` は、分けた区間でも同じ値になるように、要素の字体の量を先に数にする。
+        if style.size_adjust.is_from_font() {
+            return self.shape_run_from_font(text, size, vertical, style, base_offset);
+        }
+        // 取り消された呼び出しの結果は捨てるので、字体をほどく前にやめる。
+        if self.own.has_lazy() && self.shared.is_some_and(super::RunShared::cancelled) {
+            return Vec::new();
+        }
+        if self.own.has_lazy() {
+            if let Some(sub) = self.without_unreadable(style) {
+                return self.shape_run(text, size, vertical, &sub, base_offset);
+            }
+        }
+        #[cfg(test)]
+        SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
         // U+001C〜U+001E・U+0085・U+2028・U+2029 は、向きを決める規則で段落の区切りになる。
         // 組版では区切りでなく空白として組む（もとの組み方を変えない）。
         // 1 文字を 1 文字（空白）に置き換えるので、文字の位置は変わらない。
@@ -923,22 +1888,34 @@ impl Shaper<'_> {
             let mut offset = base_offset;
             for (sub, run) in parts {
                 let from = out.len();
-                out.extend(self.shape(&run, size, vertical, &sub, offset));
+                out.extend(self.shape_run(&run, size, vertical, &sub, offset));
                 self.tighten_parts(&mut out, from, &mut last, vertical, style);
                 offset += run.chars().count();
             }
             return out;
         }
+        let members = style
+            .faces
+            .as_ref()
+            .map(|list| self.member_faces(list, style));
+        // 代わりの字体を引く家族。名前の順の並びがあれば、並びの先の家族。
+        let asked_family = match &members {
+            Some(members) => &members.tail,
+            None => self.usable_family_of(style),
+        };
         // 頭の家族が本文の家族になるか（CSS の `serif` と、名指しがどれも無いときなど）。
-        let from_body = matches!(self.usable_family_of(style), FamilyChoice::Body);
+        let from_body = matches!(asked_family, FamilyChoice::Body);
         // 本の字体の面を引く太さと、システムや利用者の字体に任せる場合。
-        let chosen = self.usable_family(style);
+        let chosen = match &members {
+            Some(members) => self.resolve_usable(members.tail.clone(), style),
+            None => self.usable_family(style),
+        };
         let mut weight = style.weight;
         // 本の字体に太字が無くてシステムや利用者の字体に任せた面と、その面の太さ。
         let mut left_to_system: Option<(FamilyChoice, u16)> = None;
         let family_name = match &chosen {
             FamilyChoice::Name(name) => Some(name.clone()),
-            FamilyChoice::Book { name, weights } => {
+            FamilyChoice::Book { name, weights, .. } => {
                 let matched = style
                     .weight
                     .clamp(weights.0.min(weights.1), weights.0.max(weights.1));
@@ -950,7 +1927,7 @@ impl Shaper<'_> {
                     // 要求が 600〜900 のどれでも 700 で引くのは、本の字体に太字が無いときの結果を、
                     // 太さによらず同じに保つため（900 の面を持つ家族だけが、900 で別の面になることを避ける）。
                     weight = 700;
-                    Some(String::new())
+                    Some("".into())
                 } else {
                     weight = self.book_weight(name, style.weight);
                     Some(name.clone())
@@ -958,6 +1935,11 @@ impl Shaper<'_> {
             }
             _ => None,
         };
+        // 並びに太字の無い本の面があれば、先に残りの字体の太字で組み、無い字を本の面で引き直す。
+        if let Some(matched) = members.as_ref().and_then(|members| members.deferred) {
+            left_to_system = Some((style.family.clone(), matched));
+            weight = 700;
+        }
         // 等幅の道は、家族の名前でなく旗で決める。家族は、解いた総称の名前で渡す。
         let monospace = matches!(chosen, FamilyChoice::Monospace);
         let monospace_name =
@@ -976,7 +1958,8 @@ impl Shaper<'_> {
                 | FamilyChoice::Book { .. }
                 | FamilyChoice::Body
                 | FamilyChoice::Cursive
-                | FamilyChoice::Fantasy,
+                | FamilyChoice::Fantasy
+                | FamilyChoice::Math,
             ) => {
                 debug_assert!(false, "解いていない家族");
                 Family::Serif
@@ -1004,7 +1987,13 @@ impl Shaper<'_> {
             if tag.len() == 4 && !skipped {
                 let mut bytes = [0u8; 4];
                 bytes.copy_from_slice(tag.as_bytes());
-                features.push((bytes, u32::from(*value != 0)));
+                // `ssty` の値は代わりの字形の番号なので、そのまま渡す。ほかは入れるか切るか。
+                let value = if tag == "ssty" {
+                    *value
+                } else {
+                    u32::from(*value != 0)
+                };
+                features.push((bytes, value));
             }
         }
         let stretch = if (style.font_stretch - 100.0).abs() > 0.5 {
@@ -1030,7 +2019,15 @@ impl Shaper<'_> {
                 Some(mincho) if !from_body => mincho,
                 _ => self.setting_wants_mincho(),
             };
+        // 本の字体の面の傾きは、家族を選んだ宣言の値。並びの面は、面ごとに宣言の値を持つ。
+        let declared_italic = match &chosen {
+            FamilyChoice::Book { italic, .. } => Some(*italic),
+            _ => None,
+        };
         let spec = super::native_shaper::Spec {
+            group: members.as_ref(),
+            declared_italic,
+            asked: Weight(style.weight),
             size,
             family,
             monospace,
@@ -1045,9 +2042,9 @@ impl Shaper<'_> {
             stop: self.shared,
             top_to_bottom: false,
         };
-        let raw: Vec<RawGlyph> = self
-            .native
-            .shape_line(self.fs, text, &spec, &ShapeLevels::Detect);
+        let mut raw: Vec<RawGlyph> =
+            self.native
+                .shape_line(self.fs, text, &spec, &ShapeLevels::Detect);
         // 整形は途中の語で抜けることがある。途中までの字形は、本文と突き合わせずに捨てる。
         if self.shared.is_some_and(super::RunShared::cancelled) {
             return Vec::new();
@@ -1059,33 +2056,31 @@ impl Shaper<'_> {
             .filter(|(tag, value)| *value != 0 && VERTICAL_FEATURES.contains(&tag.as_str()))
             .filter_map(|(tag, _)| Some((tag.as_bytes().try_into().ok()?, 1)))
             .collect();
-        let deltas = if vertical && !upright_features.is_empty() {
+        let mut deltas = if vertical && !upright_features.is_empty() {
             self.upright_deltas(text, &spec, &upright_features, &raw)
         } else {
             Vec::new()
         };
+        if let Some(target) = style.size_adjust.number() {
+            self.adjust_sizes(&mut raw, &mut deltas, target, style.size_adjust.metric);
+        }
         // 立てる字の差。字の位置と字形で引くので、後で別の字体に引き直した字形には当たらない。
         let mut shifts: HashMap<(u32, fontdb::ID, u16), UprightDelta> = HashMap::new();
         // Byte offset -> char index map, built once: counting
         // chars per glyph made shaping quadratic in run length.
         // ASCII のみの区間はバイト位置と文字位置が一致するため表を作らない。
         let is_ascii = text.is_ascii();
-        let char_map: Vec<(usize, usize)> = if is_ascii {
-            Vec::new()
+        // バイト位置ごとの、その位置より前に始まる字の数。字形の数だけ引くので、二分探索しない。
+        let (char_map, char_count) = if is_ascii {
+            (Vec::new(), text.len())
         } else {
-            text.char_indices()
-                .enumerate()
-                .map(|(ci, (byte, _))| (byte, ci))
-                .collect()
+            char_positions(text)
         };
         let char_at = |byte: usize| -> usize {
             if is_ascii {
                 byte
             } else {
-                match char_map.binary_search_by_key(&byte, |&(b, _)| b) {
-                    Ok(i) => char_map[i].1,
-                    Err(i) => i,
-                }
+                char_map.get(byte).map_or(char_count, |&n| n as usize)
             }
         };
         let effects = DisplayEffects {
@@ -1094,26 +2089,20 @@ impl Shaper<'_> {
             clip: style.clip.clone(),
             filter: style.filter.clone(),
             mask: style.mask.clone(),
+            mask_luminance: style.mask_luminance,
             ..DisplayEffects::default()
         }
         .into_arc();
         // 区間の字形は、まれな装飾を 1 つの `GlyphDeco` で共有する（全部が既定なら作らない）。
+        self.line_heights_seen |= style.line_height != 0.0;
         let deco = GlyphDeco {
-            link: style.link.clone(),
-            emphasis: None,
-            emphasis_under: false,
-            underline: style.underline,
-            overline: style.overline,
-            line_through: style.line_through,
-            background: style.background,
-            decoration_style: style.decoration_style,
-            decoration_color: style.decoration_color,
-            decoration_thickness: style.decoration_thickness,
             baseline_shift: style.baseline_shift,
+            line_height: style.line_height,
+            ..GlyphDeco::default()
         };
         let deco: Option<Arc<GlyphDeco>> = (!deco.is_default()).then(|| Arc::new(deco));
         // Snap to character boundaries so a range from the shaper can never split a character.
-        let mut glyphs = Vec::with_capacity(if is_ascii { text.len() } else { char_map.len() });
+        let mut glyphs = Vec::with_capacity(char_count);
         // いまのまとまり（同じ位置から始まる字形）が、字体の前進幅 0 をそのまま使うか。
         let mut cluster = (usize::MAX, false);
         for (i, g) in raw.iter().enumerate() {
@@ -1136,23 +2125,31 @@ impl Shaper<'_> {
                 font_size: g.font_size,
                 weight: g.font_weight,
                 flags: g.cache_key_flags,
-                advance: if keeps { g.w } else { size },
+                advance: if keeps {
+                    g.w
+                } else if style.size_adjust.is_none() {
+                    size
+                } else {
+                    g.font_size
+                },
                 // 字の大きさを空けた字形は、整形のずれを使わず、空けた場所に置く。
                 offset: if keeps {
                     offset_units(g.x_offset, -g.y_offset)
                 } else {
                     [0, 0]
                 },
-                color: style.color,
+                color: PaintStyle::UNPAINTED,
                 deco: deco.clone(),
                 ch,
-                annotation: style.annotation,
-                turned: false,
-                joined: false,
-                before_soft_hyphen: false,
-                wrap: crate::layout::word_joins::WordWrap::of(style.break_all, style.overflow_wrap),
+                marks: GlyphMarks::default().with_annotation(style.annotation),
+                level: 0,
+                wrap: crate::layout::word_joins::WordWrap::of(
+                    style.line_anywhere,
+                    style.break_all,
+                    style.overflow_wrap,
+                ),
                 effects: effects.clone(),
-                z_index: style.z_index,
+                z_index: 0,
             };
             // `‼⁇⁈⁉` は区切り約物で全角だが、字体の横の幅は狭いことがある。縦で立てるときは 1 字分を
             // 送り、幅の中央に置く。
@@ -1202,7 +2199,6 @@ impl Shaper<'_> {
             let mut book_style = style.clone();
             book_style.family = book;
             book_style.weight = matched;
-            book_style.unicode_ranges = Vec::new();
             // 一続きの組み直しは、圏点も付けるので、`emphasis` は元のまま。字ごとの引き直しは字だけ。
             let mut again_style = book_style.clone();
             book_style.emphasis = false;
@@ -1223,7 +2219,7 @@ impl Shaper<'_> {
             if visible > 0 && thin_flags.iter().filter(|t| **t).count() == visible {
                 // どの字も、太字の無い面で組まれた。本の字体で組み直して、字がすべて有ればそれを使う。
                 again_style.emphasis = style.emphasis;
-                let again = self.shape(text, size, vertical, &again_style, base_offset);
+                let again = self.shape_run(text, size, vertical, &again_style, base_offset);
                 if again
                     .iter()
                     .all(|g| g.glyph_id != 0 || g.ch.is_whitespace())
@@ -1249,7 +2245,7 @@ impl Shaper<'_> {
                     // 正立の字のずれの向きは、外側の区間でまとめて直す。
                     let nested = std::mem::replace(&mut self.nested, true);
                     self.nested_shifts.clear();
-                    let found = self.shape(&cluster, size, vertical, &book_style, 0);
+                    let found = self.shape_run(&cluster, size, vertical, &book_style, 0);
                     self.nested = nested;
                     let found_shifts = std::mem::take(&mut self.nested_shifts);
                     if found.len() == j - i {
@@ -1299,11 +2295,15 @@ impl Shaper<'_> {
             let mut mark_style = style.clone();
             mark_style.emphasis = false;
             if let Some(replacement) = self
-                .shape("\u{fffd}", size, vertical, &mark_style, 0)
+                .shape_run("\u{fffd}", size, vertical, &mark_style, 0)
                 .into_iter()
                 .next()
                 .filter(|g| g.glyph_id != 0)
             {
+                let mark = (replacement.font_id, replacement.glyph_id);
+                if !self.missing_marks.contains(&mark) {
+                    self.missing_marks.push(mark);
+                }
                 for g in &mut glyphs {
                     if g.glyph_id == 0 && !g.ch.is_whitespace() {
                         g.font_id = replacement.font_id;
@@ -1329,6 +2329,8 @@ impl Shaper<'_> {
                 self.ink_in_front(g, upright)
             });
         }
+        // 字間を足す前の前進幅で控える。
+        self.note_ligatures(&glyphs, text, base_offset, vertical, size);
         if style.letter_spacing != 0.0 {
             // 記号は前進幅を持たないので広げない。まとまりの中で直前の前進幅のある字形に付くので、
             // その字形に足した分だけ戻して重ねる。
@@ -1357,21 +2359,13 @@ impl Shaper<'_> {
         if style.emphasis {
             let mut mark_style = style.clone();
             mark_style.emphasis = false;
-            mark_style.link = None;
-            mark_style.underline = false;
-            mark_style.overline = false;
-            mark_style.line_through = false;
-            mark_style.background = None;
             let mark_text = style.emphasis_mark.as_deref().unwrap_or("・");
             if let Some(mut mark) = self
-                .shape(mark_text, size * 0.5, vertical, &mark_style, 0)
+                .shape_run(mark_text, size * 0.5, vertical, &mark_style, 0)
                 .into_iter()
                 .next()
             {
-                mark.annotation = true;
-                if let Some(color) = style.emphasis_color {
-                    mark.color = color;
-                }
+                mark.marks.set_annotation(true);
                 // 圏点は空白と約物（句読点・かっこなど）以外の字形にだけ付ける。印を足した装飾を 1 つだけ作り、
                 // 空白以外の字形で共有する（空白の字形は元の装飾のまま）。
                 let with_mark = Arc::new(GlyphDeco {
@@ -1465,7 +2459,7 @@ impl Shaper<'_> {
     /// 縦組みの `“”` の字形を決める。字体が縦用の字形（`vert` による置き換え）を持てばそのまま立て、
     /// 持たなければ `〝〟`（U+301D・U+301F）の縦用の字形に替えて立て、それも無ければ `turned` を立てて
     /// 横倒しにする。字の位置の番号と `ch`（本文の字）は元の `“”` のままにする。
-    fn vertical_double_quotes(&mut self, glyphs: &mut [Glyph], size: f32, style: &RunStyle) {
+    fn vertical_double_quotes(&mut self, glyphs: &mut [Glyph], size: f32, style: &ShapeStyle) {
         for g in glyphs.iter_mut() {
             let substitute = match g.ch {
                 '\u{201c}' => '\u{301d}',
@@ -1482,12 +2476,19 @@ impl Shaper<'_> {
             }
             let mut mark_style = style.clone();
             mark_style.emphasis = false;
-            mark_style.link = None;
-            mark_style.unicode_ranges = Vec::new();
+            // 代わりの字形は、元の字形と同じ面で引く。
+            if let Some((name, italic)) = self.listed_book_face(style, g.font_id) {
+                mark_style.family = FamilyChoice::Book {
+                    name,
+                    weights: (style.weight, style.weight),
+                    italic,
+                };
+                mark_style.faces = None;
+            }
             let mut buf = [0u8; 4];
             let plain = self.cmap_glyph(g.font_id, substitute);
             let found = self
-                .shape(substitute.encode_utf8(&mut buf), size, true, &mark_style, 0)
+                .shape_run(substitute.encode_utf8(&mut buf), size, true, &mark_style, 0)
                 .into_iter()
                 .next()
                 .filter(|f| {
@@ -1501,7 +2502,7 @@ impl Shaper<'_> {
                     g.flags = f.flags;
                     g.advance = f.advance;
                 }
-                None => g.turned = true,
+                None => g.marks.set_turned(true),
             }
         }
     }
@@ -1522,7 +2523,7 @@ impl Shaper<'_> {
         text: &str,
         base_offset: usize,
         size: f32,
-        style: &RunStyle,
+        style: &ShapeStyle,
     ) {
         let upright = style.text_orientation == TextOrientation::Upright;
         // 字の位置からバイトの位置を引く表。ダッシュがあるときに 1 度だけ作る。
@@ -1532,7 +2533,6 @@ impl Shaper<'_> {
         mark_style.letter_spacing = 0.0;
         mark_style.word_spacing = 0.0;
         mark_style.emphasis = false;
-        mark_style.link = None;
         let mut set = Vec::with_capacity(glyphs.len());
         for mut g in std::mem::take(glyphs) {
             if g.glyph_id != 0 && is_oriented_mark(g.ch) {
@@ -1565,12 +2565,12 @@ impl Shaper<'_> {
                 let mut each = Vec::new();
                 for (i, (from, c)) in cluster.char_indices().enumerate() {
                     let one = &cluster[from..from + c.len_utf8()];
-                    each.extend(self.shape_again(one, size, true, &mark_style, offset + i));
+                    each.extend(self.shape_run_again(one, size, true, &mark_style, offset + i));
                 }
                 each
             } else {
                 // 字体が横では合字にしないときは、何個かの字形になる。それぞれを回せば線はつながる。
-                self.shape_again(cluster, size, false, &mark_style, offset)
+                self.shape_run_again(cluster, size, false, &mark_style, offset)
             };
             if found.is_empty() || found.iter().any(|f| f.glyph_id == 0) {
                 set.push(g);
@@ -1578,7 +2578,7 @@ impl Shaper<'_> {
             }
             set.extend(found.into_iter().map(|mut f| {
                 if !upright {
-                    f.turned = true;
+                    f.marks.set_turned(true);
                     f.flags.set_centred_across(true);
                 }
                 f
@@ -1588,11 +2588,11 @@ impl Shaper<'_> {
     }
 
     /// 面の `vert`・`vrt2` の置き換え。面ごとに 1 度だけ読む。
-    fn vertical_forms(&mut self, id: fontdb::ID) -> Rc<VerticalForms> {
+    fn vertical_forms(&mut self, id: fontdb::ID) -> Arc<VerticalForms> {
         let fs = &mut *self.fs;
         self.vertical_forms
             .entry(id)
-            .or_insert_with(|| Rc::new(crate::fonts::vertical_forms_of(fs, id)))
+            .or_insert_with(|| Arc::new(crate::fonts::vertical_forms_of(fs, id)))
             .clone()
     }
 
@@ -1610,11 +2610,11 @@ impl Shaper<'_> {
                     g.glyph_id = plain;
                 }
             }
-            g.turned = true;
+            g.marks.set_turned(true);
             g.flags.set_centred_across(true);
         } else if !vertical {
             // 欧文用に替わった字形なら、字体の字の縦用の字形を使う。
-            match plain.and_then(|plain| forms.by_source.get(&plain).copied()) {
+            match plain.and_then(|plain| forms.substitute(plain)) {
                 Some(found) => {
                     g.glyph_id = found;
                     if let Some(advance) = crate::fonts::advance_of(self.fs, g.font_id, found) {
@@ -1622,7 +2622,7 @@ impl Shaper<'_> {
                     }
                 }
                 None if !upright => {
-                    g.turned = true;
+                    g.marks.set_turned(true);
                     g.flags.set_centred_across(true);
                 }
                 None => {}
@@ -1631,6 +2631,21 @@ impl Shaper<'_> {
     }
 
     /// 整形した字を、向きを変えて引き直す。同じ字の 2 度の整形が、整形の余地を 2 重に引かない。
+    fn shape_run_again(
+        &mut self,
+        text: &str,
+        size: f32,
+        vertical: bool,
+        style: &ShapeStyle,
+        base_offset: usize,
+    ) -> Vec<Glyph> {
+        let before = self.native.remaining();
+        let glyphs = self.shape_run(text, size, vertical, style, base_offset);
+        self.native.restore_remaining(before);
+        glyphs
+    }
+
+    /// 整形した字を、同じ指定で組み直し、塗りを付ける。
     pub(super) fn shape_again(
         &mut self,
         text: &str,
@@ -1639,9 +2654,8 @@ impl Shaper<'_> {
         style: &RunStyle,
         base_offset: usize,
     ) -> Vec<Glyph> {
-        let before = self.native.remaining();
-        let glyphs = self.shape(text, size, vertical, style, base_offset);
-        self.native.restore_remaining(before);
+        let mut glyphs = self.shape_run_again(text, size, vertical, &style.shape, base_offset);
+        paint(&mut glyphs, style);
         glyphs
     }
 
@@ -1664,6 +2678,131 @@ impl Shaper<'_> {
         }
         Item::Tcy { glyphs, cell: size }
     }
+}
+
+/// 字形が持つ装飾。
+type Deco = Option<Arc<GlyphDeco>>;
+
+/// `text` のバイト位置（末尾を含む）ごとの、その位置より前に始まる字の数と、全体の字の数。
+fn char_positions(text: &str) -> (Vec<u32>, usize) {
+    let mut positions = Vec::with_capacity(text.len() + 1);
+    let mut count = 0u32;
+    for c in text.chars() {
+        positions.push(count);
+        count += 1;
+        positions.extend(std::iter::repeat_n(count, c.len_utf8() - 1));
+    }
+    positions.push(count);
+    (positions, count as usize)
+}
+
+/// 整形した字形に塗りを付ける。同じ装飾を分け合う字形は、塗った後も 1 つの `GlyphDeco` を分け合う。
+fn paint(glyphs: &mut [Glyph], style: &RunStyle) {
+    let paint = &style.paint;
+    // 直近に塗った装飾（塗る前と塗った後）の 2 件。区間の装飾は圏点の有無の 2 通りで、空白の字形を
+    // はさんで入れ替わる。
+    let mut recent: [Option<(Deco, Deco)>; 2] = [None, None];
+    let mut effects = PaintedEffects::default();
+    for g in glyphs {
+        g.color = paint.color;
+        g.z_index = paint.z_index;
+        effects.apply(&mut g.effects, g.font_size, paint);
+        let same = |(from, _): &(Deco, Deco)| {
+            from.as_ref().map(Arc::as_ptr) == g.deco.as_ref().map(Arc::as_ptr)
+        };
+        g.deco = match recent.iter().flatten().find(|entry| same(entry)) {
+            Some((_, to)) => to.clone(),
+            None => {
+                let to = painted_deco(g.deco.as_deref(), style);
+                recent.swap(0, 1);
+                recent[0] = Some((g.deco.take(), to.clone()));
+                to
+            }
+        };
+    }
+}
+
+/// 線と塗りの印を字形の装飾に足す。同じ装飾と大きさの字は、1 つの割り当てを分け合う。
+#[derive(Default)]
+struct PaintedEffects {
+    /// 直近に作った（足す前、字の大きさのビット、足した後）。
+    recent: Option<(Option<Arc<DisplayEffects>>, u32, Arc<DisplayEffects>)>,
+}
+
+impl PaintedEffects {
+    fn apply(&mut self, effects: &mut Option<Arc<DisplayEffects>>, size: f32, paint: &PaintStyle) {
+        if paint.stroke.is_none() && !paint.own_fill && paint.faded == 0 {
+            return;
+        }
+        let size_bits = size.to_bits();
+        if let Some((from, bits, to)) = &self.recent {
+            if *bits == size_bits
+                && from.as_ref().map(Arc::as_ptr) == effects.as_ref().map(Arc::as_ptr)
+            {
+                *effects = Some(to.clone());
+                return;
+            }
+        }
+        let mut made = effects.as_deref().cloned().unwrap_or_default();
+        made.paint_faded = paint.faded;
+        if paint.own_fill {
+            made.paint_marks |= PaintMarks::OWN_FILL;
+        }
+        if let Some((mut stroke, current)) = paint.stroke {
+            // 1 em を超える線は、字が読めなくなるだけなので切る。
+            stroke.width = stroke.width.min(size);
+            made.stroke = Some(stroke);
+            if current {
+                made.paint_marks |= PaintMarks::CURRENT_STROKE;
+            }
+        }
+        let made = Arc::new(made);
+        self.recent = Some((effects.take(), size_bits, made.clone()));
+        *effects = Some(made);
+    }
+}
+
+/// 整形が決めた装飾（圏点と基準線のずれ）に、塗りの装飾を足す。
+fn painted_deco(shaped: Option<&GlyphDeco>, style: &RunStyle) -> Option<Arc<GlyphDeco>> {
+    let paint = &style.paint;
+    let mut deco = shaped.cloned().unwrap_or_default();
+    deco.link = paint.link.clone();
+    deco.link_plain = paint.link_plain && paint.link.is_some();
+    deco.underline = paint.underline;
+    deco.overline = paint.overline;
+    deco.line_through = paint.line_through;
+    deco.background = paint.background;
+    deco.decoration_style = paint.decoration_style;
+    deco.decoration_color = paint.decoration_color;
+    deco.decoration_thickness = paint.decoration_thickness;
+    // 下線もリンクも無い字は、位置と側を持たない（縦書きの上線の側も、下線のある字だけが見る）。
+    deco.underline_place = if paint.underline || paint.link.is_some() {
+        paint.underline_place
+    } else {
+        Default::default()
+    };
+    let lined = paint.underline || paint.overline || paint.line_through || paint.link.is_some();
+    deco.text_color = (lined && paint.color != paint.text_color).then_some(paint.text_color);
+    if let Some(mark) = &mut deco.emphasis {
+        // 圏点は、下線・背景・リンクを持たない。
+        mark.color = style.shape.emphasis_color.unwrap_or(paint.text_color);
+        mark.z_index = paint.z_index;
+        // 圏点は `text-emphasis-color` で塗る。線は字と同じ指定で付く。
+        let lined = PaintStyle {
+            own_fill: false,
+            ..paint.clone()
+        };
+        PaintedEffects::default().apply(&mut mark.effects, mark.font_size, &lined);
+        let of_mark = GlyphDeco {
+            decoration_style: paint.decoration_style,
+            decoration_color: paint.decoration_color,
+            decoration_thickness: paint.decoration_thickness,
+            baseline_shift: style.shape.baseline_shift,
+            ..GlyphDeco::default()
+        };
+        mark.deco = (!of_mark.is_default()).then(|| Arc::new(of_mark));
+    }
+    (!deco.is_default()).then(|| Arc::new(deco))
 }
 
 /// 縦中横が 1 マスに収まらないときに縮めて組み直す大きさ。縮めるほどの幅でない、または求めた大きさが
@@ -1748,6 +2887,12 @@ pub(super) fn is_yakumono(c: char) -> bool {
     )
 }
 
+// このスレッドで整形を呼んだ回数。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SHAPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `rest` の先頭のまとまりが、前進幅 0 の字形を 0 のまま置くか。まとまりに前進幅のある字形がある
 /// （記号は親の字に重ねる）か、最初の字が結合文字（NSM）か書式の字（BN）。
 fn keeps_zero_advance(text: &str, rest: &[RawGlyph]) -> bool {
@@ -1778,7 +2923,7 @@ thread_local! {
 }
 
 /// 本が、その向きで約物を詰める字体の機能を指定したか。
-pub(super) fn narrowed_by_font(style: &RunStyle, vertical: bool) -> bool {
+pub(super) fn narrowed_by_font(style: &ShapeStyle, vertical: bool) -> bool {
     let narrowing: &[&str] = if vertical {
         &["vpal", "vhal", "vchw"]
     } else {
@@ -1874,10 +3019,8 @@ mod upright_mark_tests {
             char_offset,
             char_len: 1,
             ch,
-            annotation: false,
-            turned: false,
-            joined: false,
-            before_soft_hyphen: false,
+            marks: Default::default(),
+            level: 0,
             wrap: crate::layout::word_joins::WordWrap::Normal,
             offset: [-64, 0],
             effects: None,
@@ -1969,7 +3112,7 @@ fn follows_previous(c: char) -> bool {
 /// いつも欧文。ほかの共通の字（記号・約物・通貨など）は、East Asian Width が狭い・中立なら欧文、
 /// あいまいなら言語が漢字の地域を持たないとき（`cjk` が偽）だけ欧文、広い・全角なら和文。
 /// 全角の英数字の区画とローマ数字の記号は和文。
-fn is_latin_setting_char(c: char, cjk: bool) -> bool {
+pub(super) fn is_latin_setting_char(c: char, cjk: bool) -> bool {
     use east_asian_width::{width, Width};
     use unicode_script::{Script, UnicodeScript as _};
     if c.is_ascii() {
@@ -2025,5 +3168,50 @@ mod latin_char_tests {
         ] {
             assert!(follows_previous(c), "{c:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod char_position_tests {
+    #[test]
+    fn a_byte_position_gives_the_number_of_characters_that_start_before_it() {
+        let text = "aあ𠀋b";
+        let (positions, count) = super::char_positions(text);
+        assert_eq!(count, 4);
+        assert_eq!(positions.len(), text.len() + 1);
+        for (byte, &number) in positions.iter().enumerate() {
+            let before = text.char_indices().filter(|&(at, _)| at < byte).count();
+            assert_eq!(number as usize, before, "{byte}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chapter_measure_tests {
+    use super::*;
+
+    /// 前の章が量りの上限を使い切っても、次の章の答えは変わらない。
+    #[test]
+    fn a_new_chapter_starts_with_the_whole_measure_budget() {
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../../tests/fonts/HayateTestCff.otf").to_vec());
+        let id = fs.db().faces().last().unwrap().id;
+        let data = include_bytes!("../../tests/fonts/HayateTestCff.otf");
+        let glyph = swash::FontRef::from_index(data, 0)
+            .unwrap()
+            .charmap()
+            .map('A');
+        let mut shaper = Shaper::new(&mut fs);
+        let first = shaper.glyph_ink(id, glyph);
+        assert!(first.is_some());
+        shaper.forget_measures();
+        shaper.cff_meter.spend_all();
+        assert!(!shaper.bounds_spent);
+        assert_eq!(shaper.glyph_ink(id, glyph), None);
+        // 上限で量れなかった数式の字は、知らせる。
+        assert!(shaper.bounds_spent);
+        shaper.forget_measures();
+        assert_eq!(shaper.glyph_ink(id, glyph), first);
     }
 }

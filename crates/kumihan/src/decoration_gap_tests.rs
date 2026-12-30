@@ -4,13 +4,15 @@ use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page, RectPlacement};
 use crate::{Engine, LayoutSettings};
 
-const CSS: &str = ".u{text-decoration:underline} .o{text-decoration:overline}";
+const CSS: &str = ".u{text-decoration:underline} .o{text-decoration:overline}\
+    .px{text-underline-offset:3px} .pc{text-underline-offset:10%} .low{text-underline-position:under}\
+    .left{text-underline-position:under left} .au{text-underline-offset:auto}";
 
 fn lay(body: &str, vertical: bool, font_size: f32) -> Page {
     let book = BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -33,6 +35,26 @@ fn lay(body: &str, vertical: bool, font_size: f32) -> Page {
         .unwrap()
         .pages
         .remove(0)
+}
+
+/// 指定の無い縦書きの下線は、中国語の要素では字の左、ほかは右に引く。指定があればそちら。
+#[test]
+fn a_vertical_underline_of_chinese_text_is_on_the_left_unless_a_side_is_given() {
+    let side = |body: &str| {
+        let page = lay(body, true, 20.0);
+        let glyph = glyphs(&page)[0].x;
+        rects(&page)[0].rect.x < glyph
+    };
+    assert!(side("<p lang=\"zh\"><span class=\"u\">下線</span></p>"));
+    assert!(side("<p lang=\"zh-TW\"><span class=\"u\">下線</span></p>"));
+    for body in [
+        "<p><span class=\"u\">下線</span></p>",
+        "<p lang=\"ja\"><span class=\"u\">下線</span></p>",
+        "<p lang=\"zh\"><span class=\"u\" lang=\"en\">下線</span></p>",
+        "<p lang=\"zh\"><span class=\"u\" style=\"text-underline-position: right\">下線</span></p>",
+    ] {
+        assert!(!side(body), "{body}");
+    }
 }
 
 fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
@@ -152,4 +174,66 @@ fn a_link_underline_follows_the_largest_glyph_of_the_link() {
         "{}",
         r.y - (big.y + big.cell_h)
     );
+}
+
+/// 下線の四角と、下線の付いた最初の字。
+fn underlined(class: &str, vertical: bool) -> (RectPlacement, GlyphPlacement) {
+    let body = format!("<p><span class=\"u {class}\">下線</span></p>");
+    let page = lay(&body, vertical, 20.0);
+    (rects(&page)[0].clone(), glyphs(&page)[0].clone())
+}
+
+#[test]
+fn an_underline_offset_is_measured_from_the_baseline_or_the_box_edge() {
+    let below = |class: &str| {
+        let (r, g) = underlined(class, false);
+        r.rect.y - g.y
+    };
+    let size = 20.0;
+    let baseline = size * crate::display::BASELINE_RATIO;
+    assert!(close(below(""), size * 1.1));
+    assert!(close(below("au"), size * 1.1));
+    assert!(close(below("px"), baseline + 3.0));
+    // 割合は要素の字の大きさに対する値。
+    assert!(close(below("pc"), baseline + 2.0));
+    assert!(close(below("px low"), size + 3.0));
+    // `auto` の位置は `under` でも変わらない。
+    assert!(close(below("low"), size * 1.1));
+}
+
+#[test]
+fn a_vertical_sideline_follows_the_offset_and_side() {
+    let (r, g) = underlined("px", true);
+    assert!(close(r.rect.x - (g.x + g.cell_w), 3.0));
+    let (r, g) = underlined("left px", true);
+    assert!(close(g.x - (r.rect.x + r.rect.width), 3.0));
+    let (r, g) = underlined("left", true);
+    assert!(close(g.x - (r.rect.x + r.rect.width), 2.0));
+}
+
+#[test]
+fn a_link_underline_follows_the_offset_and_side() {
+    let link = |css: &str, vertical: bool| {
+        let body = format!("<p><a class=\"{css}\" href=\"https://example.com/\">下線</a></p>");
+        let page = lay(&body, vertical, 20.0);
+        (rects(&page)[0].rect, glyphs(&page)[0].clone())
+    };
+    let baseline = 20.0 * crate::display::BASELINE_RATIO;
+    let (r, g) = link("px", false);
+    assert!(close(r.y - g.y, baseline + 3.0));
+    let (r, g) = link("px low", false);
+    assert!(close(r.y - g.y, 23.0));
+    let (r, g) = link("left px", true);
+    assert!(close(g.x - (r.x + r.width), 3.0));
+}
+
+#[test]
+fn a_left_sideline_moves_the_overline_to_the_right() {
+    let body =
+        "<p><span style=\"text-decoration: underline overline\" class=\"left\">下線</span></p>";
+    let page = lay(body, true, 20.0);
+    let g = glyphs(&page)[0].clone();
+    let rects = rects(&page);
+    assert!(rects.iter().any(|r| r.rect.x + r.rect.width <= g.x));
+    assert!(rects.iter().any(|r| r.rect.x >= g.x + g.cell_w));
 }

@@ -13,7 +13,7 @@ fn book(body: &str, vertical: bool, css: &str) -> Book {
     BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -42,7 +42,7 @@ fn glyphs(pages: &[Page]) -> Vec<GlyphPlacement> {
         .iter()
         .flat_map(|p| &p.items)
         .filter_map(|i| match i {
-            DisplayItem::Glyph(g) if !g.annotation => Some(g.clone()),
+            DisplayItem::Glyph(g) if !g.annotation() => Some(g.clone()),
             _ => None,
         })
         .collect()
@@ -84,7 +84,7 @@ fn check(body: &str, vertical: bool, css: &str, drawn: impl Fn(char) -> bool) {
                 range.end().get() <= plain.len(),
                 "{what}: {:?} (annotation: {}) has {range:?} past the text",
                 g.ch,
-                g.annotation
+                g.annotation()
             );
         }
     }
@@ -129,27 +129,31 @@ fn both(body: &str, css: &str) {
 }
 
 #[test]
-fn newlines_and_tabs_of_preformatted_text_take_no_position() {
+fn newlines_and_tabs_of_preformatted_text_take_one_position_each() {
     for white_space in ["pre", "pre-wrap", "pre-line"] {
         let css = format!("p {{ white-space: {white_space}; }}");
         both("<p>\ta\nb\t\tc\r\nd\n\n</p><p>CD</p>", &css);
     }
     let (pages, plain) = laid_out("<pre>\ta\nb\n\n</pre><p>CD</p>", false, "");
-    assert_eq!(plain.iter().collect::<String>(), "ab\nCD");
+    assert_eq!(plain.iter().collect::<String>(), "\ta\nb\n\n\nCD");
     let got: Vec<_> = glyphs(&pages)
         .iter()
         .map(|g| (g.ch, g.char_offset, g.char_len))
-        .filter(|g| g.0 != ' ')
         .collect();
-    assert_eq!(got, [('a', 0, 1), ('b', 1, 1), ('C', 3, 1), ('D', 4, 1)]);
-    // タブを広げた空白は、次の字の位置にあって、字を持たない。
-    assert!(glyphs(&pages)
-        .iter()
-        .filter(|g| g.ch == ' ')
-        .all(|g| (g.char_offset, g.char_len) == (0, 0)));
-    assert_eq!(pages.last().unwrap().char_end.get(), 5);
+    // タブは空白の字形 1 つで、タブの 1 字を持つ。
+    assert_eq!(
+        got,
+        [
+            (' ', 0, 1),
+            ('a', 1, 1),
+            ('b', 3, 1),
+            ('C', 7, 1),
+            ('D', 8, 1)
+        ]
+    );
+    assert_eq!(pages.last().unwrap().char_end.get(), 9);
     // 後ろの段落の範囲の矩形は、その段落の字の分だけ。
-    let range = TextRange::new(CharOffset::new(3), CharOffset::new(5));
+    let range = TextRange::new(CharOffset::new(7), CharOffset::new(9));
     let area = |rects: Vec<crate::display::Rect>| -> f32 {
         rects.iter().map(|r| r.width * r.height).sum()
     };
@@ -322,9 +326,9 @@ fn glyph_positions_match_the_text_in_random_chapters() {
 }
 
 /// 整形済みの本文の中と、その後ろの段落で、検索の当たりの矩形・指した位置・選んだ文・
-/// ページの抜き書きが、紙面の字と合う。
+/// ページの先頭から引いた本文が、紙面の字と合う。
 #[test]
-fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_text() {
+fn hits_points_selections_and_page_text_agree_with_the_page_after_preformatted_text() {
     let lines: String = (0..40).map(|i| format!("\tline{i}\t\tq{i}x\n\n")).collect();
     let body = format!("<pre>{lines}\tneedle\n</pre><p>あとの needle です。</p>");
     for vertical in [false, true] {
@@ -336,14 +340,26 @@ fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_te
                 .items
                 .iter()
                 .find_map(|i| match i {
-                    DisplayItem::Glyph(g) if !g.annotation && g.char_len > 0 => Some(g),
+                    DisplayItem::Glyph(g)
+                        if !g.annotation() && g.char_len > 0 && !g.ch.is_whitespace() =>
+                    {
+                        Some(g)
+                    }
                     _ => None,
                 })
                 .unwrap();
             let start = page.char_start;
-            let excerpt =
-                crate::reading::page_excerpt(&book, crate::location::BookPosition::new(0, start));
-            assert!(excerpt.starts_with(first.ch), "{excerpt:?} {:?}", first.ch);
+            let text = book
+                .text_in(crate::location::ChapterRange::new(
+                    0,
+                    crate::location::TextRange::new(
+                        start,
+                        crate::location::CharOffset::new(usize::MAX),
+                    ),
+                ))
+                .unwrap();
+            let text = text.trim_start();
+            assert!(text.starts_with(first.ch), "{text:?} {:?}", first.ch);
         }
         let needle: Vec<char> = "needle".chars().collect();
         let hits: Vec<usize> = plain
@@ -354,7 +370,7 @@ fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_te
         assert_eq!(hits.len(), 2);
         for at in hits {
             let range = TextRange::new(CharOffset::new(at), CharOffset::new(at + needle.len()));
-            assert_eq!(book.text_in(ChapterRange::new(0, range)), "needle");
+            assert_eq!(book.text_in(ChapterRange::new(0, range)).unwrap(), "needle");
             let page = pages
                 .iter()
                 .find(|p| p.char_start.get() <= at && at < p.char_end.get())
@@ -386,11 +402,14 @@ fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_te
                 };
                 let start = g.char_offset as usize;
                 assert_eq!(
-                    page.position_at_point(x, y),
+                    page.position_at_point((x, y)),
                     Some(BookPosition::new(0, CharOffset::new(start)))
                 );
                 let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
-                assert_eq!(book.text_in(ChapterRange::new(0, range)), g.ch.to_string());
+                let text = book.text_in(ChapterRange::new(0, range)).unwrap();
+                // タブは空白の字形で描く。
+                let drawn = if text == "\t" { " " } else { &text };
+                assert_eq!(drawn, g.ch.to_string());
             }
         }
     }
@@ -402,7 +421,7 @@ fn ranges(pages: &[Page], annotation: bool) -> Vec<(char, usize, usize)> {
         .iter()
         .flat_map(|p| &p.items)
         .filter_map(|i| match i {
-            DisplayItem::Glyph(g) if g.annotation == annotation => {
+            DisplayItem::Glyph(g) if g.annotation() == annotation => {
                 Some((g.ch, g.char_offset as usize, usize::from(g.char_len)))
             }
             _ => None,
@@ -566,7 +585,11 @@ fn a_glyph_drawn_in_a_cluster_and_alone_shares_its_image() {
     let drawn = glyphs(&pages);
     assert_eq!(drawn.len(), 3, "{drawn:?}");
     for glyph in &drawn {
-        assert!(fonts.glyph_image(glyph, 1.0).ok().flatten().is_some());
+        assert!(fonts
+            .glyph_image(crate::Glyph::new(glyph), 1.0)
+            .ok()
+            .flatten()
+            .is_some());
     }
     assert_eq!(engine.stats().glyph_cache_images, 2);
 }
@@ -683,6 +706,184 @@ fn a_first_letter_that_grows_is_selected_whole() {
             selects(&pages[0], 0, &drawn[0..2], &what);
             selects(&pages[0], 1, &drawn[2..3], &what);
             check(body, vertical, css, visible);
+        }
+    }
+}
+
+/// 整形済みの文章の空行は、行ごとに別の位置を持ち、キャレットも別の行に立つ。
+#[test]
+fn every_empty_line_of_preformatted_text_has_its_own_caret() {
+    for vertical in [false, true] {
+        let (pages, plain) = laid_out("<pre>a\n\n\nb</pre>", vertical, "");
+        assert_eq!(plain.iter().collect::<String>(), "a\n\n\nb");
+        // 1 は `a` の行の終わり、2 と 3 は空行、4 は `b`。
+        let lines: Vec<f32> = (1..=4)
+            .map(|at| {
+                let at = crate::location::BookPosition::new(0, CharOffset::new(at));
+                let rect = pages[0].caret_rect(at).unwrap();
+                if vertical {
+                    rect.x
+                } else {
+                    rect.y
+                }
+            })
+            .collect();
+        for (i, line) in lines.iter().enumerate() {
+            assert!(
+                !lines[i + 1..].contains(line),
+                "vertical={vertical} {lines:?}"
+            );
+        }
+    }
+}
+
+/// `alttext` の式は全部の字形が式全体を指すので、1 つの大きな字として、点から位置、キャレット、
+/// 選択の矩形を扱う。
+#[test]
+fn a_described_formula_is_one_character_for_the_caret_and_selection() {
+    let formula = "<math alttext=\"one over two\"><mn>1</mn><mo>+</mo><mn>234567</mn></math>";
+    for (body, vertical) in [
+        (format!("<p>ab{formula}</p>"), false),
+        (format!("<p>ab{formula}</p><p>cd</p>"), false),
+        (format!("<p>ab{formula}</p>"), true),
+        (format!("<p dir=\"rtl\">{formula}</p>"), false),
+    ] {
+        let (pages, _) = laid_out(&body, vertical, "");
+        let page = &pages[0];
+        let all: Vec<GlyphPlacement> = glyphs(&pages)
+            .into_iter()
+            .filter(|g| g.char_len > 1)
+            .collect();
+        assert!(all.len() > 2, "{body}");
+        let start = all[0].char_offset as usize;
+        let end = start + usize::from(all[0].char_len);
+        let lead = |r: crate::Rect| if vertical { r.y } else { r.x };
+        let trail = |r: crate::Rect| {
+            if vertical {
+                r.y + r.height
+            } else {
+                r.x + r.width
+            }
+        };
+        let from = all.iter().map(|g| lead(g.cell())).fold(f32::MAX, f32::min);
+        let to = all.iter().map(|g| trail(g.cell())).fold(f32::MIN, f32::max);
+        let across = all[0].cell();
+        let at = |part: f32| {
+            let along = from + (to - from) * part;
+            let position = if vertical {
+                page.position_at_point((across.x + across.width / 2.0, along))
+            } else {
+                page.position_at_point((along, across.y + across.height / 2.0))
+            };
+            position.unwrap().char_offset.get()
+        };
+        assert_eq!((at(0.2), at(0.8)), (start, end), "{body} {vertical}");
+        let position = |offset| BookPosition::new(0, CharOffset::new(offset));
+        for (offset, edge) in [(start, from), (end, to)] {
+            let line = page.line_of(position(offset)).unwrap();
+            for caret in [
+                page.caret_rect(position(offset)),
+                page.caret_rect_on(line, position(offset)),
+            ] {
+                let caret = caret.unwrap();
+                // 次の行の頭に送る位置は、式の後ろではない。
+                if offset == end && body.contains("cd") && lead(caret) < from {
+                    continue;
+                }
+                assert!(
+                    (lead(caret) - edge).abs() < 1.0,
+                    "{body} {vertical} {offset}: {caret:?} {edge}"
+                );
+            }
+        }
+        let range = TextRange::new(CharOffset::new(start), CharOffset::new(end));
+        let rects = page.rects_for_range(ChapterRange::new(0, range));
+        assert_eq!(rects.len(), 1, "{body} {vertical}: {rects:?}");
+        assert!(
+            lead(rects[0]) <= from + 0.1 && trail(rects[0]) >= to - 0.1,
+            "{body} {vertical}: {rects:?} {from} {to}"
+        );
+    }
+}
+
+/// 式の字形の、描く字と、指す本文の字。
+fn formula_spans(math: &str) -> (Vec<(char, String)>, String) {
+    let (pages, plain) = laid_out(&format!("<p>a<math>{math}</math>b</p>"), false, "");
+    let text: String = plain.iter().collect();
+    let spans = glyphs(&pages)
+        .iter()
+        .filter(|g| g.ch != 'a' && g.ch != 'b')
+        .map(|g| {
+            let at = g.char_offset as usize;
+            let span = plain[at..at + usize::from(g.char_len)].iter().collect();
+            (g.ch, span)
+        })
+        .collect();
+    (spans, text)
+}
+
+/// 式の字形は、本文の形で足した字（`/` や括弧）を数に入れた位置を指し、足した字は前の字形が持つ。
+#[test]
+fn a_formula_glyph_points_at_the_character_it_came_from() {
+    let span = |ch: char, s: &str| (ch, s.to_string());
+    let cases: [(&str, Vec<(char, String)>); 6] = [
+        (
+            "<mi mathvariant=\"normal\">y</mi><mo>=</mo><mfrac><mn>1</mn><mn>2</mn></mfrac>",
+            vec![
+                span('y', "y"),
+                span('=', "="),
+                span('1', "1/"),
+                span('2', "2"),
+            ],
+        ),
+        (
+            "<mroot><mn>8</mn><mn>3</mn></mroot><mn>5</mn>",
+            vec![
+                span('3', "3)"),
+                span('√', "√("),
+                span('8', "8)^("),
+                span('5', "5"),
+            ],
+        ),
+        (
+            "<mfenced><mn>1</mn><mn>2</mn></mfenced>",
+            vec![
+                span('(', "("),
+                span('1', "1"),
+                span(',', ""),
+                span('2', "2"),
+                span(')', ")"),
+            ],
+        ),
+        (
+            "<ms lquote=\"'\" rquote=\"'\">q</ms><mn>7</mn>",
+            vec![
+                span('\'', "'"),
+                span('q', "q"),
+                span('\'', "'"),
+                span('7', "7"),
+            ],
+        ),
+        (
+            "<mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>2</mn></mtd></mtr></mtable>",
+            vec![span('1', "1,"), span('2', "2;]")],
+        ),
+        (
+            "<maction selection=\"2\"><mn>1</mn><mn>2</mn></maction><mtext>x\n y</mtext>",
+            vec![],
+        ),
+    ];
+    for (math, expected) in cases {
+        let (spans, text) = formula_spans(math);
+        if expected.is_empty() {
+            for (ch, span) in &spans {
+                assert!(
+                    span.is_empty() || span.starts_with(*ch),
+                    "{math}: {ch:?} points at {span:?} of {text:?}"
+                );
+            }
+        } else {
+            assert_eq!(spans, expected, "{math}: {text:?}");
         }
     }
 }

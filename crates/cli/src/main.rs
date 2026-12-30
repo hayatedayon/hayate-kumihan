@@ -2,7 +2,8 @@
 //! Usage: `hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N] [--scale S]`
 //! With `--fixed`, `page` selects a fixed-layout spread
 //! (cover alone, then pairs) rendered from the display list
-//! `fixed_layout_spread_page` builds for that one spread, at twice the page width.
+//! `BookSession::fixed_layout_spread_page_typeset` builds for that one spread, at
+//! twice the page width.
 //!
 //! The layout is in CSS pixels: the page, the font size and the margin are the
 //! library's defaults (or the sizes of `--preset`), whatever `--scale` is.
@@ -10,11 +11,21 @@
 //! that the PNG is drawn at, so `--scale 2` writes a PNG twice as wide and as
 //! high as the default, with the same page breaks.
 
-use hayate_kumihan::fixed_layout::{fixed_layout_spread_page, fixed_layout_spreads};
-use hayate_kumihan::search::{search_book, search_highlights};
-use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
+use hayate_kumihan::{
+    Color, Engine, FixedSpreadOptions, Highlight, LayoutSettings, SearchOptions, Size,
+    UnreadChapter, WritingMode,
+};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 use std::path::PathBuf;
+
+fn report_unread(unread: &[UnreadChapter]) {
+    for chapter in unread {
+        eprintln!(
+            "chapter {} was not searched: {}",
+            chapter.chapter_index, chapter.error
+        );
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -43,27 +54,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let book = hayate_kumihan::open(&epub_path)?;
     println!(
         "title={:?} chapters={} vertical={} fixed_layout={}",
-        book.title,
-        book.chapters.len(),
-        book.vertical,
-        book.fixed_layout
+        book.title(),
+        book.chapters().len(),
+        book.writing_mode() == WritingMode::Vertical,
+        book.is_fixed_layout()
     );
     println!(
         "creators={:?} language={:?} publisher={:?} cover={:?} cover_bytes={}",
-        book.metadata.creators,
-        book.metadata.language,
-        book.metadata.publisher,
-        book.cover.as_ref().map(|c| c.href()),
+        book.metadata().creators,
+        book.metadata().language,
+        book.metadata().publisher,
+        book.cover().map(|c| c.href()),
         book.cover_bytes().map(|b| b.len()).unwrap_or(0)
     );
-    for entry in &book.toc {
+    for entry in book.toc() {
         println!(
             "toc {}{:?} -> {} chapter={:?} offset={:?}",
             "  ".repeat(entry.level),
             entry.label,
             entry.href,
             entry.chapter_index,
-            entry.char_offset
+            book.toc_position(entry)?.map(|at| at.position.char_offset)
         );
     }
     let scale: f32 = match args.iter().position(|a| a == "--scale") {
@@ -78,8 +89,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut highlights: Vec<Highlight> = Vec::new();
     if let Some(pos) = args.iter().position(|a| a == "--highlight") {
         if let Some(query) = args.get(pos + 1) {
-            let hits = search_book(&book, query, &SearchOptions::default()).unwrap_or_default();
-            highlights = search_highlights(&hits, Color::rgba(255, 235, 120, 255));
+            let found = match book.search(query, &SearchOptions::default()) {
+                Ok(found) => found,
+                Err(error) => {
+                    eprintln!("search failed: {error}");
+                    Default::default()
+                }
+            };
+            report_unread(&found.unread);
+            let hits = found.hits;
+            let color = Color::rgba(255, 235, 120, 255);
+            highlights = hits
+                .iter()
+                .map(|h| Highlight::new(h.range, color))
+                .collect();
             println!("highlights={}", highlights.len());
         }
     }
@@ -104,15 +127,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // そのとき `pages` は選んだ見開き 1 つだけで、番号は `first_index` から数える。
     let (mut pages, first_index) = if args.iter().any(|a| a == "--fixed") {
         let (width, height) = (settings.page_width * 2.0, settings.page_height);
-        let spreads = fixed_layout_spreads(&book, width, height, true);
+        let spreads =
+            book.fixed_layout_spreads(Size::new(width, height), &FixedSpreadOptions::default());
         println!("fixed_spreads={}", spreads.len());
         let spread = spreads
             .get(page)
             .ok_or_else(|| format!("page {page} out of range ({} spreads)", spreads.len()))?;
-        (
-            vec![fixed_layout_spread_page(&book, spread, width, height)],
-            page,
-        )
+        // 字のページも組むので、`settings` の字体で session から作る。
+        let sheet = engine
+            .session(book.clone())
+            .and_then(|mut session| {
+                session.fixed_layout_spread_page_typeset(
+                    spread,
+                    Size::new(width, height),
+                    &settings,
+                )
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("layout failed: {e}");
+                std::process::exit(1);
+            });
+        for warning in &sheet.warnings {
+            eprintln!("{}", warning.message);
+        }
+        (vec![sheet.page], page)
     } else {
         let laid = engine
             .session(book.clone())
@@ -142,9 +180,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             options.case_sensitive = !args.iter().any(|a| a == "--search-ignore-case");
             options.normalize_width = args.iter().any(|a| a == "--search-normalize-width");
             options.regex = args.iter().any(|a| a == "--search-regex");
-            match search_book(&book, query, &options) {
-                Ok(hits) => {
-                    for hit in hits {
+            match book.search(query, &options) {
+                Ok(found) => {
+                    report_unread(&found.unread);
+                    for hit in found.hits {
                         println!(
                             "hit chapter={} offset={} len={} {:?}",
                             hit.position().chapter_index,
@@ -161,15 +200,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let page_data = pages
         .get(page - first_index)
         .ok_or_else(|| format!("page {page} out of range ({} pages)", pages.len()))?;
-    println!("page {} items={}", page, page_data.items().len());
+    let items: usize = page_data
+        .items()
+        .map(|item| match item {
+            hayate_kumihan::Item::Glyphs(run) => run.glyphs().len(),
+            _ => 1,
+        })
+        .sum();
+    println!("page {page} items={items}");
     for link in page_data.links() {
         let rect = link.rect();
         let (chapter, offset) = match link.target() {
-            hayate_kumihan::display::LinkTarget::Internal {
-                chapter_index,
-                char_offset,
-                ..
-            } => (Some(*chapter_index), *char_offset),
+            hayate_kumihan::display::LinkTarget::Internal { chapter_index, .. } => (
+                Some(*chapter_index),
+                book.link_position(link.target())?
+                    .map(|at| at.position.char_offset),
+            ),
             _ => (None, None),
         };
         println!(

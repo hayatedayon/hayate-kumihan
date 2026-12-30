@@ -11,7 +11,8 @@ struct Parsed {
 fn build(css_text: &str, body: &str) -> Parsed {
     let sheet = StyleSheet::parse(css_text);
     let xhtml = format!("<html><head></head><body>{body}</body></html>");
-    let (blocks, elems, _) = parse_blocks_for_layout(&xhtml, "c.xhtml", sheet.selector_relations());
+    let (blocks, elems, _) =
+        parse_blocks_for_layout(&xhtml, "c.xhtml", sheet.selector_relations(), false);
     let ctx = ResolveContext {
         root_font_size: 16.0,
         rem_font_size: 16.0,
@@ -22,7 +23,12 @@ fn build(css_text: &str, body: &str) -> Parsed {
         root_line_height: 1.8,
         abs_scale: 1.0,
         match_work: None,
+        media_answers: None,
         color_scheme: crate::ColorScheme::Light,
+        forced_vertical: None,
+        setting_vertical: None,
+        unmarked_vertical: false,
+        turned: false,
     };
     let mut cache = StyleCache::new();
     let tree = build_box_tree(&mut cache, &blocks, &elems, &sheet, &ctx);
@@ -71,7 +77,7 @@ fn shape(parsed: &Parsed, id: BoxId) -> String {
     let node = &parsed.tree.nodes[id as usize];
     let name = match node.kind {
         BoxKind::Lines(run) => return format!("L{}", block_of(&parsed.tree, run)),
-        BoxKind::PageBreak(_) => return "BR".into(),
+        BoxKind::PageBreak { .. } => return "BR".into(),
         _ if id == ROOT => "root".to_string(),
         kind => format!("{}:{:?}", parsed.elems.get(node.elem).tag, kind),
     };
@@ -114,7 +120,7 @@ fn check(parsed: &Parsed) {
                 );
             }
         }
-        if matches!(node.kind, BoxKind::Lines(_) | BoxKind::PageBreak(_)) {
+        if matches!(node.kind, BoxKind::Lines(_) | BoxKind::PageBreak { .. }) {
             assert_eq!(node.first_child, NO_BOX);
         }
     }
@@ -304,5 +310,41 @@ fn nesting_beyond_the_parser_limit_stays_bounded() {
 
 #[test]
 fn box_node_stays_small() {
-    assert_eq!(std::mem::size_of::<BoxNode>(), 40);
+    assert_eq!(std::mem::size_of::<BoxNode>(), 48);
+}
+
+#[test]
+fn content_hidden_elements_leave_no_box_for_their_contents() {
+    let p = build(
+        ".h{content-visibility:hidden}",
+        "<div class=\"h\">地<p>中</p></div><p class=\"h\">段</p><p>後</p>",
+    );
+    check(&p);
+    assert_eq!(shape(&p, ROOT), "root(body:Block(p:Block(L3)))");
+}
+
+#[test]
+fn a_display_table_element_gets_the_table_kind() {
+    let p = build(".t{display:table}", "<div class=\"t\"><p>中</p></div>");
+    check_all_blocks_present(&p);
+    assert_eq!(shape(&p, ROOT), "root(body:Block(div:Table(p:Block(L0))))");
+}
+
+#[test]
+fn a_table_row_is_one_leaf_for_all_its_cells() {
+    let p = build("", "<table><tr><td>甲<br/>乙</td><td>丙</td></tr></table>");
+    check_all_blocks_present(&p);
+    assert_eq!(
+        shape(&p, ROOT),
+        "root(body:Block(table:Table(tr:TableRow(L0))))"
+    );
+}
+
+#[test]
+fn boxes_made_from_elements_are_not_anonymous() {
+    let p = build(
+        ".t{display:table}",
+        "<div class=\"t\"><p>中</p></div><ul><li>項</li></ul>",
+    );
+    assert!(p.tree.nodes.iter().all(|node| !node.anonymous));
 }

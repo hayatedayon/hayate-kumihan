@@ -13,8 +13,8 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use hayate_kumihan::display::DisplayItem;
-use hayate_kumihan::{Book, Chapter, Engine, Layout, LayoutSettings};
+use hayate_kumihan::Item;
+use hayate_kumihan::{BookBuilder, Engine, Layout, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 /// `svg` を置いた章を組んで描く。図が置けて、組版も描画器も何も知らせなかったかを返す。
@@ -34,10 +34,7 @@ fn show_at(svg: &str, scale: f32) -> bool {
     let mut clean = layout.warnings.is_empty();
     let start = Instant::now();
     for page in &layout.pages {
-        placed |= page
-            .items()
-            .iter()
-            .any(|item| matches!(item, DisplayItem::Image(_)));
+        placed |= page.items().any(|item| matches!(item, Item::Image(_)));
         let rendered = renderer.render(page, &RenderOptions::new(scale)).unwrap();
         clean &= rendered.report().is_clean();
     }
@@ -57,13 +54,14 @@ fn layout_of(svg: &str) -> Layout {
 }
 
 fn layout_with(svg: &str, content: &str) -> Layout {
-    let mut book = Book::default();
-    book.insert_image("OEBPS/a.svg".to_string(), svg.as_bytes().to_vec());
-    let mut chapter = Chapter::default();
-    chapter.href = "OEBPS/chap1.xhtml".to_string();
-    chapter.xhtml = format!("<html><body>{content}</body></html>");
-    chapter.linear = true;
-    book.chapters = vec![chapter];
+    let book = BookBuilder::new()
+        .image("OEBPS/a.svg", svg.as_bytes().to_vec())
+        .chapter_html(
+            "OEBPS/chap1.xhtml",
+            format!("<html><body>{content}</body></html>"),
+        )
+        .build()
+        .unwrap();
     let mut engine = Engine::new();
     let mut settings = LayoutSettings::default();
     settings.font_family = engine
@@ -92,7 +90,7 @@ fn a_drawing_that_paints_over_itself_is_drawn_smaller_not_refused() {
         .iter()
         .flat_map(|page| page.items())
         .find_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.image()),
+            Item::Image(image) => Some(image.image()),
             _ => None,
         })
         .expect("image");
@@ -104,7 +102,7 @@ fn a_drawing_that_paints_over_itself_is_drawn_smaller_not_refused() {
         pixels.width()
     );
     // 出来上がりの画素と中身の解析を除けば、1 枚は予算 1 つ分に収まる。
-    assert!(image.decode_cost(1000, 1000) < (512 + 80) << 20);
+    assert!(image.decode_cost((1000, 1000)) < (512 + 80) << 20);
 }
 
 #[test]
@@ -119,14 +117,14 @@ fn a_size_of_another_ratio_is_held_to_the_same_least_area() {
         .iter()
         .flat_map(|page| page.items())
         .find_map(|item| match item {
-            DisplayItem::Image(image) => Some(image.image()),
+            Item::Image(image) => Some(image.image()),
             _ => None,
         })
         .expect("image");
     let intrinsic = image.decode().unwrap();
     let most = u64::from(intrinsic.width()) * u64::from(intrinsic.height());
     // 幅を 4 倍、高さを 4 分の 1 にしても、塗る面積は増えない。
-    let wide = image.decode_at(4000, 250).unwrap();
+    let wide = image.decode_at((4000, 250)).unwrap();
     let area = u64::from(wide.width()) * u64::from(wide.height());
     assert!(area <= most.max(1_000 * 1_000 / 16), "{area} {most}");
 }

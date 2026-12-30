@@ -22,12 +22,17 @@ all-features = true
 # 無効な形式も `Format` の変種と関数は残り、開こうとすると `ErrorKind::Unsupported` を
 # 返す。公開の型・関数・欄は feature で変わらない。`serde` はトレイトの実装だけを足す。
 # 既定は、EPUB・コミック（CBZ・CBT）・青空文庫と、SVG・正規表現の検索。
-default = ["epub", "aozora", "comic", "svg", "regex"]
+default = ["epub", "aozora", "comic", "svg", "regex", "color-glyphs", "hyphenation-en"]
 # 全部。
 full = [
     "epub", "comic", "cb7", "aozora", "pdf", "mobi", "kfx", "fb2", "documents", "web",
-    "markup", "svg", "regex", "serde",
+    "markup", "svg", "regex", "serde", "color-glyphs", "hyphenation-en", "complex-scripts",
 ]
+# タイ語・ラオ語・クメール語・ビルマ語の行を、辞書で引いた語の切れ目で折る。辞書のデータが
+# 実行ファイルに入る。
+complex-scripts = ["dep:icu_segmenter"]
+# 同梱の英語（米）の、語を分ける辞書。切ると、アプリが載せた辞書だけで分ける。
+hyphenation-en = []
 # EPUB 2・3。
 epub = ["dep:zip", "dep:quick-xml"]
 # CBZ・CBT と ComicInfo。
@@ -50,10 +55,15 @@ web = ["dep:zip"]
 markup = []
 # SVG の画像と、章の中の SVG の描画。
 svg = ["dep:resvg", "dep:simplecss"]
+# 色の層の字形（`COLR`）を `glyph_image` で色のまま描く。切ると単色の輪郭を描く。
+color-glyphs = ["dep:tiny-skia"]
 # 検索の正規表現。
 regex = ["dep:regex"]
-# 設定と位置の型に、serde の `Serialize`・`Deserialize` を足す。
+# 設定・位置・書誌の型に serde の `Serialize`・`Deserialize` を、結果の型に `Serialize` を足す。
 serde = ["dep:serde"]
+# このワークスペースの試験だけが使う。捕まえて別の値で続ける panic を、そのまま落とす。
+# `debug_assertions` の無いビルドでは何もしない。
+test-strict-panics = []
 
 [dependencies]
 # ZIP を読む形式（EPUB・コミック・青空文庫・KFX・FB2・文書・Web）と、XML を読む形式の
@@ -64,17 +74,24 @@ fontdb.workspace = true
 sys-locale.workspace = true
 swash.workspace = true
 skrifa.workspace = true
+read-fonts.workspace = true
+# 版を上げたら、`script_of` の範囲を全部の字で比べる試験を見る。
 unicode-script.workspace = true
 harfrust.workspace = true
+foldhash.workspace = true
 unicode-linebreak.workspace = true
+icu_segmenter = { workspace = true, optional = true }
 unicode-bidi.workspace = true
 unicode-properties.workspace = true
 unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
 image.workspace = true
 # `raster-images` は、SVG の `<image>` が JPEG・PNG・GIF・WebP を描くために要る。
 # 外すと SVG の中のラスタ画像は、`data:` のものも含めて何も描かれない（`gif`・`image-webp`・
 # `zune-jpeg` を足すが、どれも `image` の依存として、すでに入っている）。
 resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts", "raster-images"], optional = true }
+# 色の層の字形を画素にする。勾配と合成を持つ描き手で、`svg` の resvg が使う物と同じ版。
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
 # SVG の CSS を、resvg（usvg）と同じ読み方で読んで、解析の前に参照を数える。
 simplecss = { version = "0.2", optional = true }
 flate2 = "1"
@@ -99,6 +116,8 @@ serde = { version = "1", features = ["derive"], optional = true }
 sevenz-rust2 = { version = "0.27", default-features = false, optional = true }
 
 [dev-dependencies]
+# tests/ の束でも、組版などが落ちたら試験を落とす。
+hayate-kumihan = { path = ".", default-features = false, features = ["test-strict-panics"] }
 # tests/aozora_reader.rs reads the recorded Hayate Reader output and
 # the shared vectors (MIT or Apache-2.0). Test-only: nothing in the
 # library depends on it.
@@ -109,6 +128,10 @@ zip.workspace = true
 # 表示リストの読み口の使い方。EPUB を開くので、その feature が要る。
 [[example]]
 name = "page_api"
+required-features = ["epub"]
+
+[[example]]
+name = "a11y_tree"
 required-features = ["epub"]
 
 # fuzz のビルドだけに入る入口（`fuzz_hyphenation`）がある。

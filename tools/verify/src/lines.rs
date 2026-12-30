@@ -1,19 +1,18 @@
 //! 合成の本の全部のページで、行の箱と字の欄がずれていないことを確かめる。
 //! 置いた後に項目だけを動かして行を置き去りにすると、ここで見つかる。
 
+use crate::items::{flat, Flat};
 use hayate_kumihan::display::GlyphRole;
-use hayate_kumihan::{
-    CharOffset, DisplayItem, Engine, Format, GlyphPlacement, LineBox, OpenOptions, Page,
-    WritingMode,
-};
+use hayate_kumihan::Glyph;
+use hayate_kumihan::{CharOffset, Engine, LineBox, OpenOptions, Page, WritingMode};
 
 use crate::synth::{cases, TEST_FONT};
 use crate::{base_settings, layout_pages};
 
 /// 本文の字で、欄に大きさがあり、描く所が変形されていないもの。
-fn placed_glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
-    page.items().iter().filter_map(|item| match item {
-        DisplayItem::Glyph(g)
+fn placed_glyphs(page: &Page) -> impl Iterator<Item = Glyph<'_>> {
+    flat(page).into_iter().filter_map(|item| match item {
+        Flat::Glyph(g)
             if g.role() == GlyphRole::Base
                 && !g.text_range().is_empty()
                 && g.cell().width > 0.0
@@ -102,7 +101,7 @@ fn check_page(name: &str, index: usize, page: &Page, problems: &mut Vec<String>)
             } else {
                 (cell.x + cell.width * part, y)
             };
-            let Some(position) = page.position_at_point(px, py) else {
+            let Some(position) = page.position_at_point((px, py)) else {
                 continue;
             };
             let offset = position.char_offset;
@@ -119,7 +118,7 @@ fn check_page(name: &str, index: usize, page: &Page, problems: &mut Vec<String>)
                         && (c.y..=c.y + c.height).contains(&center.1)
                 })
                 .count();
-            let again = page.position_at_point(center.0, center.1);
+            let again = page.position_at_point(center);
             if cells_there < 2 && again != Some(position) {
                 problems.push(format!(
                     "{at}: 字 {:?} の位置 {offset:?} が、キャレット {caret:?} からは {again:?}",
@@ -137,7 +136,7 @@ fn every_glyph_of_the_synthetic_books_is_on_a_line() {
         let mut engine = Engine::builder().system_fonts(false).build();
         let font = engine.load_user_font_bytes(TEST_FONT).expect("字体を読む");
         let book = OpenOptions::default()
-            .open_bytes(&case.epub, Format::Epub)
+            .open_bytes(&case.epub, case.format)
             .expect("本を開ける");
         let mut session = engine.session(book).expect("本を開ける");
         let mut settings = base_settings(case.mode);
@@ -147,6 +146,7 @@ fn every_glyph_of_the_synthetic_books_is_on_a_line() {
             settings.margin = Some(page.margin);
         }
         settings.font_family = font.families[0].clone();
+        case.pitch.apply(&mut settings);
         let pages = layout_pages(&mut session, &settings, case.kind).expect("組む");
         for (index, page) in pages.iter().enumerate() {
             check_page(&case.name, index, page, &mut problems);

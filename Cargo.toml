@@ -15,7 +15,7 @@ rust-version = "1.96"
 hayate-kumihan = { path = "crates/kumihan", version = "0.1.0", default-features = false }
 hayate-kumihan-render-tiny-skia = { path = "crates/render-tiny-skia", version = "0.1.0" }
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
-quick-xml = "0.42"
+quick-xml = { version = "0.42", features = ["escape-html"] }
 # 字体の一覧（面の名前・太さ・傾き・幅と、システムの字体の探し方）。整形と描画に渡す字体の中身は、
 # `fonts/system.rs` の 1 つの関数がメモリに写して読み込む。fontdb 自身も、一覧を作る `load_system_fonts` と
 # 面の中身を調べる `with_face_data` で、同じファイルを写す（fontdb の `memmap` 機能）。
@@ -30,17 +30,26 @@ swash = { version = "0.2.10", default-features = false, features = ["std", "rend
 # 字体の軸・文字表・色のビットマップの大きさを読む。swash が依存する skrifa は、swash の指定
 # （`>= 0.31.1, <= 0.44`）の幅のうち、この指定が 0.44 に決める。
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
+# 数式の MATH 表と字形の囲みを読む。skrifa 0.44 の下の read-fonts 0.41 には MATH 表の読みが無いので、
+# `svg` の resvg が使う版と同じ 0.47 を直接使う。
+read-fonts = { version = "0.47", default-features = false, features = ["std"] }
 # 文字の書記体系（字体の候補の順を選ぶ）。
 unicode-script = "0.5"
+# 整形の覚えの表の、速いハッシュ。表ごとに種を持つ。`read-fonts` を通して依存の木にすでにあるので、
+# 新しい crate は増えない（Zlib）。
+foldhash = "0.2"
 # 整形に使う。harfrust は、`usvg` が使うのと同じ版にして木に 2 つの版を持たない。`wasm` 機能（字体の中の
 # WebAssembly を動かす）は有効にしない（`deny.toml` の `[bans]` で禁じてある）。
 harfrust = "0.16.2"
 unicode-linebreak = "0.1.5"
+icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 # 長い語を分ける位置で、前の字から切り離せない字（結合文字など）を調べる。どちらも、全機能の依存の木に
 # すでにある crate（`stringprep` が使う）と同じ版なので、全機能の木には新しい crate が増えないが、
 # 既定の機能の木には、この 2 つが新しく入る。
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 unicode-normalization = { version = "0.1.26", default-features = false }
+# 合字の中で、キャレットが入れる所（書記素の境）を決める。
+unicode-segmentation = { version = "1.14.0", default-features = false }
 # 右から左の並べ替え。
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 tiny-skia = "0.12"

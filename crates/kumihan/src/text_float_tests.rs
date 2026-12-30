@@ -7,14 +7,14 @@ use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::layout::TEST_TEXT_FLOAT_OFF;
 use crate::location::{ChapterRange, CharOffset, TextRange};
-use crate::search::{search_book, SearchOptions};
+use crate::search::SearchOptions;
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, css: &str, vertical: bool) -> Book {
     BookParts {
         chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
-            xhtml: format!("<html><body>{body}</body></html>"),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
             linear: true,
             ..Default::default()
         }],
@@ -56,7 +56,7 @@ fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
     page.items
         .iter()
         .filter_map(|i| match i {
-            DisplayItem::Glyph(g) if !g.annotation => Some(g),
+            DisplayItem::Glyph(g) if !g.annotation() => Some(g),
             _ => None,
         })
         .collect()
@@ -536,14 +536,14 @@ fn search_hits_and_selection_rectangles_land_on_the_right_glyphs() {
         .unwrap()
         .pages;
     // 本文の中の検索。
-    let hits = search_book(&b, "ほまれ", &SearchOptions::default()).unwrap();
+    let hits = b.search("ほまれ", &SearchOptions::default()).unwrap().hits;
     assert_eq!(hits.len(), 1);
     let hit = hits[0].position().char_offset.get() as u32;
     let g = glyph_at(&pages, hit);
     assert_eq!(g.ch, 'ほ');
     assert_eq!(glyph_at(&pages, hit + 1).ch, 'ま');
     // ラベルの中の検索。
-    let hits = search_book(&b, "三", &SearchOptions::default()).unwrap();
+    let hits = b.search("三", &SearchOptions::default()).unwrap().hits;
     assert_eq!(
         glyph_at(&pages, hits[0].position().char_offset.get() as u32).ch,
         '三'
