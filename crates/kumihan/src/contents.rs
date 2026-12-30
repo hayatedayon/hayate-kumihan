@@ -645,7 +645,10 @@ impl ChapterImage {
                     .filter(|inline| matches!(inline, Inline::Image { .. } | Inline::Svg { .. }))
                     .nth(self.nth);
                 Ok(match found {
-                    Some(Inline::Image { src, .. }) => crate::data_url::decode(src).map(Arc::from),
+                    Some(Inline::Image { src, .. }) => {
+                        let url = parsed.elems.data_urls.get(src).map_or(&**src, |url| &**url);
+                        crate::data_url::decode(url).map(Arc::from)
+                    }
                     Some(Inline::Svg { markup, .. }) => Some(Arc::from(markup.as_bytes())),
                     _ => None,
                 })

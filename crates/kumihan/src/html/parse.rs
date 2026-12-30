@@ -1446,6 +1446,13 @@ pub(super) fn parse_chapter_limited(
                 ..ElemRef::default()
             }
         };
+        // 要素の木の値は短く切るので、長い `src` を持つ音声・映像は、行き先の全部を別に持つ。
+        if opts.build_blocks && !closing && matches!(&*name, "audio" | "video" | "source") {
+            if let Some(src) = media_attr(tag, "src").filter(|src| src.len() > MAX_ATTR_VALUE_BYTES)
+            {
+                elem.set_media_src(Arc::from(&*src));
+            }
+        }
         let is_void = VOID_ELEMENTS.contains(&&*name) || self_closing;
 
         // 閉じタグが指す、開いていた要素の行（`td`・`th` の閉じタグだけが使う）。
@@ -1761,12 +1768,12 @@ pub(super) fn parse_chapter_limited(
                     let type_ok =
                         tag_attr(tag, "type").is_none_or(|t| crate::css::supported_image_type(&t));
                     if type_ok {
-                        let candidate = tag_attr(tag, "srcset")
+                        let candidate = media_attr(tag, "srcset")
                             .and_then(|set| srcset_pick(&set))
                             .filter(names_an_image)
                             .map(|url| ("srcset", url))
                             .or_else(|| {
-                                tag_attr(tag, "src")
+                                media_attr(tag, "src")
                                     .filter(names_an_image)
                                     .map(|url| ("src", url.into_owned()))
                             });
@@ -1783,7 +1790,7 @@ pub(super) fn parse_chapter_limited(
                 if !closing {
                     origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
                     let attr = |name| {
-                        tag_attr(tag, name)
+                        media_attr(tag, name)
                             .filter(names_an_image)
                             .map(Cow::into_owned)
                     };
@@ -1796,7 +1803,7 @@ pub(super) fn parse_chapter_limited(
                         .take()
                         .filter(|_| in_picture)
                         .or_else(|| {
-                            tag_attr(tag, "srcset")
+                            media_attr(tag, "srcset")
                                 .and_then(|set| srcset_pick(&set))
                                 .filter(names_an_image)
                                 .map(|url| ("srcset", url))
@@ -1817,7 +1824,10 @@ pub(super) fn parse_chapter_limited(
                         } else {
                             (String::new(), false)
                         };
-                        let deferred = (outside && is_data_url(&src))
+                        let data = outside && is_data_url(&src);
+                        // `data:` は読んだ時に短い名前にする。URL は要素の表が持つ。
+                        let src = if data { elems.name_data_url(&src) } else { src };
+                        let deferred = data
                             .then(|| attr("data-src"))
                             .flatten()
                             .map(|value| {
@@ -1977,16 +1987,19 @@ pub(super) fn parse_chapter_limited(
                 // No playback in this core; the poster frame is
                 // the readable stand-in, fallback text follows
                 // as normal inlines.
-                if let Some(poster) = tag_attr(tag, "poster").filter(names_an_image) {
+                if let Some(poster) = media_attr(tag, "poster").filter(names_an_image) {
                     let mut ctx = context(&elems, &stack, chapter_href);
                     if opts.build_blocks {
                         ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                     }
-                    let (src, outside) = if opts.build_blocks {
+                    let (mut src, outside) = if opts.build_blocks {
                         image_source(chapter_href, elems.base.as_deref(), "poster", &poster)
                     } else {
                         (String::new(), false)
                     };
+                    if outside && is_data_url(&src) {
+                        src = elems.name_data_url(&src);
+                    }
                     current.push(Inline::Image {
                         src,
                         outside,

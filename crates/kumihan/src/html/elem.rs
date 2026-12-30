@@ -59,6 +59,8 @@ impl ElemRef {
             && self.href() == other.href()
             && self.epub_type() == other.epub_type()
             && self.namespace() == other.namespace()
+            && self.media_src_len() == other.media_src_len()
+            && self.full_src() == other.full_src()
             && self.attrs() == other.attrs()
             && self.attr_namespaces() == other.attr_namespaces()
             && self.columns() == other.columns()
@@ -95,6 +97,7 @@ impl ElemRef {
         self.rowspan.hash(state);
         self.epub_type().hash(state);
         self.attrs().hash(state);
+        self.media_src_len().hash(state);
         self.is_empty.hash(state);
         self.rel.hash_rel(state);
     }
@@ -339,6 +342,7 @@ impl ElemRef {
                 .sum::<usize>()
         };
         string_heap_bytes(&self.tag)
+            + self.media_src_len()
             + opt(self.namespace())
             + tag_opt(&self.class)
             + tag_opt(&self.id)
@@ -387,6 +391,27 @@ impl ElemRef {
     /// 表の列の要素（`table` と `colgroup` だけが持つ）。
     pub(crate) fn columns(&self) -> &[ElemRef] {
         self.attr_data.as_deref().map_or(&[], |d| &d.columns)
+    }
+
+    /// 音声・映像の `src` の全部。要素の木の値の上限より短ければ、属性の値と同じ。
+    pub(crate) fn full_src(&self) -> Option<&str> {
+        self.attr_data
+            .as_deref()
+            .and_then(|d| d.media_src.as_deref())
+            .or_else(|| self.attr("src"))
+    }
+
+    /// [`Self::full_src`] を、写さずに分け合う形で返す。長い値のときだけ `Some`。
+    pub(crate) fn long_src(&self) -> Option<&Arc<str>> {
+        self.attr_data.as_deref().and_then(|d| d.media_src.as_ref())
+    }
+
+    fn media_src_len(&self) -> usize {
+        self.long_src().map_or(0, |src| src.len())
+    }
+
+    pub(super) fn set_media_src(&mut self, src: Arc<str>) {
+        self.attr_data_mut().media_src = Some(src);
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {

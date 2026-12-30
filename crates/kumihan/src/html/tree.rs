@@ -13,6 +13,8 @@ pub(crate) struct AttrData {
     pub(super) attr_namespaces: Vec<(String, String)>,
     /// 属性の名前と値。同じ名前（と短い値）は、章の中で 1 つの確保を共有する。
     pub(super) attrs: Box<[(Tag, Tag)]>,
+    /// 要素の木の値の上限より長い、音声・映像の `src`。行の写しどうしで分け合う。
+    pub(super) media_src: Option<Arc<str>>,
     /// 表の列の要素（`table` の子の `colgroup`・`col`、`colgroup` の子の `col`）。組みが読む。
     pub(super) columns: Vec<ElemRef>,
 }
@@ -752,6 +754,7 @@ pub(super) fn element_tree(
             bare.clone()
         } else {
             let data = Arc::new(AttrData {
+                media_src: None,
                 namespace: namespace.map(str::to_string),
                 attr_namespaces,
                 attrs: attrs

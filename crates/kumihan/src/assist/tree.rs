@@ -491,6 +491,20 @@ struct Rare {
     row_index: Option<u32>,
 }
 
+/// 音声・映像の要素の `src`。`data:` の URL は、解かずに要素の持つ字を分け合う。
+fn media_source_of(
+    elem: &crate::html::ElemRef,
+    resolve: impl FnOnce(&str) -> String,
+) -> Option<Arc<str>> {
+    let src = elem.full_src()?;
+    match elem.long_src() {
+        Some(long) if crate::book::is_data_url(src) && src.trim().len() == src.len() => {
+            Some(long.clone())
+        }
+        _ => Some(resolve(src).into()),
+    }
+}
+
 /// 章の中の参照 `url` を、本の中の名前にする。`<base>` のある章では、当ててから解く。`link` は
 /// リンクの行き先（`href`）か、資源（`src`）か。
 fn resolve_url(href: &str, base: Option<&crate::html::Base>, url: &str, link: bool) -> String {
@@ -2133,15 +2147,13 @@ impl Builder<'_> {
                     continue;
                 }
                 let parent = elems.parent(row).and_then(|p| elems.number(p));
-                let src = source
-                    .attr("src")
-                    .filter(|src| !src.trim().is_empty())
-                    .map(|src| resolve_url(href, base, src, false));
+                let src = media_source_of(source, |src| resolve_url(href, base, src, false))
+                    .filter(|_| source.full_src().is_some_and(|src| !src.trim().is_empty()));
                 let (Some(parent), Some(src)) = (parent, src.filter(|src| !src.is_empty())) else {
                     continue;
                 };
                 found.entry(parent).or_default().push(A11yMediaSource {
-                    src: src.into(),
+                    src,
                     media_type: source.attr("type").map(Into::into),
                     media: source.attr("media").map(Into::into),
                 });
@@ -2243,8 +2255,8 @@ impl Builder<'_> {
                     .or_else(|| elem.attr("title"))
                     .map(|value| Arc::from(label_text(value)));
                 let media_source = matches!(role, A11yRole::Audio | A11yRole::Video)
-                    .then(|| match elem.attr("src") {
-                        Some(src) => Some(Arc::from(target(src, false))),
+                    .then(|| match elem.full_src() {
+                        Some(_) => media_source_of(elem, |src| target(src, false)),
                         // 要素に `src` が無ければ、画面を問わない最初の `source`。
                         None => sources
                             .as_deref()?

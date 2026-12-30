@@ -98,6 +98,17 @@ fn may_name_content(style: &str) -> bool {
 }
 
 impl ElemTable {
+    /// `data:` の URL を覚えて、指す名前を返す。
+    pub(crate) fn name_data_url(&mut self, url: &str) -> String {
+        let name = crate::data_url::name_of(url);
+        if !crate::data_url::is_name(url) {
+            self.data_urls
+                .entry(name.clone())
+                .or_insert_with(|| url.into());
+        }
+        name
+    }
+
     /// 行の数の上限。タグ 1 つにつき行は高々 2 つ（本体と合成の行）なので、
     /// 章の節の数の上限（`MAX_CHAPTER_NODES`）の 2 倍に、先頭の 2 行と置き換えの分を足した大きさ。
     pub(crate) const MAX_ROWS: usize = 2 * MAX_CHAPTER_NODES + 1024;

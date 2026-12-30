@@ -160,6 +160,13 @@ fn a_picture_past_the_destination_limit_is_read_from_a_style() {
     }
 }
 
+/// [`read_len`] の、絵と媒体の行き先として読む形。
+fn media_len(name: &str, head: &str, len: usize) -> usize {
+    let value = format!("{head}{}", "a".repeat(len - head.len()));
+    let tag = format!("p {name}=\"{value}\"");
+    crate::html::media_attr(&tag, name).map_or(0, |v| v.len())
+}
+
 /// `name` の値を `len` バイトにしたときに、読んだ値の長さ。
 fn read_len(name: &str, head: &str, len: usize) -> usize {
     let value = format!("{head}{}", "a".repeat(len - head.len()));
@@ -177,16 +184,22 @@ fn only_a_destination_is_read_past_the_common_length() {
             assert_eq!(read_len(name, head, 100_000), 8_192, "{name} {head}");
         }
     }
-    for name in ["src", "href", "xlink:href", "poster", "data-src"] {
-        assert_eq!(read_len(name, "a", 65_536), 65_536, "{name}");
-        assert_eq!(read_len(name, "a", 65_537), 65_536, "{name}");
-        assert_eq!(read_len(name, "data:", 200_000), 200_000, "{name}");
-        assert_eq!(read_len(name, " DATA:", 200_000), 200_000, "{name}");
+    for name in ["src", "href", "xlink:href", "poster", "data-src", "srcset"] {
+        // 絵と媒体でない行き先は、`data:` でも長くしない。
+        for head in ["a", "data:"] {
+            assert_eq!(read_len(name, head, 65_536), 65_536, "{name} {head}");
+            assert_eq!(read_len(name, head, 200_000), 65_536, "{name} {head}");
+        }
+        assert_eq!(media_len(name, "data:", 200_000), 200_000, "{name}");
+        assert_eq!(media_len(name, " DATA:", 200_000), 200_000, "{name}");
     }
-    assert_eq!(read_len("srcset", "a.png 1x, data:", 200_000), 200_000);
+    for name in ["src", "href", "xlink:href", "poster", "data-src"] {
+        assert_eq!(media_len(name, "a", 65_537), 65_536, "{name}");
+    }
+    assert_eq!(media_len("srcset", "a.png 1x, data:", 200_000), 200_000);
     let longest = 96 * 1024 * 1024;
-    assert_eq!(read_len("src", "data:", longest), longest);
-    assert_eq!(read_len("src", "data:", longest + 1), longest);
+    assert_eq!(media_len("src", "data:", longest), longest);
+    assert_eq!(media_len("src", "data:", longest + 1), longest);
 }
 
 #[test]
@@ -232,4 +245,67 @@ fn a_long_style_and_a_long_link_are_read_whole() {
         .unwrap();
     assert_eq!(a.style(), Some(&*style));
     assert_eq!(a.href(), Some(&*link));
+}
+
+#[test]
+fn a_long_data_url_of_audio_and_video_is_read_whole() {
+    let audio = format!("data:audio/mpeg;base64,{}", "A".repeat(200_000));
+    let video = format!("data:video/mp4;base64,{}", "B".repeat(200_000));
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".into(),
+            xhtml: format!(
+                "<html><body><audio src=\"{audio}\"><p>a</p></audio>\
+                 <video><source src=\"{video}\"/><p>v</p></video></body></html>"
+            )
+            .into(),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let tree = crate::assist::accessibility_tree(&book, 0).unwrap();
+    let named: Vec<&str> = tree.nodes().filter_map(|n| n.media_source()).collect();
+    assert_eq!(named, [audio.as_str(), video.as_str()]);
+    let sources: Vec<&str> = tree
+        .nodes()
+        .flat_map(|n| n.media_sources())
+        .map(|source| source.src())
+        .collect();
+    assert_eq!(sources, [video.as_str()]);
+}
+
+#[test]
+fn a_data_picture_of_img_is_held_by_a_short_name() {
+    let url = format!("data:image/png;base64,{}", base64(&large_png()));
+    let xhtml = format!("<html><body><p><img src=\"{url}\"/></p></body></html>");
+    let parsed = crate::html::parse_chapter(&xhtml, "c.xhtml");
+    let src = parsed
+        .blocks
+        .iter()
+        .flat_map(|block| &block.inlines)
+        .find_map(|inline| match inline {
+            crate::html::Inline::Image { src, .. } => Some(src.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(src, crate::data_url::name_of(&url));
+    // 一覧から取り出す絵も、名前の指す中身。
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".into(),
+            xhtml: xhtml.into(),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let images = book.chapter_images().unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(
+        images[0].bytes(&book).unwrap().as_deref(),
+        Some(&large_png()[..])
+    );
 }

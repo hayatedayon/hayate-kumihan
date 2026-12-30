@@ -221,26 +221,28 @@ pub(crate) fn value_within(raw: &str, limit: usize) -> Cow<'_, str> {
 }
 
 /// `name` の値を行き先として引くときの上限。行き先でない属性は [`MAX_ATTR_VALUE_BYTES`]。
-fn value_limit(name: &str, raw: &str) -> usize {
-    let is = |other: &str| name.eq_ignore_ascii_case(other);
-    if is("srcset") {
-        // 後ろの候補が `data:` でもよい。
-        MAX_DATA_URL_VALUE_BYTES
-    } else if ["src", "href", "xlink:href", "poster", "data-src"]
+fn value_limit(name: &str) -> usize {
+    let destination = ["src", "srcset", "href", "xlink:href", "poster", "data-src"]
         .into_iter()
-        .any(is)
-    {
-        let data = raw
-            .trim_start()
-            .get(..5)
-            .is_some_and(|head| head.eq_ignore_ascii_case("data:"));
-        if data {
-            MAX_DATA_URL_VALUE_BYTES
-        } else {
-            MAX_DESTINATION_VALUE_BYTES
-        }
+        .any(|other| name.eq_ignore_ascii_case(other));
+    if destination {
+        MAX_DESTINATION_VALUE_BYTES
     } else {
         MAX_ATTR_VALUE_BYTES
+    }
+}
+
+/// 絵と媒体の行き先の値を引くときの上限。`data:` の URL と、後ろの候補が `data:` でもよい
+/// `srcset` は、中身を書けるだけ長く読む。
+fn media_limit(name: &str, raw: &str) -> usize {
+    let data = raw
+        .trim_start()
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("data:"));
+    if data || name.eq_ignore_ascii_case("srcset") {
+        MAX_DATA_URL_VALUE_BYTES
+    } else {
+        MAX_DESTINATION_VALUE_BYTES
     }
 }
 
@@ -251,7 +253,14 @@ fn value_limit(name: &str, raw: &str) -> usize {
 pub(crate) fn tag_attr<'a>(tag: &'a str, name: &str) -> Option<Cow<'a, str>> {
     attributes(tag)
         .find(|a| a.usable && a.name.eq_ignore_ascii_case(name))
-        .map(|a| value_within(a.value, value_limit(name, a.value)))
+        .map(|a| value_within(a.value, value_limit(name)))
+}
+
+/// [`tag_attr`] の、絵と媒体の行き先（`src`・`srcset`・`poster` など）を読む形。
+pub(crate) fn media_attr<'a>(tag: &'a str, name: &str) -> Option<Cow<'a, str>> {
+    attributes(tag)
+        .find(|a| a.usable && a.name.eq_ignore_ascii_case(name))
+        .map(|a| value_within(a.value, media_limit(name, a.value)))
 }
 
 /// 本文の要素が読む属性を、タグを 1 回だけ読んで集めたもの。値は戻す前の字。
