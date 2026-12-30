@@ -3861,6 +3861,7 @@ mod legacy_tests {
             has_tree: false,
             br_order: false,
             positional: false,
+            table_display: false,
         };
         let read = |xhtml: &str| {
             let (_, elems, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel, false);

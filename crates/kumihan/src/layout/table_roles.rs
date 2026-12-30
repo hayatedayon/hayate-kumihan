@@ -123,7 +123,7 @@ pub(super) fn chain_parts(chain: &[Link]) -> impl Iterator<Item = Part> + '_ {
 }
 
 /// 箱を見分ける鍵。名無しの箱は、親の要素と通し番号で分ける。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BoxKey {
     Element(u32),
     Anonymous { parent: Option<u32>, serial: u32 },
@@ -137,7 +137,7 @@ pub(super) struct TableBox {
 }
 
 /// 塊を文書の順に受け、足りない箱を補う。
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Fixup {
     /// 前の塊を囲んでいた箱。外側から。
     path: Vec<TableBox>,
@@ -183,6 +183,18 @@ impl Fixup {
         }
         std::mem::swap(&mut self.path, &mut self.next);
         Some(&self.path)
+    }
+
+    /// 表の外に出たので、前の塊とのつながりを忘れる。通し番号は章の間ずっと進め、名無しの箱を
+    /// 前の表の箱と同じ鍵にしない。
+    pub(super) fn reset(&mut self) {
+        self.path.clear();
+        self.next.clear();
+    }
+
+    /// 前の塊を囲んでいた箱。
+    pub(super) fn current(&self) -> &[TableBox] {
+        &self.path
     }
 
     fn open_role(&self) -> Option<TableRole> {
@@ -250,6 +262,11 @@ impl Fixup {
 /// `table` の直下のセル。中の表のセルは数えない。
 fn own_cell(table: BoxKey, path: &[TableBox]) -> Option<(BoxKey, BoxKey)> {
     let at = path.iter().position(|b| b.key == table)?;
+    own_cell_at(at, path)
+}
+
+/// `path[at]` の表の直下のセル。
+pub(super) fn own_cell_at(at: usize, path: &[TableBox]) -> Option<(BoxKey, BoxKey)> {
     let mut row = None;
     for b in &path[at + 1..] {
         match b.role {
@@ -264,12 +281,13 @@ fn own_cell(table: BoxKey, path: &[TableBox]) -> Option<(BoxKey, BoxKey)> {
 
 /// `table` の直下のセルが 1 つだけか。`paths` は表の始まりからの塊の箱で、表を出た所と
 /// 2 つ目のセルで読むのをやめる。
-pub(super) fn has_one_cell<'a>(
+pub(super) fn has_one_cell(
     table: BoxKey,
-    paths: impl IntoIterator<Item = &'a [TableBox]>,
+    paths: impl IntoIterator<Item = impl AsRef<[TableBox]>>,
 ) -> bool {
     let mut found = None;
     for path in paths {
+        let path = path.as_ref();
         if !path.iter().any(|b| b.key == table) {
             break;
         }

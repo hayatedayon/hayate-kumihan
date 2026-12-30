@@ -334,6 +334,7 @@ fn parse_numbered(xhtml: &str, chapter_href: &str, mark_places: bool) -> ParsedC
                 has_tree: false,
                 br_order: false,
                 positional: false,
+                table_display: false,
             }),
             build_plain_text: true,
             build_semantics: false,

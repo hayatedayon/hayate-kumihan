@@ -1294,3 +1294,99 @@ fn a_picture_of_a_table_is_faded_by_opacity_like_its_colour() {
         assert_eq!(alphas, [127, 127], "{part}");
     }
 }
+
+/// Where the pictures of every page are, gradients and images.
+fn placed_pictures(css: &str, body: &str) -> Vec<Vec<String>> {
+    let base = "table, .t { border-spacing: 0 } td, .c { padding: 0 } \
+                .t { display: table } .cg { display: table-column-group } \
+                .col { display: table-column } .g { display: table-row-group } \
+                .r { display: table-row } .c { display: table-cell }";
+    pages_of(&format!("{base} {css}"), body)
+        .iter()
+        .map(|page| {
+            page.items()
+                .filter_map(|item| match item {
+                    Item::Rect(rect) => {
+                        let effects = rect.effects();
+                        effects.gradient.as_ref()?;
+                        let tile = effects.tile.map(|tile| tile.rect);
+                        Some(format!("{:?} {tile:?}", rect.rect()))
+                    }
+                    Item::Image(image) => Some(format!("{:?}", image.rect())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn picture_rules() -> [String; 2] {
+    [
+        "linear-gradient(red, white)".to_string(),
+        format!("url({BLUE})"),
+    ]
+}
+
+/// A table of `rows` rows of `cells` cells, written with `display` and in HTML.
+fn both_tables(rows: usize, cells: usize) -> (String, String) {
+    let cell = "<div class=\"c\">\u{672c}</div>".repeat(cells);
+    let row = format!("<div class=\"r\">{cell}</div>").repeat(rows);
+    let columns = "<div class=\"col\"></div>".repeat(cells);
+    let div = format!(
+        "<div class=\"t\"><div class=\"cg\">{columns}</div><div class=\"g\">{row}</div></div>"
+    );
+    let cell = "<td class=\"c\">\u{672c}</td>".repeat(cells);
+    let row = format!("<tr class=\"r\">{cell}</tr>").repeat(rows);
+    let columns = "<col class=\"col\"/>".repeat(cells);
+    let html = format!(
+        "<table class=\"t\"><colgroup class=\"cg\">{columns}</colgroup>\
+         <tbody class=\"g\">{row}</tbody></table>"
+    );
+    (div, html)
+}
+
+#[track_caller]
+fn same_pictures(css: &str, div: &str, html: &str) {
+    let want = placed_pictures(css, html);
+    assert!(want.iter().any(|page| !page.is_empty()), "{css}");
+    assert_eq!(placed_pictures(css, div), want, "{css}");
+}
+
+#[test]
+fn a_display_table_draws_the_pictures_of_a_table() {
+    for (rows, cells) in [(2, 2), (1, 1), (60, 2)] {
+        let (div, html) = both_tables(rows, cells);
+        for part in [".t", ".cg", ".col", ".g", ".r", ".c"] {
+            for picture in picture_rules() {
+                let css = format!("{part} {{ background-image: {picture} }}");
+                same_pictures(&css, &div, &html);
+            }
+        }
+    }
+}
+
+#[test]
+fn anonymous_boxes_around_a_paragraph_keep_their_own_pictures() {
+    let cell = "<div class=\"c\">\u{672c}</div>";
+    let group = |cells: usize| {
+        format!(
+            "<div class=\"g\"><div class=\"r\">{}</div></div>",
+            cell.repeat(cells)
+        )
+    };
+    let table = |cells: usize| {
+        format!(
+            "<table><tbody class=\"g\"><tr class=\"r\">{}</tr></tbody></table>",
+            "<td class=\"c\">\u{672c}</td>".repeat(cells)
+        )
+    };
+    let paragraph = "<p>\u{672c}</p>";
+    let div = format!("<div>{}{paragraph}{}</div>", group(2), group(3));
+    let html = format!("<div>{}{paragraph}{}</div>", table(2), table(3));
+    for part in [".g", ".r", ".c"] {
+        for picture in picture_rules() {
+            let css = format!("{part} {{ background-image: {picture} }}");
+            same_pictures(&css, &div, &html);
+        }
+    }
+}

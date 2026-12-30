@@ -3443,3 +3443,371 @@ fn the_pictures_of_row_groups_in_a_collapsed_table_cost_no_more_than_the_rows() 
     assert_eq!(pictures, groups);
     assert!(work <= groups * 40, "{work}");
 }
+
+const DIV_TABLE_CSS: &str = "p { margin: 0 } .t { display: table } .r { display: table-row } .h { display: table-caption } .g { display: table-header-group } \
+     .b, caption.b { display: table-caption; caption-side: bottom; font-size: 20px; text-align: left; margin: 0; padding: 0 } \
+     .c, td { display: table-cell; border: 1px solid; padding: 3px } .t, table { border-spacing: 0 } .h, caption { font-size: 20px; text-align: left; margin: 0; padding: 0 }";
+
+/// 字の位置が、`<table>` で書いた本と同じになる。
+fn same_as_html_table(div: &str, html: &str) {
+    for vertical in [false, true] {
+        let got = glyphs_of(&pages(DIV_TABLE_CSS, div, vertical, 400.0));
+        let want = glyphs_of(&pages(DIV_TABLE_CSS, html, vertical, 400.0));
+        assert!(!want.is_empty());
+        assert_eq!(got, want, "{vertical} {div}");
+    }
+}
+
+#[test]
+fn a_display_table_of_divs_is_laid_out_as_a_table() {
+    let cell = |text: &str| format!("<div class=\"c\">{text}</div>");
+    same_as_html_table(
+        &format!(
+            "<div class=\"t\"><div class=\"r\">{}{}</div><div class=\"r\">{}{}</div></div>",
+            cell("左の列"),
+            cell("右の列"),
+            cell("下の左の長い列の字"),
+            cell("下の右")
+        ),
+        "<table><tr><td>左の列</td><td>右の列</td></tr>\
+         <tr><td>下の左の長い列の字</td><td>下の右</td></tr></table>",
+    );
+}
+
+#[test]
+fn display_cells_without_a_row_or_a_table_are_put_in_one() {
+    same_as_html_table(
+        "<div class=\"t\"><div class=\"c\">一</div><div class=\"c\">二</div></div>",
+        "<table><tr><td>一</td><td>二</td></tr></table>",
+    );
+    same_as_html_table(
+        "<div><div class=\"c\">一</div><div class=\"c\">二</div></div><p>後。</p>",
+        "<table><tr><td>一</td><td>二</td></tr></table><p>後。</p>",
+    );
+}
+
+#[test]
+fn a_display_cell_of_several_paragraphs_is_one_cell() {
+    same_as_html_table(
+        "<div class=\"t\"><div class=\"r\"><div class=\"c\"><p>甲の段。</p><p>乙の段。</p></div>\
+         <div class=\"c\">丙</div></div></div>",
+        "<table><tr><td><p>甲の段。</p><p>乙の段。</p></td><td>丙</td></tr></table>",
+    );
+}
+
+#[test]
+fn an_undecorated_display_table_of_one_cell_stays_blocks() {
+    let body =
+        "<div class=\"w\"><div class=\"b\"><p>一つ目の段落。</p><p>二つ目の段落。</p></div></div>";
+    let css = "p { margin: 0 } .w { display: table } .b { display: table-cell }";
+    let plain = "p { margin: 0 }";
+    assert_eq!(
+        glyphs_of(&pages(css, body, false, 400.0)),
+        glyphs_of(&pages(plain, body, false, 400.0))
+    );
+}
+
+#[test]
+fn display_captions_and_row_groups_match_the_html_table() {
+    same_as_html_table(
+        "<div class=\"t\"><div class=\"h\">表の題</div><div class=\"g\"><div class=\"r\">\
+         <div class=\"c\">見出し</div></div></div><div class=\"r\"><div class=\"c\">本体</div></div></div>",
+        "<table><caption>表の題</caption><thead><tr><td>見出し</td></tr></thead>\
+         <tbody><tr><td>本体</td></tr></tbody></table>",
+    );
+    same_as_html_table(
+        "<div class=\"t\"><div class=\"r\"><div class=\"c\">本体</div></div>\
+         <div class=\"b\">下の題</div></div><p>後。</p>",
+        "<table><tr><td>本体</td></tr><caption class=\"b\">下の題</caption></table><p>後。</p>",
+    );
+}
+
+#[test]
+fn text_written_straight_into_a_display_table_gets_its_own_cell() {
+    same_as_html_table(
+        "<div class=\"t\"><div class=\"r\">直書き<div class=\"c\">升</div></div></div>",
+        // 名無しの升に、枠と余白は無い。
+        "<table><tr><td style=\"border: none; padding: 0\">直書き</td><td>升</td></tr></table>",
+    );
+}
+
+#[test]
+fn a_floated_display_table_keeps_the_old_layout() {
+    let body = "<div style=\"float: right\" class=\"t\"><div class=\"c\">甲</div><div class=\"c\">乙</div></div><p>本文。</p>";
+    let floated = |css: &str| glyphs_of(&pages(css, body, false, 400.0));
+    assert_eq!(
+        floated(DIV_TABLE_CSS),
+        floated("p { margin: 0 } .c { display: block; border: 1px solid; padding: 3px }")
+    );
+}
+
+#[test]
+fn a_display_table_of_too_many_columns_is_told() {
+    let cells = "<div class=\"c\">字</div>".repeat(1100);
+    let book = one_chapter(
+        DIV_TABLE_CSS,
+        &format!("<div class=\"t\">{cells}</div>"),
+        false,
+    );
+    let mut session = Engine::new().session(book).unwrap();
+    let layout = session.layout(&small_settings()).unwrap();
+    assert!(
+        layout
+            .warnings
+            .iter()
+            .any(|w| w.kind == crate::LayoutWarningKind::LimitReached(crate::Limit::TableColumns)),
+        "{:?}",
+        layout.warnings
+    );
+}
+
+#[test]
+fn a_right_to_left_display_table_matches_the_html_table() {
+    let css = format!("{DIV_TABLE_CSS} .t, table {{ direction: rtl }}");
+    let cell = |text: &str| format!("<div class=\"c\">{text}</div>");
+    let div = format!(
+        "<div class=\"t\"><div class=\"r\">{}{}</div><div class=\"r\">{}{}</div></div>",
+        cell("一"),
+        cell("二"),
+        cell("三"),
+        cell("四")
+    );
+    let html = "<table><tr><td>一</td><td>二</td></tr><tr><td>三</td><td>四</td></tr></table>";
+    let got = glyphs_of(&pages(&css, &div, false, 400.0));
+    assert_eq!(got, glyphs_of(&pages(&css, html, false, 400.0)));
+    let x = |ch: char| {
+        got[0]
+            .iter()
+            .find(|g| g.0 == ch)
+            .map(|g| g.1)
+            .unwrap_or_default()
+    };
+    assert!(x('一') > x('二'), "{got:?}");
+}
+
+/// 固定レイアウトの紙の版面に流し込む 1 ページの字の位置。
+fn paper_glyphs(body: &str) -> Vec<Vec<(char, i32, i32)>> {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
+            linear: true,
+            ..Default::default()
+        }],
+        css: DIV_TABLE_CSS.to_string(),
+        fixed_layout: true,
+        fixed_layout_pages: vec![crate::book::FixedLayoutPage {
+            spine_index: 0,
+            chapter_index: Some(0),
+            href: "c.xhtml".to_string(),
+            idref: None,
+            linear: true,
+            width: Some(600),
+            height: Some(400),
+            image: None,
+            page_spread: None,
+            text_map: None,
+            has_more_than_image: false,
+            reflowable: true,
+            stretched: Default::default(),
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let mut session = Engine::new().session(book).unwrap();
+    glyphs_of(&session.layout(&small_settings()).unwrap().pages)
+}
+
+#[test]
+fn a_display_table_in_a_fixed_layout_page_matches_the_html_table() {
+    let cell = |text: &str| format!("<div class=\"c\">{text}</div>");
+    let got = paper_glyphs(&format!(
+        "<div class=\"t\"><div class=\"r\">{}{}</div></div>",
+        cell("左の列"),
+        cell("右の列")
+    ));
+    assert!(!got[0].is_empty());
+    assert_eq!(
+        got,
+        paper_glyphs("<table><tr><td>左の列</td><td>右の列</td></tr></table>")
+    );
+}
+
+#[test]
+fn a_floated_display_table_of_a_picture_and_a_caption_keeps_the_old_layout() {
+    let body = "<div style=\"float: right\" class=\"t\"><div class=\"c\"><img src=\"a.png\" alt=\"図\"/></div>\
+                <div class=\"h\">題</div></div><p>本文。</p>";
+    let laid = |css: &str| glyphs_of(&pages(css, body, false, 400.0));
+    assert_eq!(
+        laid(DIV_TABLE_CSS),
+        laid(&format!("{DIV_TABLE_CSS} .t, .c, .h {{ display: block }}"))
+    );
+}
+
+/// 字の位置を、字ごとに引く。
+fn place_of(css: &str, body: &str, ch: char) -> (i32, i32) {
+    let got = glyphs_of(&pages(css, body, false, 400.0));
+    got.iter()
+        .flatten()
+        .find(|g| g.0 == ch)
+        .map(|g| (g.1, g.2))
+        .unwrap_or_else(|| panic!("{ch} {got:?}"))
+}
+
+/// 枠も余白も無い升の `div` を並べる指定。升が 1 つの表は塊のまま、2 つ以上は表になる。
+const BARE_CELLS: &str =
+    "p { margin: 0 } .n { display: table-cell } .r { display: table-row } .t { display: table } \
+     table { border-spacing: 0 } td { padding: 0 }";
+
+#[test]
+fn anonymous_tables_on_both_sides_of_a_block_are_told_apart() {
+    let cell = |ch: char| format!("<div class=\"n\">{ch}</div>");
+    for (first, second) in [("一", "二三"), ("一二", "三")] {
+        let body: String = [first, "段", second]
+            .iter()
+            .map(|part| match *part {
+                "段" => "<p>段</p>".to_string(),
+                part => part.chars().map(cell).collect(),
+            })
+            .collect();
+        let got = glyphs_of(&pages(
+            BARE_CELLS,
+            &format!("<div>{body}</div>"),
+            false,
+            400.0,
+        ));
+        let y = |ch: char| got[0].iter().find(|g| g.0 == ch).map(|g| g.2);
+        let chars: Vec<char> = format!("{first}{second}").chars().collect();
+        let (pair, _) = if first.chars().count() == 2 {
+            ((chars[0], chars[1]), chars[2])
+        } else {
+            ((chars[1], chars[2]), chars[0])
+        };
+        assert_eq!(y(pair.0), y(pair.1), "{first} {second} {got:?}");
+    }
+}
+
+#[test]
+fn an_anonymous_table_does_not_take_the_direction_of_an_earlier_one() {
+    let cells = |a: char, b: char| format!("<div class=\"c\">{a}</div><div class=\"c\">{b}</div>");
+    let body = format!(
+        "<div style=\"direction: rtl\">{}</div><p>段</p><div>{}</div>",
+        cells('一', '二'),
+        cells('三', '四')
+    );
+    let x = |ch: char| place_of(DIV_TABLE_CSS, &body, ch).0;
+    assert!(x('一') > x('二'));
+    assert!(x('三') < x('四'));
+}
+
+#[test]
+fn a_display_table_inside_a_wrapping_display_table_is_still_a_table() {
+    let inner = "<div class=\"t\"><div class=\"n\">左</div><div class=\"n\">右</div></div>";
+    let wrapped =
+        format!("<div class=\"t\"><div class=\"n\"><p>前。</p>{inner}<p>後。</p></div></div>");
+    let plain = format!("<p>前。</p>{inner}<p>後。</p>");
+    let laid = |body: &str| glyphs_of(&pages(BARE_CELLS, body, false, 400.0));
+    assert_eq!(laid(&wrapped), laid(&plain));
+    assert_eq!(
+        place_of(BARE_CELLS, &wrapped, '左').1,
+        place_of(BARE_CELLS, &wrapped, '右').1
+    );
+}
+
+#[test]
+fn nested_display_tables_and_html_tables_keep_their_cells() {
+    let body = "<div class=\"t\"><div class=\"n\"><div class=\"t\"><div class=\"n\">甲</div>\
+                <div class=\"n\">乙</div></div></div><div class=\"n\">丙</div></div>\
+                <div class=\"t\"><div class=\"n\"><table><tr><td>丁</td><td>戊</td></tr></table></div>\
+                <div class=\"n\">己</div></div>";
+    let at = |ch| place_of(BARE_CELLS, body, ch);
+    // 中の表の後の升は、`<table>` の入れ子と同じく下の行に出る。
+    assert_eq!(at('甲').1, at('乙').1);
+    assert!(at('乙').0 > at('甲').0 && at('丙').1 > at('甲').1);
+    assert_eq!(at('丁').1, at('戊').1);
+    assert!(at('己').0 > at('戊').0);
+}
+
+#[test]
+fn the_lookahead_for_nested_one_cell_tables_reads_each_block_a_few_times() {
+    let depth = 30;
+    let open = "<div class=\"t\"><div class=\"n\">".repeat(depth);
+    let close = "</div></div>".repeat(depth);
+    let body = format!("{open}{}{close}", "<p>字</p>".repeat(200));
+    crate::layout::virtual_table_blocks_seen_reset();
+    pages(BARE_CELLS, &body, false, 400.0);
+    let seen = crate::layout::virtual_table_blocks_seen();
+    assert!(seen > 0 && seen <= 3 * 200, "{seen}");
+}
+
+/// ページごとの、字の範囲、矩形、リンクの区画。
+fn ranges_boxes_and_links(css: &str, body: &str) -> Vec<String> {
+    pages(css, body, false, 400.0)
+        .iter()
+        .map(|page| {
+            let boxes: Vec<String> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Rect(r) => Some(format!("{:?}", r.rect)),
+                    _ => None,
+                })
+                .collect();
+            format!(
+                "{:?}..{:?} {boxes:?} {:?}",
+                page.char_start, page.char_end, page.links
+            )
+        })
+        .collect()
+}
+
+/// 中身の無い箱の枠は、表の役でも `display: block` と同じに描く。
+#[test]
+fn an_empty_display_table_keeps_the_layout_of_an_empty_box() {
+    for d in ["table", "table-row", "table-cell"] {
+        let body = |d: &str| {
+            format!("<p>前。<a href=\"#e\">先</a></p><div id=\"e\" style=\"display:{d};border:2px solid;height:50px\"></div><p>後。</p>")
+        };
+        let laid = |d: &str| {
+            (
+                glyphs_of(&pages("p { margin: 0 }", &body(d), false, 400.0)),
+                ranges_boxes_and_links("p { margin: 0 }", &body(d)),
+            )
+        };
+        assert_eq!(laid(d), laid("block"), "{d}");
+        assert!(pages("p { margin: 0 }", &body(d), false, 400.0)
+            .iter()
+            .flat_map(|page| page.items.iter())
+            .any(|item| matches!(item, DisplayItem::Rect(_))));
+    }
+}
+
+#[test]
+fn the_columns_of_a_display_table_are_read_once() {
+    let groups = "<div style=\"display: table-column-group\"></div>".repeat(1000);
+    let body = format!(
+        "<div class=\"t\">{groups}<div class=\"r\"><div class=\"n\">一</div><div class=\"n\">二</div></div></div>"
+    );
+    crate::layout::column_elements_seen_reset();
+    pages(BARE_CELLS, &body, false, 400.0);
+    let seen = crate::layout::column_elements_seen();
+    assert!(seen > 0 && seen <= 2 * 1000, "{seen}");
+}
+
+#[test]
+fn a_display_column_gives_its_width() {
+    let body = "<div class=\"t\"><div style=\"display: table-column; width: 300px\"></div>\
+                <div class=\"r\"><div class=\"n\">一</div><div class=\"n\">二</div></div></div>";
+    let html = "<table><col style=\"width: 300px\"/><tr><td>一</td><td>二</td></tr></table>";
+    let x = |body: &str| place_of(BARE_CELLS, body, '二').0;
+    assert_eq!(x(body), x(html));
+}
+
+#[test]
+fn a_display_cell_of_headings_lists_and_pictures_is_one_cell() {
+    let inner = "<h2>題</h2><ul><li>甲</li><li>乙</li></ul><p><img src=\"a.png\" alt=\"図\"/></p>";
+    same_as_html_table(
+        &format!("<div class=\"t\"><div class=\"r\"><div class=\"c\">{inner}</div><div class=\"c\">丙</div></div></div>"),
+        &format!("<table><tr><td>{inner}</td><td>丙</td></tr></table>"),
+    );
+}

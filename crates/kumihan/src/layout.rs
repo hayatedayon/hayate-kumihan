@@ -150,6 +150,7 @@ mod svg_resolver;
 mod table;
 mod table_pictures;
 mod table_roles;
+mod virtual_table;
 #[cfg(test)]
 use table::min_content_len;
 #[cfg(test)]
@@ -161,6 +162,12 @@ use table::{
     RowGroup, RowSpec, TableCell, TableColumn, TableRow, TableSpec,
 };
 use table_roles::{tag_role, GroupKind, TableRole};
+pub(crate) use virtual_table::may_name_table;
+#[cfg(test)]
+pub(crate) use virtual_table::{
+    blocks_seen as virtual_table_blocks_seen, blocks_seen_reset as virtual_table_blocks_seen_reset,
+    column_elements_seen, column_elements_seen_reset,
+};
 mod table_borders;
 pub(crate) use table_borders::MAX_TABLE_SLOTS;
 mod table_widths;
@@ -1449,13 +1456,30 @@ fn cell_lead(
     (margin + padding).clamp(0.0, length * 0.75)
 }
 
+/// 行を見分ける値。`display` で作る行は、役の箱の鍵。
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+enum RowId {
+    Elem(ElemId),
+    Box(table_roles::BoxKey),
+}
+
+/// 直前の行と、その区間の番号と、`display` で作る表では直前のセル。
+struct OpenRow {
+    row: RowId,
+    at: usize,
+    cell: Option<table_roles::BoxKey>,
+}
+
 /// セルの中の段落などで分かれた、同じ行の区間を 1 つにまとめる。`from` より後ろは、行 `row` の
-/// 塊が作った区間で、`open` は直前の行の要素と、その区間の番号。区間の列を 1 回だけ走査する。
+/// 塊が作った区間で、`open` は直前の行。`cell` は `display` で作るセルで、前の塊と同じセルなら、
+/// 前の塊の終わりに足した区切りを取り除く。区間の列を 1 回だけ走査する。
 fn join_row(
     segments: &mut Vec<Segment>,
     from: usize,
-    open: &mut Option<(ElemId, usize)>,
-    row: ElemId,
+    open: &mut Option<OpenRow>,
+    row: RowId,
+    cell: Option<table_roles::BoxKey>,
 ) {
     let tail = segments.split_off(from);
     for segment in tail {
@@ -1466,8 +1490,11 @@ fn join_row(
                 ..
             }
         );
-        let joins =
-            is_row && open.is_some_and(|(key, into)| key == row && into + 1 == segments.len());
+        let joins = is_row
+            && open
+                .as_ref()
+                .is_some_and(|open| open.row == row && open.at + 1 == segments.len());
+        let same_cell = joins && cell.is_some() && open.as_ref().is_some_and(|o| o.cell == cell);
         match (segment, segments.last_mut()) {
             (
                 Segment::Text {
@@ -1485,18 +1512,45 @@ fn join_row(
                     ..
                 }),
             ) if joins => {
+                if same_cell {
+                    drop_cell_end(items);
+                }
                 join_cell_items(items, more);
                 *notes = notes.max(more_notes);
                 *inline_heights |= more_heights;
                 *tall_images |= more_tall;
+                if let Some(open) = open.as_mut() {
+                    open.cell = cell;
+                }
             }
             (segment, _) => {
                 if is_row {
-                    *open = Some((row, segments.len()));
+                    *open = Some(OpenRow {
+                        row,
+                        at: segments.len(),
+                        cell,
+                    });
                 }
                 segments.push(segment);
             }
         }
+    }
+}
+
+/// 塊の終わりに足したセルの区切りを取り除く。後ろの改行は残す。
+fn drop_cell_end(items: &mut Vec<Item>) {
+    let at = items.iter().rposition(|item| {
+        !matches!(
+            item,
+            Item::Break(NO_BREAK_OFFSET)
+                | Item::Indent(_)
+                | Item::Continued
+                | Item::AlignChange(..)
+                | Item::EndInset(_)
+        )
+    });
+    if let Some(at) = at.filter(|&at| matches!(items[at], Item::CellEnd { .. })) {
+        items.remove(at);
     }
 }
 
@@ -26575,6 +26629,7 @@ mod glyph_tests {
             has_tree: false,
             br_order: false,
             positional: false,
+            table_display: false,
         };
         let nodes = share_a_node(
             "<div><h1>a</h1><p>x</p></div><div><h1>a</h1><p>x</p></div>",

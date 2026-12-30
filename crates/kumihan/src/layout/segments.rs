@@ -131,6 +131,10 @@ pub(super) fn chapter_segments(
         percent_memo: PercentMemos::default(),
         flowed: Default::default(),
         flowed_order: Vec::new(),
+        virtual_tables: virtual_table::VirtualTables::new(
+            css.selector_relations().table_display
+                || elems.any(|e| e.style().is_some_and(virtual_table::may_name_table)),
+        ),
     };
     if let Some(trace) = &run_shared.trace {
         trace.record(
@@ -230,7 +234,7 @@ struct ChapterWalk<'a, 's, 'c> {
     /// 下の題を持つ表。
     deferred_table: Option<ElemId>,
     /// 直前の表の行と、その区間の番号。
-    open_row: Option<(ElemId, usize)>,
+    open_row: Option<OpenRow>,
     /// 1 ページ目だけ要るときに、そこまでに確かに積んだ長さ。
     filled: f32,
     paper_boxes: Option<paper_boxes::PaperBoxes>,
@@ -255,6 +259,8 @@ struct ChapterWalk<'a, 's, 'c> {
     flowed: HashMap<ElemId, Option<flow_table::Flowed>>,
     /// 流すと決めた順。寄せはこの順に当てる。
     flowed_order: Vec<ElemId>,
+    /// `display` で作る表の状態。
+    virtual_tables: virtual_table::VirtualTables,
 }
 
 /// 擬似要素のスタイルを、経路の節の番号で控える。
@@ -327,6 +333,7 @@ impl ChapterWalk<'_, '_, '_> {
             percent_memo,
             flowed,
             flowed_order,
+            virtual_tables,
         } = self;
         let chapter = *chapter;
         let elems = *elems;
@@ -459,7 +466,6 @@ impl ChapterWalk<'_, '_, '_> {
                 block_refs = block_rows.iter().map(|&id| elems.get(id)).collect();
             }
         }
-        let block_len = block_rows.len();
         let mut chain = resolve_chain(
             &mut *style_cache,
             elems,
@@ -479,6 +485,49 @@ impl ChapterWalk<'_, '_, '_> {
                 }
             }
         }
+        // `display` で作る表は、経路の名前を役の名前に替えてから組む。
+        let spliced = virtual_tables.splice(
+            &mut chain,
+            &block_rows,
+            &block_refs,
+            &block,
+            rest,
+            elems,
+            &mut |leaf| {
+                let rows = elems.chain(leaf).ids();
+                let refs: Vec<&ElemRef> = rows.iter().map(|&id| elems.get(id)).collect();
+                resolve_chain(
+                    &mut *style_cache,
+                    elems,
+                    css,
+                    resolve_ctx,
+                    root_default,
+                    &rows,
+                    &refs,
+                )
+            },
+            &|| run_shared.cancelled(),
+        );
+        let spliced = match spliced {
+            virtual_table::Splice::Skip => return,
+            virtual_table::Splice::Plain => None,
+            virtual_table::Splice::Table(spliced) => Some(spliced),
+        };
+        // CSS の照合は元の経路で、並びの位置を使う所は差し込んだ経路で読む。
+        let (css_refs, block_refs): (_, Vec<&ElemRef>) = match &spliced {
+            Some(spliced) => {
+                block_rows.clone_from(&spliced.rows);
+                (Some(block_refs), spliced.refs.iter().collect())
+            }
+            None => (None, block_refs),
+        };
+        let css_refs: &[&ElemRef] = css_refs.as_deref().unwrap_or(&block_refs);
+        if let Some(leaf) = block_refs.last().filter(|_| spliced.is_some()) {
+            if tag_role(&leaf.tag).is_some() {
+                block.tag = leaf.tag.to_string();
+            }
+        }
+        let block_len = block_rows.len();
         let content_length = resolve_percent_boxes(
             &mut chain,
             vertical,
@@ -748,7 +797,7 @@ impl ChapterWalk<'_, '_, '_> {
                 cached.clone()
             } else {
                 let resolved = css
-                    .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "marker")
+                    .resolve_pseudo_with_parent(css_refs, &block_style, resolve_ctx, "marker")
                     .map(std::sync::Arc::new);
                 marker_cache.insert(block_node, resolved.clone());
                 resolved
@@ -899,6 +948,7 @@ impl ChapterWalk<'_, '_, '_> {
             block: &block,
             chain: &chain,
             block_refs: &block_refs,
+            css_refs,
             block_rows: &block_rows,
             block_style: &block_style,
             cell,
@@ -969,7 +1019,7 @@ impl ChapterWalk<'_, '_, '_> {
             cached.as_deref().cloned().map(Box::new)
         } else {
             let resolved = css
-                .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "first-line")
+                .resolve_pseudo_with_parent(css_refs, &block_style, resolve_ctx, "first-line")
                 .map(|style| declared_first_line(style, &block_style, settings))
                 .map(std::sync::Arc::new);
             first_line_cache.insert(block_node, resolved.clone());
@@ -981,7 +1031,7 @@ impl ChapterWalk<'_, '_, '_> {
             cached.clone()
         } else {
             let resolved = css
-                .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "first-letter")
+                .resolve_pseudo_with_parent(css_refs, &block_style, resolve_ctx, "first-letter")
                 .map(std::sync::Arc::new);
             first_letter_cache.insert(block_node, resolved.clone());
             resolved
@@ -1166,6 +1216,16 @@ impl ChapterWalk<'_, '_, '_> {
             cell_spec: &mut *cell_spec,
             cell_style: &mut *cell_style,
         });
+        // `display` で作るセルは解析が区切りを作らないので、塊の終わりに足す。同じセルが次の塊へ
+        // 続くときは、`join_row` が取り除く。
+        if let (Some(_), Some(cell)) = (spliced.as_ref().filter(|s| s.end_cell), cell) {
+            if let Some((_, style)) = chain.get(cell.cell_depth - 1) {
+                let spec = cell_spec_of(style, (1, 1), vertical, run_shared.paper);
+                let spec = shared_cell_spec(cell_spec, spec);
+                *cell_style = None;
+                items.push(Item::CellEnd { spec });
+            }
+        }
         items.push(Item::Break(NO_BREAK_OFFSET));
         if tag_role(&block.tag) == Some(TableRole::Caption)
             && block_style.caption_side == CaptionSide::Bottom
@@ -1233,11 +1293,24 @@ impl ChapterWalk<'_, '_, '_> {
         if let Some(table) = flow.and_then(|(id, _)| flowed.get_mut(&id)?.as_mut()) {
             table.to = segments.len();
         }
-        match cell
-            .map(|c| c.row)
-            .or((tag_role(&block.tag) == Some(TableRole::Row)).then_some(block.elem))
-        {
-            Some(row) => join_row(&mut *segments, block_segments_start, &mut *open_row, row),
+        let row = match &spliced {
+            Some(s) => s.row.map(RowId::Box),
+            None => cell
+                .map(|c| c.row)
+                .or((tag_role(&block.tag) == Some(TableRole::Row)).then_some(block.elem))
+                .map(RowId::Elem),
+        };
+        match row {
+            Some(row) => {
+                let cell = spliced.as_ref().and_then(|s| s.cell);
+                join_row(
+                    &mut *segments,
+                    block_segments_start,
+                    &mut *open_row,
+                    row,
+                    cell,
+                );
+            }
             None if segments.len() > block_segments_start => *open_row = None,
             None => {}
         }
@@ -1697,6 +1770,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
     let BlockSite {
         block,
         block_refs,
+        css_refs,
         block_style,
         ..
     } = site;
@@ -1711,7 +1785,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
     // ::before generated content.
     if has_before {
         if let Some(before) =
-            css.resolve_pseudo_with_parent(block_refs, block_style, resolve_ctx, "before")
+            css.resolve_pseudo_with_parent(css_refs, block_style, resolve_ctx, "before")
         {
             let from = items.len();
             let mut generator = Generator {
@@ -3936,24 +4010,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         *cell_style = Some((Arc::clone(&style), spans));
                         shared_cell_spec(
                             cell_spec,
-                            CellSpec {
-                                sizes: table_widths::Sizes::of(&style),
-                                valign: style.cell_valign,
-                                nowrap: matches!(
-                                    style.white_space,
-                                    crate::css::WhiteSpace::Nowrap | crate::css::WhiteSpace::Pre
-                                ) || style.text_wrap == TextWrap::Nowrap,
-                                colspan: spans.0,
-                                rowspan: spans.1,
-                                background: faded(style.background_color, style.opacity),
-                                picture: table_pictures::picture_of(&style),
-                                edges: table_borders::edges_of(&style),
-                                padding: style.padding_sides.map(Some),
-                                align: line_align(&style, vertical),
-                                radius: radii_of(&style),
-                                height: run.shared.paper.then(|| BlockHeight::paper(&style)),
-                                line_style: BreakStyle::of_cell(&style),
-                            },
+                            cell_spec_of(&style, spans, vertical, run.shared.paper),
                         )
                     }
                 };
@@ -4020,7 +4077,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
     // ::after generated content.
     if has_after {
         if let Some(after) =
-            css.resolve_pseudo_with_parent(block_refs, block_style, resolve_ctx, "after")
+            css.resolve_pseudo_with_parent(css_refs, block_style, resolve_ctx, "after")
         {
             // 段落の終わりにあって字を持たない。
             let end = block.inline_ranges().map(|(_, r)| r.end().get()).max();
@@ -4070,6 +4127,8 @@ struct BlockSite<'a> {
     block: &'a Block,
     chain: &'a [(u32, Arc<ComputedStyle>)],
     block_refs: &'a [&'a ElemRef],
+    /// CSS の照合に使う経路。`display` で作る表でなければ `block_refs` と同じ。
+    css_refs: &'a [&'a ElemRef],
     block_rows: &'a [ElemId],
     block_style: &'a Arc<ComputedStyle>,
     cell: Option<CellPlace>,
@@ -4114,6 +4173,7 @@ fn block_box(
         block_rows,
         block_style,
         cell,
+        ..
     } = site;
     let block_len = block_refs.len();
     // Background/border do not inherit in CSS, but a blockquote
@@ -4245,6 +4305,33 @@ fn container_tag_of(
         }
     }
     found
+}
+
+/// セルのスタイルと結合の数から作る指定。
+fn cell_spec_of(
+    style: &ComputedStyle,
+    (colspan, rowspan): (usize, usize),
+    vertical: bool,
+    paper: bool,
+) -> CellSpec {
+    CellSpec {
+        sizes: table_widths::Sizes::of(style),
+        valign: style.cell_valign,
+        nowrap: matches!(
+            style.white_space,
+            crate::css::WhiteSpace::Nowrap | crate::css::WhiteSpace::Pre
+        ) || style.text_wrap == TextWrap::Nowrap,
+        colspan,
+        rowspan,
+        background: faded(style.background_color, style.opacity),
+        picture: table_pictures::picture_of(style),
+        edges: table_borders::edges_of(style),
+        padding: style.padding_sides.map(Some),
+        align: line_align(style, vertical),
+        radius: radii_of(style),
+        height: paper.then(|| BlockHeight::paper(style)),
+        line_style: BreakStyle::of_cell(style),
+    }
 }
 
 /// ブロックの行の前後に足す、祖先の余白と `padding`。

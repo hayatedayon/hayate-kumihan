@@ -679,11 +679,13 @@ impl PaginationCache {
     /// one in such a row stopped being part of the ranges of its pages,
     /// when the book key of an EPUB began to take the CRC and size of each chapter's
     /// entry instead of its text,
-    /// and when rows joined by a chain of `rowspan`s began to move to the next page together,
+    /// when rows joined by a chain of `rowspan`s began to move to the next page together,
     /// and to be split between pages when they do not fit an empty page, where only a set
     /// of cells that share no row stays part of the ranges of the pages,
-    /// and when a `data:` URL longer than 8 KiB in an attribute that names a picture stopped
-    /// being cut, so that the picture shows.
+    /// when a `data:` URL longer than 8 KiB in an attribute that names a picture stopped
+    /// being cut, so that the picture shows,
+    /// and when elements with a table `display`, such as `display: table-cell`, began to
+    /// be laid out as tables.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

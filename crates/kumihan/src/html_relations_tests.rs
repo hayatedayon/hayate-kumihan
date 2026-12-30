@@ -25,6 +25,7 @@ fn prev_next() -> SelectorRelations {
         has_tree: false,
         br_order: false,
         positional: false,
+        table_display: false,
     }
 }
 

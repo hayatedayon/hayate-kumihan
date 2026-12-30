@@ -46,6 +46,8 @@ pub(crate) struct SelectorRelations {
     pub br_order: bool,
     /// 兄弟の中の位置（`:first-child`・`:nth-*()` など）で相手を選ぶ指定がある。
     pub positional: bool,
+    /// 表の役を作りうる `display` の宣言がある。
+    pub table_display: bool,
 }
 
 impl SelectorRelations {
@@ -60,6 +62,7 @@ impl SelectorRelations {
             has_tree: true,
             br_order: true,
             positional: true,
+            table_display: true,
         }
     }
 
@@ -83,12 +86,14 @@ impl SelectorRelations {
             has_tree,
             br_order,
             positional,
+            table_display,
         } = other;
         self.prev_siblings |= prev_siblings;
         self.next_siblings |= next_siblings;
         self.has_tree |= has_tree;
         self.br_order |= br_order;
         self.positional |= positional;
+        self.table_display |= table_display;
     }
 }
 
@@ -3175,6 +3180,11 @@ impl StyleSheet {
         let sets_display = decls
             .iter()
             .any(|(name, ..)| name == "display" || name == "all");
+        // UA の表の指定は、役の名前の要素にしか当たらないので数えない。
+        self.relations.table_display |= origin != Origin::Ua
+            && decls.iter().any(|(name, value, ..)| {
+                (name == "display" || name == "all") && crate::layout::may_name_table(value)
+            });
         for sel in selectors.iter() {
             self.relations.record(sel, sets_display);
             if let Some(pseudo) = selector_pseudo_element(sel) {
@@ -5247,7 +5257,7 @@ pub(crate) fn inherited_from_font_face(
     })
 }
 
-fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
+pub(crate) fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
         flags: parent.flags.without_box_align().inherited(),
@@ -12856,6 +12866,14 @@ fn parse_clip_path(
 mod tests {
     use super::*;
     use crate::html::ElemRef;
+
+    #[test]
+    fn only_rules_of_the_book_and_the_reader_say_a_table_may_be_named() {
+        let named = |css: &str| StyleSheet::parse_with_ua(css, false).selector_relations();
+        assert!(!named("p { color: red }").table_display);
+        assert!(named(".a { display: table }").table_display);
+        assert!(named(".a { display: var(--d) }").table_display);
+    }
 
     #[test]
     fn what_a_single_rule_leaves_out_is_told() {

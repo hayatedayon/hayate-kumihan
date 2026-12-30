@@ -227,6 +227,11 @@ impl ElemRef {
         Arc::make_mut(self.own.get_or_insert_with(Default::default))
     }
 
+    /// `display` で作る表の列の要素を足す。
+    pub(crate) fn add_column(&mut self, column: ElemRef) {
+        self.attr_data_mut().columns.push(column);
+    }
+
     pub(crate) fn set_namespace(&mut self, v: Option<String>) {
         self.attr_data_mut().namespace = v;
     }
