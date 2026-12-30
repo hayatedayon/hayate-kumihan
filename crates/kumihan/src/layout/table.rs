@@ -844,12 +844,10 @@ pub(super) fn content_len(items: &[Item]) -> f32 {
 /// column would clip content instead of wrapping it.
 /// 組にして、式を縮めない幅と、下限まで縮めた幅を返す。式の無いセルでは 2 つは同じ。
 pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
-    // 折り返さない印でつながる項目は、合わせて 1 つ。長い並びは途中で切れるので、数える字は限る。
-    const MAX_JOINED: usize = 1024;
+    // 折り返さない印でつながる項目は、合わせて 1 つ。
     let mut best = 0.0f32;
     let mut shrunk = 0.0f32;
     let mut run = 0.0f32;
-    let mut count = 0usize;
     // 直前の字の項目との間の空き。つながる並びの中なら、並びの幅に含める。
     let mut space = 0.0f32;
     // 行の頭の字下げ。最初の並びの幅に含める。
@@ -891,7 +889,7 @@ pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
                 }
             }
             if matches!(item, Item::Break(_)) {
-                (run, count, space, lead) = (0.0, 0, 0.0, 0.0);
+                (run, space, lead) = (0.0, 0.0, 0.0);
             }
             if let Item::Indent(px) = item {
                 lead += px.max(0.0);
@@ -899,7 +897,7 @@ pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
             if let Item::EndInset(px) = item {
                 // 空ける前後の並びは、行が分かれている。
                 inset = *px;
-                (run, count, space, lead) = (0.0, 0, 0.0, 0.0);
+                (run, space, lead) = (0.0, 0.0, 0.0);
                 continue;
             }
             if matches!(item, Item::Indent(_) | Item::Space(..) | Item::Break(_)) {
@@ -924,7 +922,7 @@ pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
                     inset_best = inset_best.max(width + inset);
                     inset_shrunk = inset_shrunk.max(width + inset);
                 }
-                (run, count) = (0.0, 0);
+                run = 0.0;
                 after_opening = false;
                 continue;
             }
@@ -939,7 +937,7 @@ pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
                     inset_best = inset_best.max(width + lead + inset);
                     inset_shrunk = inset_shrunk.max(small + lead + inset);
                 }
-                (run, count, space) = (0.0, 0, 0.0);
+                (run, space) = (0.0, 0.0);
                 continue;
             }
             let gap = std::mem::take(&mut space);
@@ -968,7 +966,7 @@ pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
             };
             if let Some((word, points)) = cuts {
                 let mut start = 0;
-                let mut first = glued && count < MAX_JOINED;
+                let mut first = glued;
                 for &(point, hyphen_advance) in points.iter().chain([(word.len(), 0.0)].iter()) {
                     let width: f32 = word
                         .get(start..point)
@@ -978,10 +976,8 @@ pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
                         .sum();
                     if std::mem::take(&mut first) {
                         run += gap + width + std::mem::take(&mut lead);
-                        count += 1;
                     } else {
                         run = width + std::mem::take(&mut lead);
-                        count = 1;
                     }
                     // ハイフンで割る所で行が終わると、その幅も要る。
                     best = best.max(run + hyphen_advance);
@@ -1002,12 +998,10 @@ pub(super) fn min_content_len(items: &[Item], available: f32) -> (f32, f32) {
                     width = ruby_cluster_width(base, rt).min(available);
                 }
             }
-            if glued && count < MAX_JOINED {
+            if glued {
                 run += gap + width + std::mem::take(&mut lead);
-                count += 1;
             } else {
                 run = width + std::mem::take(&mut lead);
-                count = 1;
             }
             best = best.max(run);
             shrunk = shrunk.max(run);
