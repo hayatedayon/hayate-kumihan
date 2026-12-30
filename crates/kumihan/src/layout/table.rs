@@ -1,5 +1,6 @@
 //! 表の組み方。行の指定を作り、升目に置き、枠と背景を描く。
 
+use super::table_pictures::{line_picture_of, picture_of, Part, Picture, Pictures, Placed};
 use super::*;
 use crate::html::ElemChain;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -9,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CellSpec {
     pub(super) background: Option<[u8; 4]>,
+    pub(super) picture: Option<Picture>,
     pub(super) edges: table_borders::Edges,
     /// 上・右・下・左。書いていない辺は `None`（既定の余白にする）。
     pub(super) padding: [Option<f32>; 4],
@@ -32,6 +34,7 @@ impl CellSpec {
     pub(super) fn plain() -> Self {
         CellSpec {
             background: None,
+            picture: None,
             edges: [None; 4],
             padding: [None; 4],
             align: TextAlign::Start,
@@ -79,6 +82,7 @@ pub(super) struct TableSpec {
     pub(super) id: u32,
     pub(super) edges: table_borders::Edges,
     pub(super) background: Option<[u8; 4]>,
+    pub(super) picture: Option<Picture>,
     pub(super) collapse: bool,
     pub(super) spacing: (f32, f32),
     pub(super) empty_hide: bool,
@@ -110,6 +114,7 @@ pub(super) struct TableColumn {
     pub(super) sizes: table_widths::Sizes,
     pub(super) edges: table_borders::Edges,
     pub(super) background: Option<[u8; 4]>,
+    pub(super) picture: Option<Picture>,
     /// 列の属する `colgroup`（番号は表の中の 1 からの順）。
     pub(super) group: Option<ColumnGroupSpec>,
 }
@@ -119,6 +124,7 @@ pub(super) struct ColumnGroupSpec {
     pub(super) id: u32,
     pub(super) edges: table_borders::Edges,
     pub(super) background: Option<[u8; 4]>,
+    pub(super) picture: Option<Picture>,
 }
 
 #[cfg(test)]
@@ -151,6 +157,7 @@ pub(super) fn column_specs(
             faded(style.background_color, style.opacity),
         )
     };
+
     let mut out: Vec<TableColumn> = Vec::new();
     let mut groups = 0u32;
     for child in table.columns() {
@@ -168,6 +175,7 @@ pub(super) fn column_specs(
                 id: groups,
                 edges,
                 background,
+                picture: line_picture_of(&style),
             }
         });
         let push = |out: &mut Vec<TableColumn>, column: TableColumn, times: usize| {
@@ -182,6 +190,7 @@ pub(super) fn column_specs(
                     sizes,
                     edges,
                     background,
+                    picture: line_picture_of(&style),
                     group: None,
                 },
                 span(child),
@@ -211,6 +220,7 @@ pub(super) fn column_specs(
                         sizes,
                         edges,
                         background,
+                        picture: line_picture_of(&col_style),
                         group: group.clone(),
                     },
                     span(col),
@@ -229,6 +239,7 @@ pub(super) struct RowGroup {
     pub(super) footer: bool,
     pub(super) edges: table_borders::Edges,
     pub(super) background: Option<[u8; 4]>,
+    pub(super) picture: Option<Picture>,
     pub(super) valign: crate::css::CellVAlign,
 }
 
@@ -246,6 +257,7 @@ pub(super) struct RowSpec {
 pub(super) struct RowDecor {
     edges: table_borders::Edges,
     background: Option<[u8; 4]>,
+    picture: Option<Picture>,
     sizes: table_widths::Sizes,
 }
 
@@ -268,6 +280,10 @@ impl RowSpec {
         self.decor.as_ref().and_then(|d| d.background)
     }
 
+    pub(super) fn picture(&self) -> Option<&Picture> {
+        self.decor.as_ref().and_then(|d| d.picture.as_ref())
+    }
+
     /// 行の `height`（行を積む向きの長さ）。
     fn height(&self, vertical: bool) -> Option<f32> {
         self.decor.as_ref().and_then(|d| d.sizes.block(vertical))
@@ -279,6 +295,7 @@ impl RowSpec {
                 id: 0,
                 edges: [None; 4],
                 background: None,
+                picture: None,
                 columns: Vec::new(),
                 sizes: Default::default(),
                 collapse: false,
@@ -395,6 +412,7 @@ pub(super) fn row_spec_of(
                     std::array::from_fn(|side| st.margin_auto & (1 << side) != 0)
                 }),
                 background: st.and_then(|st| faded(st.background_color, st.opacity)),
+                picture: st.and_then(|st| picture_of(st)),
                 collapse: inherited.border_collapse,
                 spacing: inherited.border_spacing,
                 empty_hide: inherited.empty_cells == EmptyCells::Hide,
@@ -432,6 +450,7 @@ pub(super) fn row_spec_of(
                             == Some(TableRole::RowGroup(GroupKind::Footer)),
                         edges: table_borders::edges_of(st),
                         background: faded(st.background_color, st.opacity),
+                        picture: line_picture_of(st),
                         valign: st.cell_valign,
                     });
                     *last_group = Some(Arc::clone(&group));
@@ -442,10 +461,12 @@ pub(super) fn row_spec_of(
     let decor = RowDecor {
         edges: table_borders::edges_of(row),
         background: faded(row.background_color, row.opacity),
+        picture: line_picture_of(row),
         sizes: table_widths::Sizes::of(row),
     };
     let written = decor.edges != [None; 4]
         || decor.background.is_some()
+        || decor.picture.is_some()
         || decor.sizes != table_widths::Sizes::default();
     RowSpec {
         table,
@@ -1044,6 +1065,7 @@ pub(super) fn emit_table(
     flow: &mut Flow,
     run: LayoutRun,
     rows: &[TableRow],
+    (book, bg_cache): (&Book, &mut ImageCache),
 ) -> bool {
     let vertical = flow.open[0].vertical;
     let pitch = flow.pitch;
@@ -1455,6 +1477,8 @@ pub(super) fn emit_table(
         geo,
         vertical,
         mirror: rtl.then_some(2.0 * geo.left + text_w),
+        row_size: &row_size,
+        pictures: None,
     };
     // セルに塗る物（背景か枠）が 1 つも無い表は、セルごとの描画を飛ばす。
     let paints = placed
@@ -1471,6 +1495,21 @@ pub(super) fn emit_table(
         || spec.columns.iter().any(|c| {
             c.background.is_some() || c.group.as_ref().is_some_and(|g| g.background.is_some())
         });
+    let pictured = spec.picture.is_some()
+        || spec
+            .columns
+            .iter()
+            .any(|c| c.picture.is_some() || c.group.as_ref().is_some_and(|g| g.picture.is_some()))
+        || rows.iter().any(|row| {
+            row.spec.picture().is_some()
+                || row.spec.group.as_ref().is_some_and(|g| g.picture.is_some())
+        })
+        || placed.iter().any(|pc| pc.cell.spec.picture.is_some());
+    let paint = TablePaint {
+        pictures: pictured.then(|| std::cell::RefCell::new(paint.pictures_of(book, bg_cache))),
+        ..paint
+    };
+    let paints = paints || pictured;
     // 分けるセル `i` の中の行（字の並び）の置き方。
     let rows_of = |i: usize| -> Vec<RowAt> {
         let mut at_line = 0usize;
@@ -1641,7 +1680,13 @@ pub(super) fn emit_table(
             && !covered
             && flow.cursor + lead(fragment.rows.is_empty(), r) + span + trail > block_len + 0.5
         {
-            paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, false);
+            paint.finish(
+                &mut paged.page,
+                paged.pages.len(),
+                &mut flow.cursor,
+                &mut fragment,
+                false,
+            );
             let next = paged.next_page(
                 &mut flow.cursor,
                 &mut flow.floats,
@@ -1875,7 +1920,13 @@ pub(super) fn emit_table(
                 let stuck = lines_left || (flow.cursor > 0.0 && avail <= 1.0);
                 if !done && cut_at.is_none() && stuck && live.iter().all(|&k| to[k] == from[k]) {
                     if flow.cursor > 0.0 {
-                        paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, false);
+                        paint.finish(
+                            &mut paged.page,
+                            paged.pages.len(),
+                            &mut flow.cursor,
+                            &mut fragment,
+                            false,
+                        );
                         let next = paged.next_page(
                             &mut flow.cursor,
                             &mut flow.floats,
@@ -2011,7 +2062,14 @@ pub(super) fn emit_table(
                     };
                     let hidden = !paints || paint.hidden_cell(i);
                     if !hidden {
-                        paint.cell_background(&mut paged.page, i, area, cut);
+                        let page = paged.pages.len();
+                        paint.cell_background(
+                            &mut paged.page,
+                            i,
+                            area,
+                            cut,
+                            (page, &fragment.rows),
+                        );
                     }
                     // 帯の位置より上に置くことはあっても下へは置かないので、行は箱の中に収まる。
                     // 1.0 は丸めと切り上げの分。試験は字の箱で同じことを見る。
@@ -2086,7 +2144,13 @@ pub(super) fn emit_table(
                 }
                 fragment.cut_after = boundary.is_none();
                 flow.cursor = start + h;
-                paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, false);
+                paint.finish(
+                    &mut paged.page,
+                    paged.pages.len(),
+                    &mut flow.cursor,
+                    &mut fragment,
+                    false,
+                );
                 continued = true;
                 let next = paged.next_page(
                     &mut flow.cursor,
@@ -2144,7 +2208,14 @@ pub(super) fn emit_table(
             };
             let hidden = !paints || paint.hidden_cell(i);
             if !hidden {
-                paint.cell_background(&mut paged.page, i, (inline, start, w, h), (false, false));
+                let page = paged.pages.len();
+                paint.cell_background(
+                    &mut paged.page,
+                    i,
+                    (inline, start, w, h),
+                    (false, false),
+                    (page, &fragment.rows),
+                );
             }
             let pc_lines = &wrapped[i];
             let (pad_start, pad_end, _, _) = insets(i);
@@ -2196,7 +2267,14 @@ pub(super) fn emit_table(
         flow.cursor = start + row_size[r];
     }
     let last = fragment.rows.last().map_or(0, |r| r.bottom + 1);
-    paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, last == n);
+    paint.finish(
+        &mut paged.page,
+        paged.pages.len(),
+        &mut flow.cursor,
+        &mut fragment,
+        last == n,
+    );
+    paint.settle_pictures(&mut paged.pages, &mut paged.page);
     true
 }
 
@@ -2370,7 +2448,7 @@ pub(super) struct TableFragment {
 }
 
 /// 表の欠片の背景と枠を描くのに要るもの。
-pub(super) struct TablePaint<'a> {
+pub(super) struct TablePaint<'a, 'p, 'c> {
     pub(super) spec: &'a TableSpec,
     /// `collapse` の描き方をするか（上限を超える表は `separate` で描く）。
     pub(super) collapse: bool,
@@ -2390,9 +2468,13 @@ pub(super) struct TablePaint<'a> {
     pub(super) vertical: bool,
     /// 右から左の横組みの表の、左右を写す軸（`x' = mirror - x - 幅`）。
     pub(super) mirror: Option<f32>,
+    /// 行の厚み。
+    pub(super) row_size: &'a [f32],
+    /// 背景の絵のある表だけ持つ。
+    pub(super) pictures: Option<std::cell::RefCell<Pictures<'p, 'c>>>,
 }
 
-impl TablePaint<'_> {
+impl<'p, 'c> TablePaint<'_, 'p, 'c> {
     /// 列の向き・行の向きの四角を、紙の上の (x, y, 幅, 高さ) にする。
     fn rect(&self, inline: f32, block: f32, ilen: f32, blen: f32) -> (f32, f32, f32, f32) {
         let geo = self.geo;
@@ -2423,6 +2505,7 @@ impl TablePaint<'_> {
         i: usize,
         (inline, block, w, h): (f32, f32, f32, f32),
         cut: (bool, bool),
+        (page_index, fragment): (usize, &[PlacedRow]),
     ) {
         let pc = &self.placed[i];
         // `collapse` は、となりの線の帯の半分まで塗る。
@@ -2459,13 +2542,141 @@ impl TablePaint<'_> {
             row.background().filter(|_| !self.collapse),
             pc.cell.spec.background,
         ];
-        for color in layers.into_iter().flatten() {
+        let paint = |page: &mut Page, color: Option<[u8; 4]>| {
+            let Some(color) = color else { return };
             if rounded {
                 page.items
                     .extend(rounded_box(rect, radius, Some(color), None));
             } else {
                 page.items.push(color_rect(rect, color));
             }
+        };
+        let Some(pictures) = &self.pictures else {
+            layers.into_iter().for_each(|color| paint(page, color));
+            return;
+        };
+        let mut pictures = pictures.borrow_mut();
+        pictures.add(Part::Cell(i), h);
+        let piece = (inline - a, block - c, w + a + b, h + c + d);
+        let radius = if self.collapse { [0.0; 4] } else { radius };
+        let top = fragment.first().map_or(block, |r| r.start);
+        // 欠片に無い行は、前の欠片に置き終えた行。
+        let start_of = |r: usize| {
+            fragment
+                .get(fragment.partition_point(|p| p.bottom < r))
+                .filter(|p| p.top <= r)
+                .map_or(top, |p| p.start)
+        };
+        let n = self.rows.len();
+        let column_layer = |first: usize, last: usize| Placed {
+            part: Part::Rows,
+            across: (
+                self.col_pos[first],
+                self.col_pos[last] + self.widths[last] - self.col_pos[first],
+            ),
+            along: (top, 0.0),
+            expected: self.extent(0, n - 1),
+            bands: (0.0, 0.0),
+            piece,
+            own_box: false,
+            radius,
+        };
+        let row_layer = |part, first: usize, last: usize| Placed {
+            part,
+            across: self.rows_across(),
+            along: (start_of(first), 0.0),
+            expected: self.extent(first, last),
+            bands: (0.0, 0.0),
+            piece,
+            own_box: false,
+            radius,
+        };
+        for (at, color) in layers.into_iter().enumerate() {
+            paint(page, color);
+            let layer = match at {
+                0 => column.and_then(|c| c.group.as_ref()).and_then(|g| {
+                    let &(first, last) = pictures.column_groups.get(&g.id)?;
+                    Some((g.picture.as_ref()?, column_layer(first, last)))
+                }),
+                1 => column
+                    .and_then(|c| c.picture.as_ref())
+                    .map(|p| (p, column_layer(pc.col, pc.col))),
+                2 => row.group.as_ref().filter(|_| !self.collapse).and_then(|g| {
+                    let &(first, last) = pictures.row_groups.get(&g.id)?;
+                    let part = Part::RowGroup(g.id);
+                    Some((g.picture.as_ref()?, row_layer(part, first, last)))
+                }),
+                3 => row
+                    .picture()
+                    .filter(|_| !self.collapse)
+                    .map(|p| (p, row_layer(Part::Row(pc.row), pc.row, pc.row))),
+                _ => pc.cell.spec.picture.as_ref().map(|p| {
+                    let cell = Placed {
+                        part: Part::Cell(i),
+                        across: (piece.0, piece.2),
+                        along: (block, h),
+                        expected: self.extent(pc.row, pc.row + pc.rowspan - 1),
+                        bands: (
+                            half(self.hband[pc.row]),
+                            half(self.hband[pc.row + pc.rowspan]),
+                        ),
+                        piece,
+                        own_box: true,
+                        radius,
+                    };
+                    (p, cell)
+                }),
+            };
+            if let Some((picture, placed)) = layer {
+                let at = (page_index, page.items.len(), false);
+                let mut items = Vec::new();
+                pictures.paint(&mut items, picture, placed, at, |i, b, il, bl| {
+                    self.rect(i, b, il, bl)
+                });
+                page.items.extend(items);
+            }
+        }
+    }
+
+    /// 行 `first` から `last` までの、切れる前の長さ。
+    fn extent(&self, first: usize, last: usize) -> f32 {
+        self.row_size[first..=last].iter().sum::<f32>()
+            + (first + 1..=last)
+                .map(|r| self.space_b + self.hband[r])
+                .sum::<f32>()
+    }
+
+    /// 行の箱の、列の向きの始めと長さ。
+    fn rows_across(&self) -> (f32, f32) {
+        let cols = self.widths.len();
+        let start = self.col_pos[0];
+        (
+            start,
+            self.col_pos[cols - 1] + self.widths[cols - 1] - start,
+        )
+    }
+
+    fn pictures_of(&self, book: &'p Book, cache: &'p mut ImageCache<'c>) -> Pictures<'p, 'c> {
+        let mut pictures = Pictures::new(book, cache);
+        for (r, row) in self.rows.iter().enumerate() {
+            if let Some(group) = &row.spec.group {
+                pictures.row_groups.entry(group.id).or_insert((r, r)).1 = r;
+            }
+        }
+        let columns = self.spec.columns.iter().take(self.widths.len());
+        for (c, column) in columns.enumerate() {
+            if let Some(group) = &column.group {
+                pictures.column_groups.entry(group.id).or_insert((c, c)).1 = c;
+            }
+        }
+        pictures
+    }
+
+    fn settle_pictures(mut self, pages: &mut [Page], current: &mut Page) {
+        if let Some(pictures) = self.pictures.take() {
+            pictures
+                .into_inner()
+                .settle(pages, current, |i, b, il, bl| self.rect(i, b, il, bl));
         }
     }
 
@@ -2492,7 +2703,14 @@ impl TablePaint<'_> {
 
     /// 欠片の背景を後ろに差し、枠を上に描いて、行を積む位置を表の終わりの分だけ進める。
     /// `end` は表の最後の欠片。
-    fn finish(&self, page: &mut Page, cursor: &mut f32, fragment: &mut TableFragment, end: bool) {
+    fn finish(
+        &self,
+        page: &mut Page,
+        page_index: usize,
+        cursor: &mut f32,
+        fragment: &mut TableFragment,
+        end: bool,
+    ) {
         use table_borders::{AFTER, BEFORE, END, START};
         let rows = std::mem::take(&mut fragment.rows);
         let cut = (
@@ -2541,13 +2759,19 @@ impl TablePaint<'_> {
         let rounded = !self.collapse && radius.iter().any(|r| *r > 0.0);
         self.backgrounds(
             &mut behind,
-            table_box,
+            (inline0, block0, inline1 - inline0, block1 - block0),
             rounded.then_some(radius),
             &rows,
-            (start, stop),
+            page_index,
         );
+        let count = behind.len();
         if !behind.is_empty() {
             page.items.insert_behind(fragment.item_start, behind);
+        }
+        if let Some(pictures) = &self.pictures {
+            pictures
+                .borrow_mut()
+                .end_fragment(fragment.item_start, count);
         }
         match self.grid {
             Some(grid) => self.collapsed_lines(page, grid, &rows, cut),
@@ -2578,15 +2802,23 @@ impl TablePaint<'_> {
     }
 
     /// 表の背景と、`collapse` の列と行の背景（`separate` の分はセルごとに塗ってある）。
-    /// `from`・`to` は欠片の行の始めと終わり。
+    /// `table` は表の欠片の箱（論理の向き）。
     fn backgrounds(
         &self,
         behind: &mut Vec<DisplayItem>,
-        table_box: (f32, f32, f32, f32),
+        table: (f32, f32, f32, f32),
         radius: Option<[f32; 4]>,
         rows: &[PlacedRow],
-        (from, to): (f32, f32),
+        page_index: usize,
     ) {
+        use table_borders::{AFTER, BEFORE};
+        let (Some(&head), Some(&tail)) = (rows.first(), rows.last()) else {
+            return;
+        };
+        let (from, to) = (head.start, tail.end);
+        let n = self.rows.len();
+        let cols = self.widths.len();
+        let table_box = self.rect(table.0, table.1, table.2, table.3);
         if let Some(color) = self.spec.background {
             if let Some(radius) = radius {
                 behind.extend(rounded_box(table_box, radius, Some(color), None));
@@ -2594,63 +2826,158 @@ impl TablePaint<'_> {
                 behind.push(color_rect(table_box, color));
             }
         }
-        if !self.collapse {
-            return;
-        }
-        let cols = self.widths.len();
-        // 列の集まり・列の背景は、欠片の行の始めから終わりまでの長方形にする。
-        let columns = &self.spec.columns[..self.spec.columns.len().min(cols)];
-        let column_rect = |a: usize, b: usize| {
-            let x = self.col_pos[a];
-            self.rect(x, from, self.col_pos[b] + self.widths[b] - x, to - from)
+        let mut pictures = self.pictures.as_ref().map(|p| p.borrow_mut());
+        // 集まりの行の表は、下の置き方と同時に引くので、この間だけ取り出す。
+        let groups = pictures
+            .as_deref_mut()
+            .map(|p| std::mem::take(&mut p.row_groups))
+            .unwrap_or_default();
+        // この欠片の要素の箱 `piece` を基準に、絵を置いて切る。
+        let mut picture = |behind: &mut Vec<DisplayItem>,
+                           picture: Option<&Picture>,
+                           part: Part,
+                           piece: (f32, f32, f32, f32),
+                           expected: f32| {
+            let (Some(pictures), Some(picture)) = (pictures.as_deref_mut(), picture) else {
+                return;
+            };
+            let placed = Placed {
+                part,
+                across: (piece.0, piece.2),
+                along: (piece.1, piece.3),
+                expected,
+                bands: (0.0, 0.0),
+                piece,
+                own_box: true,
+                radius: if part == Part::Table {
+                    radius.unwrap_or_default()
+                } else {
+                    [0.0; 4]
+                },
+            };
+            let at = (page_index, 0, true);
+            pictures.paint(behind, picture, placed, at, |i, b, il, bl| {
+                self.rect(i, b, il, bl)
+            });
         };
-        let mut c = 0;
-        while c < columns.len() {
-            let group = columns[c].group.as_ref();
-            let mut d = c;
-            while d + 1 < columns.len()
-                && columns[d + 1].group.as_ref().map(|g| g.id) == group.map(|g| g.id)
+        let whole_table = self.frame[BEFORE]
+            + self.extent(0, n - 1)
+            + 2.0 * self.space_b
+            + self.hband[0]
+            + self.hband[n]
+            + self.frame[AFTER];
+        picture(
+            behind,
+            self.spec.picture.as_ref(),
+            Part::Table,
+            table,
+            whole_table,
+        );
+        if self.collapse {
+            // 列の集まり・列の背景は、欠片の行の始めから終わりまでの長方形にする。
+            let columns = &self.spec.columns[..self.spec.columns.len().min(cols)];
+            let column_box = |a: usize, b: usize| {
+                let x = self.col_pos[a];
+                (x, from, self.col_pos[b] + self.widths[b] - x, to - from)
+            };
+            let rect = |(i, b, il, bl): (f32, f32, f32, f32)| self.rect(i, b, il, bl);
+            let mut c = 0;
+            while c < columns.len() {
+                let group = columns[c].group.as_ref();
+                let mut d = c;
+                while d + 1 < columns.len()
+                    && columns[d + 1].group.as_ref().map(|g| g.id) == group.map(|g| g.id)
+                {
+                    d += 1;
+                }
+                if let Some(color) = group.and_then(|g| g.background) {
+                    behind.push(color_rect(rect(column_box(c, d)), color));
+                }
+                picture(
+                    behind,
+                    group.and_then(|g| g.picture.as_ref()),
+                    Part::Rows,
+                    column_box(c, d),
+                    self.extent(0, n - 1),
+                );
+                c = d + 1;
+            }
+            for (c, column) in columns.iter().enumerate() {
+                if let Some(color) = column.background {
+                    behind.push(color_rect(rect(column_box(c, c)), color));
+                }
+                picture(
+                    behind,
+                    column.picture.as_ref(),
+                    Part::Rows,
+                    column_box(c, c),
+                    self.extent(0, n - 1),
+                );
+            }
+            // 行の集まりと行の背景。列の始めから終わりまでの長方形にする。
+            let (span_i, span_len) = self.rows_across();
+            let mut k = 0;
+            while k < rows.len() {
+                let group = self.rows[rows[k].top].spec.group.as_ref();
+                let mut j = k;
+                while j + 1 < rows.len()
+                    && self.rows[rows[j + 1].top].spec.group.as_ref().map(|g| g.id)
+                        == group.map(|g| g.id)
+                {
+                    j += 1;
+                }
+                let part = (span_i, rows[k].start, span_len, rows[j].end - rows[k].start);
+                if let Some(color) = group.and_then(|g| g.background) {
+                    behind.push(color_rect(rect(part), color));
+                }
+                if let Some(group) = group.filter(|g| g.picture.is_some()) {
+                    let expected = groups.get(&group.id).map_or(0.0, |&(a, b)| {
+                        #[cfg(test)]
+                        LINE_WORK.set(LINE_WORK.get() + 1);
+                        self.extent(a, b)
+                    });
+                    picture(
+                        behind,
+                        group.picture.as_ref(),
+                        Part::RowGroup(group.id),
+                        part,
+                        expected,
+                    );
+                }
+                k = j + 1;
+            }
+            for &PlacedRow {
+                top, start, end, ..
+            } in rows
             {
-                d += 1;
+                let row = &self.rows[top].spec;
+                let part = (span_i, start, span_len, end - start);
+                if let Some(color) = row.background() {
+                    behind.push(color_rect(rect(part), color));
+                }
+                picture(
+                    behind,
+                    row.picture(),
+                    Part::Row(top),
+                    part,
+                    self.row_size[top],
+                );
             }
-            if let Some(color) = group.and_then(|g| g.background) {
-                behind.push(color_rect(column_rect(c, d), color));
-            }
-            c = d + 1;
         }
-        for (c, column) in columns.iter().enumerate() {
-            if let Some(color) = column.background {
-                behind.push(color_rect(column_rect(c, c), color));
+        // この欠片で置いた長さを控える。
+        if let Some(pictures) = pictures.as_deref_mut() {
+            pictures.row_groups = groups;
+            pictures.add(Part::Table, table.3);
+            pictures.add(Part::Rows, to - from);
+            let group_of = |row: &PlacedRow| self.rows[row.top].spec.group.as_ref().map(|g| g.id);
+            for row in rows {
+                pictures.add(Part::Row(row.top), row.end - row.start);
             }
-        }
-        // 行の集まりと行の背景。列の始めから終わりまでの長方形にする。
-        let span_i = self.col_pos[0];
-        let span_len = self.col_pos[cols - 1] + self.widths[cols - 1] - span_i;
-        let mut k = 0;
-        while k < rows.len() {
-            let group = self.rows[rows[k].top].spec.group.as_ref();
-            let mut j = k;
-            while j + 1 < rows.len()
-                && self.rows[rows[j + 1].top].spec.group.as_ref().map(|g| g.id)
-                    == group.map(|g| g.id)
-            {
-                j += 1;
-            }
-            if let Some(color) = group.and_then(|g| g.background) {
-                let rect = self.rect(span_i, rows[k].start, span_len, rows[j].end - rows[k].start);
-                behind.push(color_rect(rect, color));
-            }
-            k = j + 1;
-        }
-        for &PlacedRow {
-            top, start, end, ..
-        } in rows
-        {
-            if let Some(color) = self.rows[top].spec.background() {
-                behind.push(color_rect(
-                    self.rect(span_i, start, span_len, end - start),
-                    color,
-                ));
+            // 行の集まりは、行の間のすき間も数える。
+            for part in rows.chunk_by(|a, b| group_of(a) == group_of(b)) {
+                if let Some(id) = group_of(&part[0]) {
+                    pictures.add(Part::RowGroup(id), part[part.len() - 1].end - part[0].start);
+                }
             }
         }
     }

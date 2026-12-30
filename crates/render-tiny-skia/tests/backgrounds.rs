@@ -808,3 +808,489 @@ fn a_gradient_in_a_box_with_radii_past_its_sides_keeps_round_ends() {
     );
     assert_eq!(got, [red, red, red, white, white]);
 }
+
+/// A rectangle as left, top, width and height.
+type Area = (f32, f32, f32, f32);
+
+/// The gradient items of a page whose first colour is `colour`: where each is cut, and the box
+/// its one picture covers.
+fn gradients(page: &hayate_kumihan::Page, colour: [u8; 3]) -> Vec<(Area, Area)> {
+    page.items()
+        .filter_map(|item| {
+            let Item::Rect(rect) = item else { return None };
+            let effects = rect.effects();
+            let first = effects.gradient.as_ref()?.stops.first()?.1;
+            if [first.r, first.g, first.b] != colour {
+                return None;
+            }
+            let r = rect.rect();
+            let cut = (r.x, r.y, r.width, r.height);
+            let picture = effects.tile.map_or(cut, |tile| {
+                (
+                    r.x + tile.rect.x,
+                    r.y + tile.rect.y,
+                    tile.rect.width,
+                    tile.rect.height,
+                )
+            });
+            Some((cut, picture))
+        })
+        .collect()
+}
+
+/// The smallest box around the cuts of `items`.
+fn around(items: &[(Area, Area)]) -> Area {
+    let left = items.iter().map(|i| i.0 .0).fold(f32::MAX, f32::min);
+    let top = items.iter().map(|i| i.0 .1).fold(f32::MAX, f32::min);
+    let right = items
+        .iter()
+        .map(|i| i.0 .0 + i.0 .2)
+        .fold(f32::MIN, f32::max);
+    let bottom = items
+        .iter()
+        .map(|i| i.0 .1 + i.0 .3)
+        .fold(f32::MIN, f32::max);
+    (left, top, right - left, bottom - top)
+}
+
+#[track_caller]
+fn near(got: Area, want: Area) {
+    let pairs = [
+        (got.0, want.0),
+        (got.1, want.1),
+        (got.2, want.2),
+        (got.3, want.3),
+    ];
+    assert!(
+        pairs.iter().all(|(a, b)| (a - b).abs() < 0.05),
+        "{got:?} {want:?}"
+    );
+}
+
+const RED_DOWN: [u8; 3] = [255, 0, 0];
+const BLUE_DOWN: [u8; 3] = [0, 0, 255];
+const LIME_DOWN: [u8; 3] = [0, 255, 0];
+
+/// Three columns and two rows, one cell spanning two columns and one two rows.
+const SPANNING: &str = "<table><colgroup><col class=\"c\"/><col/><col/></colgroup>\
+    <tbody class=\"g\"><tr class=\"r\"><td rowspan=\"2\">\u{672c}<br/>\u{672c}<br/>\u{672c}</td>\
+    <td colspan=\"2\">\u{672c}</td></tr>\
+    <tr class=\"s\"><td>\u{672c}</td><td>\u{672c}\u{672c}</td></tr></tbody></table>";
+
+#[test]
+fn row_and_column_pictures_are_placed_in_their_own_boxes_and_cut_by_the_cells() {
+    for (collapse, writing) in [
+        ("separate", "horizontal-tb"),
+        ("collapse", "horizontal-tb"),
+        ("separate", "vertical-rl"),
+        ("collapse", "vertical-rl"),
+    ] {
+        let css = format!(
+            "body {{ writing-mode: {writing} }} \
+             table {{ border-collapse: {collapse}; border-spacing: 6px; width: 300px; height: 200px }} \
+             .r {{ background-image: linear-gradient(red, white) }} \
+             col.c {{ background-image: linear-gradient(blue, white) }} \
+             .g {{ background-image: linear-gradient(lime, white) }}"
+        );
+        let pages = pages_of(&css, SPANNING);
+        let at = format!("{collapse} {writing}");
+        for (colour, items) in [(RED_DOWN, 2), (BLUE_DOWN, 1), (LIME_DOWN, 4)] {
+            let got = gradients(&pages[0], colour);
+            // A collapsed table paints each row and column once; a separate one paints
+            // it in each of the cells it has.
+            let count = if collapse == "collapse" { 1 } else { items };
+            assert_eq!(got.len(), count, "{at} {colour:?} {got:?}");
+            // Every piece is cut out of the same picture.
+            for item in &got {
+                near(item.1, got[0].1);
+            }
+        }
+        let group = gradients(&pages[0], LIME_DOWN);
+        let row = gradients(&pages[0], RED_DOWN);
+        let column = gradients(&pages[0], BLUE_DOWN);
+        // The box of the row is as long as the box of its group and no thicker; the column
+        // is as long as the group and no wider.
+        let (g, r, c) = (group[0].1, row[0].1, column[0].1);
+        near(g, around(&group));
+        if writing == "horizontal-tb" {
+            assert!(
+                (r.2 - g.2).abs() < 0.05 && r.3 < g.3 - 1.0,
+                "{at} {r:?} {g:?}"
+            );
+            assert!(
+                (c.3 - g.3).abs() < 0.05 && c.2 < g.2 - 1.0,
+                "{at} {c:?} {g:?}"
+            );
+        } else {
+            assert!(
+                (r.3 - g.3).abs() < 0.05 && r.2 < g.2 - 1.0,
+                "{at} {r:?} {g:?}"
+            );
+            assert!(
+                (c.2 - g.2).abs() < 0.05 && c.3 < g.3 - 1.0,
+                "{at} {c:?} {g:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cell_picture_takes_the_boxes_and_the_corners_of_its_cell() {
+    let css = "table { border-spacing: 0; width: 300px } \
+               td { padding: 10px; border: 4px solid; border-radius: 12px; \
+                    background-image: linear-gradient(red, white) } \
+               .p { background-origin: padding-box; background-clip: padding-box; \
+                    background-image: linear-gradient(blue, white) } \
+               .c { background-origin: content-box; background-clip: content-box; \
+                    background-image: linear-gradient(lime, white) }";
+    let body = "<table><tr><td>\u{672c}</td><td class=\"p\">\u{672c}</td>\
+                <td class=\"c\">\u{672c}</td></tr></table>";
+    let pages = pages_of(css, body);
+    let one = |colour| gradients(&pages[0], colour)[0];
+    let (border, padding, content) = (one(RED_DOWN), one(BLUE_DOWN), one(LIME_DOWN));
+    // The default origin is the padding box, 4px inside the border box it is cut by.
+    near(
+        border.1,
+        (
+            border.0 .0 + 4.0,
+            border.0 .1 + 4.0,
+            border.0 .2 - 8.0,
+            border.0 .3 - 8.0,
+        ),
+    );
+    near(padding.1, padding.0);
+    near(content.1, content.0);
+    assert!((padding.0 .3 - (border.0 .3 - 8.0)).abs() < 0.05);
+    assert!((content.0 .3 - (border.0 .3 - 28.0)).abs() < 0.05);
+    let radii: Vec<f32> = pages[0]
+        .items()
+        .filter_map(|item| match item {
+            Item::Rect(r) if r.effects().gradient.is_some() => Some(r.corner_radii()[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(radii, [12.0, 8.0, 0.0]);
+}
+
+/// The pieces of a picture along the direction the pages take it: where each starts in the
+/// whole picture, its length and the length of the whole.
+fn along(pages: &[hayate_kumihan::Page], colour: [u8; 3], vertical: bool) -> Vec<(f32, f32, f32)> {
+    pages
+        .iter()
+        .flat_map(|page| gradients(page, colour))
+        .map(|(cut, whole)| {
+            if vertical {
+                // Pages fill from the right.
+                (whole.0 + whole.2 - cut.0 - cut.2, cut.2, whole.2)
+            } else {
+                (cut.1 - whole.1, cut.3, whole.3)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_table_cut_by_pages_goes_on_with_the_pictures_of_the_whole() {
+    let tall = "<br/>\u{672c}".repeat(90);
+    let body = format!(
+        "<table><tbody class=\"g\"><tr class=\"r\"><td rowspan=\"2\">{tall}</td><td>\u{672c}</td></tr>\
+         <tr><td>\u{672c}</td></tr></tbody></table>"
+    );
+    for writing in ["horizontal-tb", "vertical-rl"] {
+        let vertical = writing == "vertical-rl";
+        let css = format!(
+            "body {{ writing-mode: {writing} }} table {{ background-image: linear-gradient(red, white) }} \
+             td {{ background-image: linear-gradient(blue, white) }} \
+             .g {{ background-image: linear-gradient(lime, white) }}"
+        );
+        let pages = pages_of(&css, &body);
+        assert!(pages.len() >= 2, "one page");
+        for colour in [RED_DOWN, LIME_DOWN] {
+            let pieces = along(&pages, colour, vertical);
+            assert!(pieces.len() >= 2, "{pieces:?}");
+            // The table picture is one item for each page; the group picture one for each
+            // cell, so only the pieces of one cell are followed.
+            let mut own: Vec<(f32, f32, f32)> = Vec::new();
+            for page in &pages {
+                own.extend(along(std::slice::from_ref(page), colour, vertical).first());
+            }
+            let whole = own[0].2;
+            let mut before = 0.0;
+            for &(start, length, total) in &own {
+                assert!((total - whole).abs() < 0.1, "{writing} {colour:?} {own:?}");
+                assert!((start - before).abs() < 0.1, "{writing} {colour:?} {own:?}");
+                before += length;
+            }
+            assert!((before - whole).abs() < 0.1, "{writing} {colour:?} {own:?}");
+        }
+        // Each piece on its own with `clone`.
+        let css = format!("{css} table, td, .g {{ -webkit-box-decoration-break: clone; box-decoration-break: clone }}");
+        for page in pages_of(&css, &body) {
+            for (start, length, total) in along(std::slice::from_ref(&page), RED_DOWN, vertical) {
+                assert!(
+                    start.abs() < 0.1 && (length - total).abs() < 0.1,
+                    "{writing}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_cells_rows_and_columns_show_no_picture() {
+    let css = "table { border-spacing: 0; empty-cells: hide } \
+               td, tr, col { background-image: linear-gradient(red, white) } \
+               .v { visibility: collapse }";
+    let count = |body: &str| gradients(&pages_of(css, body)[0], RED_DOWN).len();
+    // The empty cell shows neither its own picture nor the row's.
+    assert_eq!(
+        count("<table><tr><td></td><td>\u{672c}</td></tr></table>"),
+        2
+    );
+    assert_eq!(
+        count("<table><tr class=\"v\"><td>\u{672c}</td></tr><tr><td>\u{672c}</td></tr></table>"),
+        2
+    );
+}
+
+#[test]
+fn a_one_cell_table_with_a_picture_is_laid_out_as_a_table() {
+    for part in ["table", "tr", "td", "col", "colgroup", "tbody"] {
+        let css = format!("{part} {{ background-image: linear-gradient(red, white) }}");
+        let body =
+            "<table><colgroup><col/></colgroup><tbody><tr><td>\u{672c}</td></tr></tbody></table>";
+        let pages = pages_of(&css, body);
+        assert_eq!(gradients(&pages[0], RED_DOWN).len(), 1, "{part}");
+    }
+}
+
+#[test]
+fn the_table_picture_leaves_the_caption_out() {
+    let css = "table { background-image: linear-gradient(red, white) }";
+    let body = "<table><caption>\u{672c}<br/>\u{672c}</caption><tr><td>\u{672c}</td></tr></table>";
+    let pages = pages_of(css, body);
+    let table = gradients(&pages[0], RED_DOWN)[0].0;
+    // The letter of the caption above the table, and the one of the cell inside it.
+    let tops: Vec<f32> = pages[0]
+        .items()
+        .filter(|item| !matches!(item, Item::Rect(_) | Item::Image(_)))
+        .map(|item| item.bounds().y)
+        .collect();
+    let inside = tops.iter().filter(|&&y| y >= table.1).count();
+    assert_eq!((tops.len(), inside), (2, 1), "{table:?} {tops:?}");
+}
+
+#[test]
+fn pictures_of_rows_and_columns_past_the_limit_of_a_table_are_left_out_with_a_warning() {
+    let layers = ["linear-gradient(red, white)"; 16].join(",");
+    let css =
+        format!("tr, col, td, tbody, table {{ background-image: {layers} }} td {{ padding: 0 }}");
+    let row = format!("<tr>{}</tr>", "<td></td>".repeat(40));
+    let cols = "<col/>".repeat(40);
+    let body = format!("<table>{cols}<tbody>{}</tbody></table>", row.repeat(60));
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    let book = BookBuilder::new()
+        .chapter_html(
+            "chap1.xhtml",
+            format!("<html><head><style>{css}</style></head><body>{body}</body></html>"),
+        )
+        .build()
+        .unwrap();
+    let laid = engine
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .clone();
+    let items: usize = laid.pages.iter().map(|page| page.items().count()).sum();
+    assert!(items <= (1 << 17) + 16, "{items}");
+    assert!(laid
+        .warnings
+        .iter()
+        .any(|w| w.kind == LayoutWarningKind::LimitReached(Limit::BackgroundLayers)));
+}
+
+#[test]
+fn a_picture_of_a_table_is_painted_like_its_colour_and_not_like_the_element() {
+    // The element's own layer order and effects are for its content, not its backdrop.
+    let css = "td, tr, table { position: relative; z-index: 1; transform: rotate(5deg); \
+               filter: blur(1px); clip-path: inset(1px); mix-blend-mode: multiply; \
+               background-image: linear-gradient(red, white) }";
+    let pages = pages_of(css, "<table><tr><td><p>\u{672c}</p></td></tr></table>");
+    let items: Vec<_> = pages[0].items().collect();
+    let glyph = items
+        .iter()
+        .position(|item| !matches!(item, Item::Rect(_) | Item::Image(_)))
+        .expect("the letter");
+    let pictures: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| match item {
+            Item::Rect(r) if r.effects().gradient.is_some() => Some((at, r.effects())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pictures.len(), 3, "{}", pictures.len());
+    for (at, effects) in pictures {
+        assert!(at < glyph, "the picture is over the letter");
+        assert!(effects.transform.is_none() && effects.clip.is_none());
+        assert!(effects.filter.is_empty() && effects.blend_mode.is_none());
+    }
+}
+
+/// A table of two groups and two columns, with a tall first cell.
+fn grouped(tall: &str) -> String {
+    format!(
+        "<table><colgroup class=\"cg\"><col class=\"c\"/><col/></colgroup>\
+         <tbody class=\"g\"><tr class=\"r\"><td>{tall}</td><td>\u{672c}</td></tr></tbody>\
+         <tbody><tr><td>\u{672c}</td><td>\u{672c}</td></tr></tbody></table>"
+    )
+}
+
+#[test]
+fn rows_and_columns_with_clone_show_their_pictures_in_each_piece() {
+    let css = ".r, .g, .c, .cg { box-decoration-break: clone } \
+               .r { background-image: linear-gradient(red, white) } \
+               .c { background-image: linear-gradient(blue, white) } \
+               .cg { background-image: linear-gradient(yellow, white) } \
+               .g { background-image: linear-gradient(lime, white) }";
+    let yellow = [255, 255, 0];
+    for tall in [String::from("\u{672c}"), "<br/>\u{672c}".repeat(90)] {
+        let pages = pages_of(css, &grouped(&tall));
+        for colour in [RED_DOWN, BLUE_DOWN, LIME_DOWN, yellow] {
+            for page in &pages {
+                let got = gradients(page, colour);
+                for (cut, whole) in got {
+                    assert!(cut.3 > 0.0 && whole.3 > 0.0, "{colour:?} {cut:?} {whole:?}");
+                    // Each piece starts its own pattern.
+                    assert!(cut.1 >= whole.1 - 0.05, "{colour:?} {cut:?} {whole:?}");
+                }
+            }
+            assert!(
+                !gradients(&pages[0], colour).is_empty(),
+                "{colour:?} on the first page"
+            );
+        }
+        if pages.len() > 1 {
+            for colour in [RED_DOWN, LIME_DOWN] {
+                let (cut, whole) = gradients(&pages[1], colour)[0];
+                assert!((cut.1 - whole.1).abs() < 0.05, "{cut:?} {whole:?}");
+                // The box of the piece ends where the row of the piece does.
+                assert!(
+                    whole.3 < 800.0 && whole.3 >= cut.3 - 0.05,
+                    "{cut:?} {whole:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_and_columns_are_placed_without_their_own_edges() {
+    let css = "table { border-spacing: 0; width: 200px } td { padding: 0 } \
+               tr, col { padding: 20px; border: 6px solid } \
+               .r { background-image: linear-gradient(red, white) } \
+               .c { background-image: linear-gradient(blue, white) }";
+    let body = "<table><col class=\"c\"/><tr class=\"r\"><td>\u{672c}</td></tr></table>";
+    let pages = pages_of(css, body);
+    for colour in [RED_DOWN, BLUE_DOWN] {
+        let (cut, whole) = gradients(&pages[0], colour)[0];
+        near(whole, cut);
+    }
+}
+
+#[test]
+fn a_table_from_the_right_places_columns_where_they_are() {
+    let css = "table { direction: rtl; border-spacing: 0; width: 300px } \
+               .a { background-image: linear-gradient(red, white) } \
+               .b { background-image: linear-gradient(blue, white) }";
+    let body = "<table><col class=\"a\"/><col class=\"b\"/><col class=\"a\"/>\
+                <tr><td>\u{672c}</td><td>\u{672c}</td><td>\u{672c}</td></tr></table>";
+    let pages = pages_of(css, body);
+    let red = gradients(&pages[0], RED_DOWN);
+    let blue = gradients(&pages[0], BLUE_DOWN);
+    assert_eq!((red.len(), blue.len()), (2, 1));
+    // The stripes: red on both sides of the blue column.
+    for (cut, whole) in red.iter().chain(&blue) {
+        near(*whole, *cut);
+    }
+    assert!((red[0].0 .0 - (blue[0].0 .0 + blue[0].0 .2)).abs() < 0.05);
+    assert!((red[1].0 .0 + red[1].0 .2 - blue[0].0 .0).abs() < 0.05);
+}
+
+#[test]
+fn a_collapsed_table_cut_by_pages_and_rows_cut_between_go_on_with_their_pictures() {
+    let rows = "<tr><td>\u{672c}</td></tr>".repeat(60);
+    let body = format!("<table><tbody class=\"g\">{rows}</tbody></table>");
+    for collapse in ["separate", "collapse"] {
+        let css = format!(
+            "table {{ border-collapse: {collapse}; border-spacing: 0; \
+             background-image: linear-gradient(red, white) }} \
+             .g {{ background-image: linear-gradient(lime, white) }}"
+        );
+        let pages = pages_of(&css, &body);
+        assert!(pages.len() >= 2, "one page");
+        for colour in [RED_DOWN, LIME_DOWN] {
+            let mut before = 0.0;
+            let mut total = 0.0;
+            for page in &pages {
+                let got = gradients(page, colour);
+                let (cut, whole) = *got.first().expect("a piece on each page");
+                let from = cut.1 - whole.1;
+                assert!((from - before).abs() < 0.1, "{collapse} {from} {before}");
+                before += around(&got).3;
+                total = whole.3;
+            }
+            assert!((before - total).abs() < 0.1, "{collapse} {before} {total}");
+        }
+    }
+}
+
+#[test]
+fn a_row_with_clone_stays_under_a_spanning_cell_on_the_pages_it_goes_on_to() {
+    // The picture sits at the foot of the box of the row, so it shows the length used for it.
+    let css = ".r { box-decoration-break: clone; background: linear-gradient(red, white) \
+               0 100% / 100% 10px no-repeat }";
+    let tall = "<br/>\u{672c}".repeat(90);
+    let body = format!(
+        "<table><tr class=\"r\"><td rowspan=\"2\">{tall}</td><td>\u{672c}</td></tr>\
+         <tr><td>\u{672c}</td></tr></table>"
+    );
+    let pages = pages_of(css, &body);
+    assert!(pages.len() > 1);
+    let foot = |page| {
+        let (cut, whole) = gradients(page, RED_DOWN)[0];
+        whole.1 - cut.1
+    };
+    let first = foot(&pages[0]);
+    assert!(first > 0.0, "{first}");
+    for page in &pages[1..] {
+        assert!((foot(page) - first).abs() < 0.05, "{} {first}", foot(page));
+    }
+}
+
+#[test]
+fn a_picture_of_a_table_is_faded_by_opacity_like_its_colour() {
+    for part in ["table", "tr", "td"] {
+        let css =
+            format!("{part} {{ opacity: 0.5; background-image: linear-gradient(red, white) }}");
+        let pages = pages_of(&css, "<table><tr><td>\u{672c}</td></tr></table>");
+        let alphas: Vec<u8> = pages[0]
+            .items()
+            .filter_map(|item| match item {
+                Item::Rect(r) => r.effects().gradient.as_ref(),
+                _ => None,
+            })
+            .flat_map(|g| g.stops.iter().map(|stop| stop.1.a))
+            .collect();
+        assert_eq!(alphas, [127, 127], "{part}");
+    }
+}

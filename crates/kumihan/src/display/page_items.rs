@@ -254,6 +254,23 @@ impl PageItems {
         self.open().splice(at..at, items);
     }
 
+    /// 表を置き終えて決まった長さで解き直した絵 `fresh` を、`at` から置いた絵と替える。
+    /// 同じ数で同じ種類の並びだけを替える。
+    pub(crate) fn replace_table_pictures(&mut self, at: usize, fresh: Vec<DisplayItem>) {
+        let placed = &mut self.open()[at..at + fresh.len()];
+        let kind = std::mem::discriminant::<DisplayItem>;
+        let same = placed
+            .iter()
+            .zip(&fresh)
+            .all(|(old, new)| kind(old) == kind(new));
+        debug_assert!(same, "not the pictures that were placed");
+        if same {
+            for (old, new) in placed.iter_mut().zip(fresh) {
+                *old = new;
+            }
+        }
+    }
+
     /// 全部の項目を取り出して空にする。並べ替える時と作り直す時に使う。
     #[inline]
     pub(crate) fn take_all(&mut self) -> Vec<DisplayItem> {

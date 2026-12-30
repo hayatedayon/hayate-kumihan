@@ -1682,8 +1682,11 @@ pub enum Limit {
     /// full.
     Svg,
     /// The cap of 16 on the layers of one background. The layers past it,
-    /// the lower ones, are not drawn; no text is left out. The warning is
-    /// given once for a chapter.
+    /// the lower ones, are not drawn; no text is left out. Also given when
+    /// the background pictures of one table take more than 131,072 items
+    /// (a picture of a row or a column is one item in each of its cells, and
+    /// every 16 colour stops of a gradient count as one item more): the rest
+    /// of them are not drawn. The warning is given once for a chapter.
     BackgroundLayers,
     /// The cap of 1,024 on the colour stops of one gradient. The stops in
     /// the middle past it are left out; the first ones and the last one are

@@ -425,8 +425,11 @@ impl ChapterWalk<'_, '_, '_> {
                                 c.sizes == Default::default()
                                     && c.edges == [None; 4]
                                     && c.background.is_none()
+                                    && c.picture.is_none()
                                     && c.group.as_ref().is_none_or(|g| {
-                                        g.edges == [None; 4] && g.background.is_none()
+                                        g.edges == [None; 4]
+                                            && g.background.is_none()
+                                            && g.picture.is_none()
                                     })
                             })
                         && chain
@@ -3943,6 +3946,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                                 colspan: spans.0,
                                 rowspan: spans.1,
                                 background: faded(style.background_color, style.opacity),
+                                picture: table_pictures::picture_of(&style),
                                 edges: table_borders::edges_of(&style),
                                 padding: style.padding_sides.map(Some),
                                 align: line_align(&style, vertical),

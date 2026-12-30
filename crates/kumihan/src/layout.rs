@@ -148,6 +148,7 @@ mod svg_ranged;
 #[cfg(feature = "svg")]
 mod svg_resolver;
 mod table;
+mod table_pictures;
 mod table_roles;
 #[cfg(test)]
 use table::min_content_len;
@@ -5858,28 +5859,15 @@ fn place_of(item: &DisplayItem) -> (Rect, Option<&DisplayEffects>) {
     }
 }
 
-/// [`paint_box`] の、切れた箱の 1 片。`whole` は切れる前の箱を、この片の位置に合わせて置いた
-/// 矩形で、背景はそれを基準に置く。
-#[allow(clippy::too_many_arguments)]
-fn paint_fragment(
-    style: &ComputedStyle,
+/// 箱 `(x, y)` の変形を、項目の始めの点を原点にした形にする。
+fn segment_transforms(
+    transform: Option<Transform>,
     x: f32,
     y: f32,
-    w: f32,
-    h: f32,
-    whole: (f32, f32, f32, f32),
-    bg_images: &[Option<ImageHandle>],
-    border_image: Option<&ImageHandle>,
-    mask_image: Option<&ImageHandle>,
-) -> Vec<DisplayItem> {
-    let mut items = Vec::new();
-    if w <= 0.0 || h <= 0.0 {
-        return items;
-    }
-    let transform = resolve_transform(&style.transform, style.transform_origin, w, h);
+) -> impl Fn(f32, f32) -> Option<Transform> {
     // Per-segment transform: renderer conjugates about the
     // segment's own origin, so pre-conjugate the box matrix.
-    let segment_transform = |sx: f32, sy: f32| -> Option<Transform> {
+    move |sx, sy| {
         transform.map(|m| {
             let block_page = Transform::translate(x, y)
                 .then(m)
@@ -5888,119 +5876,61 @@ fn paint_fragment(
                 .then(block_page)
                 .then(Transform::translate(sx, sy))
         })
+    }
+}
+
+/// 内側の箱で塗る項目は、`clip-path` とマスクを枠の箱を基準にして掛ける。
+fn reference_box((x, y, w, h): (f32, f32, f32, f32), rect: Rect, based: bool) -> Option<Rect> {
+    (based && rect != Rect::new(x, y, w, h)).then(|| Rect::new(x - rect.x, y - rect.y, w, h))
+}
+
+/// 切れた箱では、置く箱と切る箱を切れる前の箱で決めて、切る方はこの片に収める。
+fn clipped_area(
+    style: &ComputedStyle,
+    kind: BackgroundBox,
+    piece: (f32, f32, f32, f32),
+    whole: (f32, f32, f32, f32),
+    radii: [f32; 4],
+) -> ((f32, f32, f32, f32), [f32; 4]) {
+    let (inner, radii) = background_area(style, kind, whole, radii);
+    let inner = if whole == piece {
+        inner
+    } else {
+        overlap(inner, piece)
     };
-    let radii = radii_of(style);
+    (inner, radii)
+}
+
+/// 左、上、幅、高さ。
+type Area = (f32, f32, f32, f32);
+
+/// 背景の絵の層を、下の層から順に足す。`whole` は絵を置く基準の箱。`clip_whole` で
+/// `background-clip` を解いて、`(x, y, w, h)` で切る。
+/// `merged` は一番下の層を色の矩形と 1 つにした後。
+#[allow(clippy::too_many_arguments)]
+fn background_layers(
+    items: &mut Vec<DisplayItem>,
+    style: &ComputedStyle,
+    (x, y, w, h): (f32, f32, f32, f32),
+    (whole, clip_whole): (Area, Area),
+    radii: [f32; 4],
+    bg_images: &[Option<ImageHandle>],
+    mask_image: Option<&ImageHandle>,
+    merged: bool,
+) {
     let backgrounds = style.backgrounds.as_deref();
     let count = backgrounds.map_or(0, |b| b.pictures.len());
-    let color_clip = backgrounds.map_or(BackgroundBox::Border, |b| b.color_clip());
-    // 内側の箱で塗る項目は、`clip-path` とマスクを枠の箱を基準にして掛ける。
+    let transform = resolve_transform(&style.transform, style.transform_origin, w, h);
+    let segment_transform = segment_transforms(transform, x, y);
     let based = style.clip_path.is_some() || style.mask_gradient.is_some() || mask_image.is_some();
-    let reference = |rect: Rect| {
-        (based && rect != Rect::new(x, y, w, h)).then(|| Rect::new(x - rect.x, y - rect.y, w, h))
-    };
-    // 切れた箱では、置く箱と切る箱を切れる前の箱で決めて、切る方はこの片に収める。
-    let area = |kind: BackgroundBox| {
-        let (inner, radii) = background_area(style, kind, whole, radii);
-        let inner = if whole == (x, y, w, h) {
-            inner
-        } else {
-            overlap(inner, (x, y, w, h))
-        };
-        (inner, radii)
-    };
-    // 一番下の層が箱の全面を塗るグラデーションで、下に塗る色が無ければ、色の矩形と 1 つにする。
-    let opaque_color = style.background_color.is_some_and(|c| c[3] != 0);
-    let merged = count
-        .checked_sub(1)
-        .and_then(|at| backgrounds.and_then(|b| b.layer(at)))
-        .and_then(|layer| match layer.picture {
-            BackgroundPicture::Gradient(gradient)
-                if !opaque_color
-                    && layer.blend.is_none()
-                    && layer.clip == BackgroundBox::Border
-                    && BackgroundTiling::new(
-                        &layer,
-                        None,
-                        background_area(style, layer.origin, whole, radii).0,
-                    )
-                    .is_some_and(|tiling| tiling.fills(x, y, w, h)) =>
-            {
-                Some(gradient)
-            }
-            _ => None,
-        });
-    let has_bg = style.background_color.is_some()
-        || merged.is_some()
-        || !style.box_shadow.is_empty()
-        || !style.backdrop_filter.is_empty()
-        || style.mask_gradient.is_some()
-        || mask_image.is_some();
-    if has_bg {
-        let mut color = style.background_color.unwrap_or([0, 0, 0, 0]);
-        color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
-        // 色を内側の箱で切るときは、影などを持つ箱の矩形を色なしで置き、色は別に塗る。
-        let inner = (color_clip != BackgroundBox::Border).then(|| (color, area(color_clip)));
-        if inner.is_some() {
-            color[3] = 0;
-        }
-        items.push(DisplayItem::Rect(RectPlacement {
-            rect: Rect {
-                x,
-                y,
-                width: w,
-                height: h,
-            },
-            color: color.into(),
-            corner_radii: radii,
-            effects: DisplayEffects {
-                gradient: merged.map(|g| (**g).clone()),
-                shadow: style.box_shadow.clone(),
-                transform,
-                clip: style.clip_path.clone(),
-                clip_center_px: style.clip_center_px,
-                filter: style.filter.clone(),
-                blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
-                mask: style.mask_gradient.as_deref().cloned(),
-                mask_image: mask_image.cloned(),
-                mask_luminance: style.mask_luminance,
-                backdrop_filter: style.backdrop_filter.clone(),
-                ..DisplayEffects::default()
-            }
-            .into_arc(),
-            z_index: style.z_index,
-            mark: RectMark::Plain,
-        }));
-        if let Some((color, ((cx, cy, cw, ch), radii))) = inner {
-            if color[3] != 0 && cw > 0.0 && ch > 0.0 {
-                items.push(DisplayItem::Rect(RectPlacement {
-                    rect: Rect::new(cx, cy, cw, ch),
-                    color: color.into(),
-                    corner_radii: radii,
-                    effects: DisplayEffects {
-                        transform: segment_transform(cx, cy),
-                        clip: style.clip_path.clone(),
-                        clip_center_px: style.clip_center_px,
-                        reference_box: reference(Rect::new(cx, cy, cw, ch)),
-                        filter: style.filter.clone(),
-                        blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
-                        mask: style.mask_gradient.as_deref().cloned(),
-                        mask_image: mask_image.cloned(),
-                        mask_luminance: style.mask_luminance,
-                        ..DisplayEffects::default()
-                    }
-                    .into_arc(),
-                    z_index: style.z_index,
-                    mark: RectMark::Plain,
-                }));
-            }
-        }
-    }
+    let reference = |rect: Rect| reference_box((x, y, w, h), rect, based);
+    let area = |kind: BackgroundBox| clipped_area(style, kind, (x, y, w, h), clip_whole, radii);
     // 層は 1 つの表示項目にする。下の層から重ねる。
     for at in (0..count).rev() {
         let Some(layer) = backgrounds.and_then(|b| b.layer(at)) else {
             continue;
         };
-        if merged.is_some() && at + 1 == count {
+        if merged && at + 1 == count {
             continue;
         }
         let image = bg_images.get(at).and_then(Option::as_ref);
@@ -6095,6 +6025,132 @@ fn paint_fragment(
             _ => {}
         }
     }
+}
+
+/// [`paint_box`] の、切れた箱の 1 片。`whole` は切れる前の箱を、この片の位置に合わせて置いた
+/// 矩形で、背景はそれを基準に置く。
+#[allow(clippy::too_many_arguments)]
+fn paint_fragment(
+    style: &ComputedStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    whole: (f32, f32, f32, f32),
+    bg_images: &[Option<ImageHandle>],
+    border_image: Option<&ImageHandle>,
+    mask_image: Option<&ImageHandle>,
+) -> Vec<DisplayItem> {
+    let mut items = Vec::new();
+    if w <= 0.0 || h <= 0.0 {
+        return items;
+    }
+    let transform = resolve_transform(&style.transform, style.transform_origin, w, h);
+    let segment_transform = segment_transforms(transform, x, y);
+    let radii = radii_of(style);
+    let backgrounds = style.backgrounds.as_deref();
+    let count = backgrounds.map_or(0, |b| b.pictures.len());
+    let color_clip = backgrounds.map_or(BackgroundBox::Border, |b| b.color_clip());
+    let based = style.clip_path.is_some() || style.mask_gradient.is_some() || mask_image.is_some();
+    let reference = |rect: Rect| reference_box((x, y, w, h), rect, based);
+    let area = |kind: BackgroundBox| clipped_area(style, kind, (x, y, w, h), whole, radii);
+    // 一番下の層が箱の全面を塗るグラデーションで、下に塗る色が無ければ、色の矩形と 1 つにする。
+    let opaque_color = style.background_color.is_some_and(|c| c[3] != 0);
+    let merged = count
+        .checked_sub(1)
+        .and_then(|at| backgrounds.and_then(|b| b.layer(at)))
+        .and_then(|layer| match layer.picture {
+            BackgroundPicture::Gradient(gradient)
+                if !opaque_color
+                    && layer.blend.is_none()
+                    && layer.clip == BackgroundBox::Border
+                    && BackgroundTiling::new(
+                        &layer,
+                        None,
+                        background_area(style, layer.origin, whole, radii).0,
+                    )
+                    .is_some_and(|tiling| tiling.fills(x, y, w, h)) =>
+            {
+                Some(gradient)
+            }
+            _ => None,
+        });
+    let has_bg = style.background_color.is_some()
+        || merged.is_some()
+        || !style.box_shadow.is_empty()
+        || !style.backdrop_filter.is_empty()
+        || style.mask_gradient.is_some()
+        || mask_image.is_some();
+    if has_bg {
+        let mut color = style.background_color.unwrap_or([0, 0, 0, 0]);
+        color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+        // 色を内側の箱で切るときは、影などを持つ箱の矩形を色なしで置き、色は別に塗る。
+        let inner = (color_clip != BackgroundBox::Border).then(|| (color, area(color_clip)));
+        if inner.is_some() {
+            color[3] = 0;
+        }
+        items.push(DisplayItem::Rect(RectPlacement {
+            rect: Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            color: color.into(),
+            corner_radii: radii,
+            effects: DisplayEffects {
+                gradient: merged.map(|g| (**g).clone()),
+                shadow: style.box_shadow.clone(),
+                transform,
+                clip: style.clip_path.clone(),
+                clip_center_px: style.clip_center_px,
+                filter: style.filter.clone(),
+                blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
+                mask: style.mask_gradient.as_deref().cloned(),
+                mask_image: mask_image.cloned(),
+                mask_luminance: style.mask_luminance,
+                backdrop_filter: style.backdrop_filter.clone(),
+                ..DisplayEffects::default()
+            }
+            .into_arc(),
+            z_index: style.z_index,
+            mark: RectMark::Plain,
+        }));
+        if let Some((color, ((cx, cy, cw, ch), radii))) = inner {
+            if color[3] != 0 && cw > 0.0 && ch > 0.0 {
+                items.push(DisplayItem::Rect(RectPlacement {
+                    rect: Rect::new(cx, cy, cw, ch),
+                    color: color.into(),
+                    corner_radii: radii,
+                    effects: DisplayEffects {
+                        transform: segment_transform(cx, cy),
+                        clip: style.clip_path.clone(),
+                        clip_center_px: style.clip_center_px,
+                        reference_box: reference(Rect::new(cx, cy, cw, ch)),
+                        filter: style.filter.clone(),
+                        blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
+                        mask: style.mask_gradient.as_deref().cloned(),
+                        mask_image: mask_image.cloned(),
+                        mask_luminance: style.mask_luminance,
+                        ..DisplayEffects::default()
+                    }
+                    .into_arc(),
+                    z_index: style.z_index,
+                    mark: RectMark::Plain,
+                }));
+            }
+        }
+    }
+    background_layers(
+        &mut items,
+        style,
+        (x, y, w, h),
+        (whole, whole),
+        radii,
+        bg_images,
+        mask_image,
+        merged.is_some(),
+    );
     // border-image: nine-slice from the source image. Slice
     // fractions cut corners/edges; edges stretch (repeat/round
     // tile the edge crop). The border area is the border
@@ -19653,7 +19709,7 @@ fn advance(state: &mut FlowState, book: &Book, run: LayoutRun, bg_cache: &mut Im
                 paged.page.chapter_index = chapter;
             }
             flow.floats.clear();
-            if !emit_table(paged, flow, run, &rows) {
+            if !emit_table(paged, flow, run, &rows, (book, bg_cache)) {
                 return false;
             }
             continue;

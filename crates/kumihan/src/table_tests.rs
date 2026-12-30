@@ -3419,3 +3419,27 @@ fn a_spanning_group_with_gaps_longer_than_a_page_ends() {
         }
     }
 }
+
+#[test]
+fn the_pictures_of_row_groups_in_a_collapsed_table_cost_no_more_than_the_rows() {
+    let groups = 600;
+    let body = format!(
+        "<table>{}</table>",
+        "<tbody><tr><td>字</td></tr></tbody>".repeat(groups)
+    );
+    crate::layout::LINE_WORK.set(0);
+    let out = pages(
+        "table { border-collapse: collapse } tbody { background-image: linear-gradient(red, red) }",
+        &body,
+        false,
+        400.0,
+    );
+    let work = crate::layout::LINE_WORK.get();
+    let pictures = out
+        .iter()
+        .flat_map(|page| page.items.iter())
+        .filter(|item| matches!(item, DisplayItem::Rect(r) if r.effects().gradient.is_some()))
+        .count();
+    assert_eq!(pictures, groups);
+    assert!(work <= groups * 40, "{work}");
+}
