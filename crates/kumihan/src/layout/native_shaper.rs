@@ -1073,10 +1073,18 @@ impl NativeShaper {
         #[cfg(test)]
         PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let probe = format!("{c1}{c2}");
-        // 並びの面は、字ごとに受け持つ最初の面。2 字の面が違えば、合字にならない。
-        let owner = |c: char| {
-            spec.group
-                .and_then(|group| group.members.iter().position(|member| member.covers(c)))
+        // 並びの面は、字ごとに受け持ち字体に字がある最初の面。2 字の面が違えば、合字にならない。
+        let mut owner = |c: char| {
+            spec.group.and_then(|group| {
+                group.members.iter().position(|member| {
+                    if !member.covers(c) {
+                        return false;
+                    }
+                    let weight = member_weight(fs, spec, member).0;
+                    fs.face(member.id, weight)
+                        .is_some_and(|face| has_char(&harfrust::ShaperFont::new(&face.font), c))
+                })
+            })
         };
         let first = owner(c1);
         if first != owner(c2) {
@@ -1090,9 +1098,12 @@ impl NativeShaper {
         });
         let found = member.or_else(|| {
             let candidates = self.candidates(fs, spec, &[], &probe);
+            // 並びの面は、受け持たない字には使わない。
+            let listed = |id| spec.group.is_some_and(|group| group.member(id).is_some());
             let found = candidates.groups().find_map(|group| {
                 group
                     .iter()
+                    .filter(|&&id| !listed(id))
                     .find_map(|&id| fs.face(id, spec.weight.0).map(|face| (id, face, *spec)))
             });
             found
@@ -3674,6 +3685,67 @@ mod tests {
             assert!(glyphs.iter().all(|g| g.glyph_id != 0));
             took
         });
+    }
+
+    /// 並びの面のうち、合字を調べる面は、字を受け持ち字体に字がある面。並びに無い 2 字は、並びの面の
+    /// 字体で調べない。
+    #[test]
+    fn the_pair_probe_asks_the_face_that_draws_the_characters() {
+        use super::{Cover, GroupFaces, Member};
+        use crate::chapter_fonts::{FaceGroup, GroupFace};
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestLigatures.ttf").to_vec());
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestBang.ttf").to_vec());
+        let faces: Vec<_> = db
+            .faces()
+            .map(|face| (face.id, face.families[0].0.clone()))
+            .collect();
+        let [(without, _), (bang, family)] = &faces[..] else {
+            panic!("two faces");
+        };
+        let elsewhere = std::sync::Arc::new(FaceGroup {
+            faces: vec![GroupFace {
+                actual: String::new(),
+                ranges: Box::new([(0x3042, 0x3042)]),
+            }],
+        });
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let mut probe = |covers: Vec<(fontdb::ID, Cover)>| {
+            let members: Box<[Member]> = covers
+                .into_iter()
+                .map(|(id, cover)| Member {
+                    id,
+                    cover,
+                    italic: None,
+                })
+                .collect();
+            let (by_id, owners) = GroupFaces::index(&members);
+            let group = std::sync::Arc::new(GroupFaces {
+                list: std::sync::Arc::from([]),
+                weight: 400,
+                italic: false,
+                cjk: false,
+                members,
+                tail: crate::layout::FamilyChoice::Body,
+                deferred: None,
+                by_id,
+                owners,
+            });
+            let spec = super::Spec {
+                group: Some(&group),
+                ..spec_for(family)
+            };
+            let mut shaper = super::NativeShaper::new(usize::MAX);
+            assert!(!shaper.probe_keeps_together(&mut fs, "!!", 1, &spec));
+            shaper.blowups.get(bang).copied()
+        };
+        // 範囲には入るが字体に字の無い面が先にあれば、字のある次の面で調べる。
+        assert_eq!(
+            probe(vec![(*without, Cover::All), (*bang, Cover::All)]),
+            Some(1)
+        );
+        // 2 字とも並びに無ければ、並びの面の字体で調べない。
+        assert_eq!(probe(vec![(*bang, Cover::Range(elsewhere, 0))]), None);
     }
 
     /// 約物 2 つの間の切れ目を調べる整形も、字形が多すぎる面は「合字にならない」ものとして切り、章の
