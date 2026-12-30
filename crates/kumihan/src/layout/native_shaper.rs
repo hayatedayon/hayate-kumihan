@@ -476,6 +476,7 @@ pub(super) struct NativeShaper {
     tried: Vec<ID>,
     /// 面の多い並びで、語の字を受け持ちうる面の番号を入れる入れ物。
     owned: Vec<u32>,
+    swap: Swap,
     features: Vec<harfrust::Feature>,
 }
 
@@ -635,6 +636,7 @@ impl NativeShaper {
             scripts: Vec::new(),
             tried: Vec::new(),
             owned: Vec::new(),
+            swap: Swap::default(),
             features: Vec::new(),
         }
     }
@@ -1034,6 +1036,13 @@ impl NativeShaper {
         }
     }
 
+    /// 後の面の整形の入れ物を、次の整形に回す。
+    fn recycle(&mut self, mut fallback: Vec<Sg>, missing: Vec<usize>) {
+        fallback.clear();
+        self.swap.fallback = fallback;
+        self.swap.spare_missing = missing;
+    }
+
     /// 整形した語を区間の末尾に足し、空いた入れ物を次の語の整形に回す。
     fn add_word(
         &mut self,
@@ -1174,6 +1183,7 @@ impl NativeShaper {
                     part.rtl,
                     spec,
                     std::mem::take(&mut self.spare),
+                    std::mem::take(&mut self.swap.spare_missing),
                 );
                 return (glyphs, missing, Outcome::Shaped);
             }
@@ -1297,6 +1307,7 @@ impl NativeShaper {
                 rtl,
                 spec,
                 std::mem::take(&mut self.spare),
+                Vec::new(),
             );
             return glyphs;
         }
@@ -1466,7 +1477,11 @@ impl NativeShaper {
                 None => (None, spec),
             };
             if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
-                first = Some(all_missing(&face, run, range.start, rtl, spec));
+                let spare = (
+                    std::mem::take(&mut self.spare),
+                    std::mem::take(&mut self.swap.spare_missing),
+                );
+                first = Some(all_missing(&face, run, range.start, rtl, spec, spare));
                 skipped = Some((face, picked.get()));
                 break;
             }
@@ -1495,7 +1510,8 @@ impl NativeShaper {
         }
         // 最初の面の字形の並びは、そのまま結果にする。
         let (mut out, missing) = first.or(unusable).unwrap_or_default();
-        let mut missing: std::collections::BTreeSet<usize> = missing.into_iter().collect();
+        self.swap.missing.reset(range.clone(), &missing);
+        self.swap.spare_missing = missing;
         // 分解して組み、記号を置けなかったまとまり。合成済みの字を持つ後ろの面があれば差し替え、
         // どの面にも無ければ、分解した結果のまま残す。
         let mut split: std::collections::BTreeMap<usize, char> = first_face
@@ -1506,7 +1522,7 @@ impl NativeShaper {
             .collect();
         // 分けて組んだまとまりの字の種類。面ごとの cmap の引き直しを、字の種類の数で済ませる。
         let mut wanted: std::collections::BTreeSet<char> = split.values().copied().collect();
-        while !missing.is_empty() || !split.is_empty() {
+        while !self.swap.missing.is_empty() || !split.is_empty() {
             let Some((id, face)) = next_face() else {
                 break;
             };
@@ -1522,17 +1538,22 @@ impl NativeShaper {
                 continue;
             }
             // 分解したまとまりだけが残るときは、どれかの字を持つ面だけを整形する。
-            if missing.is_empty() && {
+            if self.swap.missing.is_empty() && {
                 let font = harfrust::ShaperFont::new(&face.font);
                 !wanted.iter().any(|&c| has_char(&font, c))
             } {
                 continue;
+            }
+            // 語の結果の入れ物とは別の入れ物で受ける。
+            if self.spare.capacity() == 0 {
+                self.spare = std::mem::take(&mut self.swap.fallback);
             }
             let (mut fallback, fb_missing, outcome) =
                 self.shape_remembered(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
             simple &= outcome == Outcome::Shaped && fallback.len() <= 1;
             if outcome != Outcome::Shaped {
+                self.recycle(fallback, fb_missing);
                 continue;
             }
             if let Some(plain) = plain {
@@ -1543,11 +1564,12 @@ impl NativeShaper {
             if plain.is_some_and(|(_, chars)| {
                 !fallback.is_empty()
                     && fb_missing.is_empty()
-                    && missing.len() == chars
+                    && self.swap.missing.len() == chars
                     && out.len() == chars
                     && member.is_none_or(|member| run.chars().all(|c| member.covers(c)))
             }) {
-                out = fallback;
+                self.swap.fallback = std::mem::replace(&mut out, fallback);
+                self.swap.spare_missing = fb_missing;
                 break;
             }
             let mut fb_missing = fb_missing;
@@ -1566,27 +1588,26 @@ impl NativeShaper {
             // 1 字より広いまとまりが無ければ、埋め方を調べる物は無い。
             let spans_more = |sg: &Sg| {
                 let (start, end) = (sg.glyph.start, sg.glyph.end);
-                missing.contains(&start) && line[start..end].chars().nth(1).is_some()
+                self.swap.missing.contains(start) && line[start..end].chars().nth(1).is_some()
             };
             let wide = if out.iter().any(spans_more) {
-                wide_clusters(&out, &missing, &fallback, &fb_missing)
+                wide_clusters(&out, &self.swap.missing, &fallback, &fb_missing)
             } else {
                 Wide::default()
             };
             for &(start, end) in &wide.unfilled {
-                missing.remove(&start);
+                self.swap.missing.remove(start);
                 if let Err(at) = fb_missing.binary_search(&start) {
                     fb_missing.insert(at, start);
                 }
                 debug_assert!(start < end);
             }
             for &(start, end) in &wide.filled {
-                missing.extend(
-                    fallback
-                        .iter()
-                        .map(|sg| sg.glyph.start)
-                        .filter(|&at| at >= start && at < end),
-                );
+                for sg in &fallback {
+                    if (start..end).contains(&sg.glyph.start) {
+                        self.swap.missing.insert(sg.glyph.start);
+                    }
+                }
             }
             let fb_split: std::collections::BTreeMap<usize, char> =
                 decomposed_clusters(&face, line, &fallback)
@@ -1594,47 +1615,65 @@ impl NativeShaper {
                     .collect();
             // 無かった cluster を、この面の字形に差し替える。差し替える cluster（始まり、終わり、字形）を
             // 集め、`out` を前から 1 回だけ走査して差し替える（長さに比例する手数で終わる）。
-            let mut groups: Vec<(usize, usize, Vec<Sg>)> = Vec::new();
+            self.swap.arena.clear();
+            self.swap.groups.clear();
             let mut taken = fallback.drain(..).peekable();
             while let Some(first_glyph) = taken.next() {
                 let start = first_glyph.glyph.start;
                 let end = first_glyph.glyph.end;
-                let fills = missing.contains(&start) && fb_missing.binary_search(&start).is_err();
+                let fills =
+                    self.swap.missing.contains(start) && fb_missing.binary_search(&start).is_err();
                 let composes = split.contains_key(&start)
                     && fb_missing.binary_search(&start).is_err()
                     && !fb_split.contains_key(&start);
                 if !fills && !composes {
                     continue;
                 }
-                while let Some(&gone) = missing.range(start..end).next() {
-                    missing.remove(&gone);
+                for gone in start..end {
+                    self.swap.missing.remove(gone);
                 }
                 if let Some(&c) = fb_split.get(&start).filter(|_| fills) {
                     split.insert(start, c);
                 } else {
                     split.remove(&start);
                 }
-                let mut group = vec![first_glyph];
+                let from = self.swap.arena.len();
+                self.swap.arena.push(first_glyph);
                 while let Some(next) = taken.peek() {
                     if next.glyph.start >= start && next.glyph.end <= end {
-                        group.extend(taken.next());
+                        self.swap.arena.extend(taken.next());
                     } else {
                         break;
                     }
                 }
-                groups.push((start, end, group));
+                self.swap
+                    .groups
+                    .push((start, end, from..self.swap.arena.len()));
             }
-            if groups.is_empty() {
+            drop(taken);
+            self.recycle(fallback, fb_missing);
+            if self.swap.groups.is_empty() {
                 continue;
             }
-            merge_wide(&mut groups, &wide.filled);
+            let Swap {
+                arena,
+                groups,
+                order,
+                emitted,
+                next,
+                ..
+            } = &mut self.swap;
+            merge_wide(groups, arena, &wide.filled);
             // 置けた字は、後ろの面で探さない。
             wanted.clear();
             wanted.extend(split.values().copied());
-            let mut order: Vec<usize> = (0..groups.len()).collect();
-            order.sort_by_key(|&g| groups[g].0);
-            let mut emitted = vec![false; groups.len()];
-            let mut next_out: Vec<Sg> = Vec::with_capacity(out.len());
+            order.clear();
+            order.extend(0..groups.len());
+            order.sort_unstable_by_key(|&g| (groups[g].0, g));
+            emitted.clear();
+            emitted.resize(groups.len(), false);
+            next.clear();
+            next.reserve(out.len());
             for sg in out.drain(..) {
                 // `sg` を覆う cluster（始まりが `sg` の始まり以下で、いちばん後ろのもの）。
                 let at = order.partition_point(|&g| groups[g].0 <= sg.glyph.start);
@@ -1646,18 +1685,20 @@ impl NativeShaper {
                     Some(g) => {
                         if !emitted[g] {
                             emitted[g] = true;
-                            next_out.append(&mut groups[g].2);
+                            next.extend_from_slice(&arena[groups[g].2.clone()]);
                         }
                     }
-                    None => next_out.push(sg),
+                    None => next.push(sg),
                 }
             }
-            for g in 0..groups.len() {
-                if !emitted[g] {
-                    next_out.append(&mut groups[g].2);
-                }
+            for (group, _) in groups
+                .iter()
+                .zip(emitted.iter())
+                .filter(|(_, done)| !**done)
+            {
+                next.extend_from_slice(&arena[group.2.clone()]);
             }
-            out = next_out;
+            std::mem::swap(&mut out, next);
         }
         #[cfg(test)]
         let skipped_id = skipped.as_ref().map(|(face, _)| face.id);
@@ -1695,7 +1736,7 @@ impl NativeShaper {
         self.owned = owned;
         self.tried = tried;
         self.features = features;
-        if let Some(c) = single.filter(|_| simple && missing.is_empty()) {
+        if let Some(c) = single.filter(|_| simple && self.swap.missing.is_empty()) {
             if let [sg] = out.as_slice() {
                 let id = sg.glyph.font_id;
                 let found = (sg.glyph.glyph_id != 0)
@@ -1869,6 +1910,75 @@ fn adjust_levels(para: &unicode_bidi::Paragraph<'_, '_>) -> Vec<unicode_bidi::Le
     levels
 }
 
+/// 無い字の差し替えで、語をまたいで使い回す入れ物。
+#[derive(Default)]
+struct Swap {
+    /// 後の面の整形を受ける字形の入れ物。
+    fallback: Vec<Sg>,
+    /// 整形の結果の「字が無い」位置を受ける入れ物。
+    spare_missing: Vec<usize>,
+    missing: Marks,
+    /// 差し替えるまとまりの字形を、続けて持つ。
+    arena: Vec<Sg>,
+    /// まとまりの始まり、終わり、`arena` の中の字形。
+    groups: Vec<(usize, usize, std::ops::Range<usize>)>,
+    order: Vec<usize>,
+    emitted: Vec<bool>,
+    /// 差し替えた結果を組む入れ物。
+    next: Vec<Sg>,
+}
+
+/// 語の中の、まだ字の無い位置（行の中のバイト位置）の集まり。
+#[derive(Default)]
+struct Marks {
+    base: usize,
+    on: Vec<bool>,
+    count: usize,
+}
+
+impl Marks {
+    fn reset(&mut self, range: std::ops::Range<usize>, marked: &[usize]) {
+        self.on.clear();
+        self.count = 0;
+        if marked.is_empty() {
+            return;
+        }
+        self.base = range.start;
+        self.on.resize(range.len(), false);
+        for &at in marked {
+            self.insert(at);
+        }
+    }
+
+    fn contains(&self, at: usize) -> bool {
+        at.checked_sub(self.base)
+            .and_then(|at| self.on.get(at))
+            .is_some_and(|&on| on)
+    }
+
+    fn insert(&mut self, at: usize) {
+        if let Some(on) = at.checked_sub(self.base).and_then(|at| self.on.get_mut(at)) {
+            self.count += usize::from(!*on);
+            *on = true;
+        }
+    }
+
+    fn remove(&mut self, at: usize) {
+        if let Some(on) = at.checked_sub(self.base).and_then(|at| self.on.get_mut(at)) {
+            self.count -= usize::from(*on);
+            *on = false;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
 /// 前の面の複数の字のまとまりのうち、差し替える物（`filled`）と差し替えられない物。
 #[derive(Default)]
 struct Wide {
@@ -1876,17 +1986,12 @@ struct Wide {
     unfilled: Vec<(usize, usize)>,
 }
 
-fn wide_clusters(
-    out: &[Sg],
-    missing: &std::collections::BTreeSet<usize>,
-    fallback: &[Sg],
-    fb_missing: &[usize],
-) -> Wide {
+fn wide_clusters(out: &[Sg], missing: &Marks, fallback: &[Sg], fb_missing: &[usize]) -> Wide {
     let mut wide = Wide::default();
     let mut ends: Option<HashMap<usize, usize, foldhash::fast::RandomState>> = None;
     for sg in out {
         let (start, end) = (sg.glyph.start, sg.glyph.end);
-        if !missing.contains(&start) {
+        if !missing.contains(start) {
             continue;
         }
         let ends = ends.get_or_insert_with(|| {
@@ -1920,17 +2025,21 @@ fn wide_clusters(
 }
 
 /// `wide` のまとまりを埋める、この面のまとまりを 1 つにまとめる。
-fn merge_wide(groups: &mut Vec<(usize, usize, Vec<Sg>)>, wide: &[(usize, usize)]) {
+fn merge_wide(
+    groups: &mut Vec<(usize, usize, std::ops::Range<usize>)>,
+    arena: &mut Vec<Sg>,
+    wide: &[(usize, usize)],
+) {
     for &(start, end) in wide {
-        let mut glyphs = Vec::new();
-        groups.retain_mut(|(from, _, group)| {
-            let inside = *from >= start && *from < end;
+        let from = arena.len();
+        groups.retain(|(at, _, glyphs)| {
+            let inside = *at >= start && *at < end;
             if inside {
-                glyphs.append(group);
+                arena.extend_from_within(glyphs.clone());
             }
             !inside
         });
-        groups.push((start, end, glyphs));
+        groups.push((start, end, from..arena.len()));
     }
 }
 
@@ -2449,6 +2558,7 @@ fn glyphs_of(
     rtl: bool,
     spec: &Spec<'_>,
     mut glyphs: Vec<Sg>,
+    mut missing: Vec<usize>,
 ) -> (Vec<Sg>, Vec<usize>) {
     let (start_run, end_run) = (run.start, run.end);
     let slanted = match spec.declared_italic {
@@ -2461,7 +2571,7 @@ fn glyphs_of(
     } else {
         GlyphFlags::empty()
     };
-    let mut missing = Vec::new();
+    missing.clear();
     glyphs.clear();
     glyphs.reserve(units.len());
     for unit in units {
@@ -2533,7 +2643,7 @@ fn shape_face(
     } = part;
     let run = &line[start_run..end_run];
     if stopped {
-        let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec);
+        let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec, Default::default());
         return (glyphs, missing, Outcome::Stopped);
     }
     let mut buffer = BUFFER.with(|b| b.take()).unwrap_or_default();
@@ -2578,7 +2688,7 @@ fn shape_face(
     // この語の字を無いものとして、次の面に回す。
     if infos.len() > allowed || !buffer.allocation_successful() {
         buffer.clear();
-        let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec);
+        let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec, Default::default());
         return (glyphs, missing, Outcome::TooMany);
     }
     let (glyphs, missing) = glyphs_of(
@@ -2606,6 +2716,7 @@ fn shape_face(
         start_run..end_run,
         rtl,
         spec,
+        Vec::new(),
         Vec::new(),
     );
     // 次の語で使い回す。大きくなりすぎた入れ物は持ち続けない。入れ物の容量は `harfrust` から読めないが、
@@ -2636,9 +2747,10 @@ fn all_missing(
     start_run: usize,
     rtl: bool,
     spec: &Spec<'_>,
+    (mut glyphs, mut missing): (Vec<Sg>, Vec<usize>),
 ) -> (Vec<Sg>, Vec<usize>) {
-    let mut missing: Vec<usize> = Vec::new();
-    let mut glyphs: Vec<Sg> = Vec::new();
+    glyphs.clear();
+    missing.clear();
     for (i, c) in run.char_indices() {
         let start = start_run + i;
         missing.push(start);
