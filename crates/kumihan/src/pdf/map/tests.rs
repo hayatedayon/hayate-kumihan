@@ -593,6 +593,42 @@ fn a_scanned_page_answers_over_its_picture() {
     assert_eq!(page.position_at_point(point.0, point.1), Some(at(0)));
 }
 
+/// 字を組む口の絵のページでも、検索・点・CFI・読み上げの位置が絵の上の字に重なる。
+#[test]
+fn positions_of_a_scanned_page_make_the_round_trip() {
+    let book = open(&[scanned("20 300 Td (Hello world.) Tj")]);
+    let engine = crate::Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let spreads = book.fixed_layout_spreads(crate::Size::new(200.0, 400.0), &alone_off());
+    let mut session = engine.session(book.clone()).unwrap();
+    let settings = crate::LayoutSettings::default();
+    let page = session
+        .fixed_layout_spread_page_typeset(&spreads[0], crate::Size::new(200.0, 400.0), &settings)
+        .unwrap()
+        .page;
+    let hits = book
+        .search("world", &crate::SearchOptions::default())
+        .unwrap()
+        .hits;
+    let range: crate::BookRange = hits[0].range.into();
+    let rects = page.rects_for_range(range);
+    assert_eq!(rects.len(), 1, "{rects:?}");
+    // 6 字目から。1 字は 5 ポイント。
+    let cell = rects[0];
+    assert!((cell.x - 50.0).abs() < 0.5, "{cell:?}");
+    assert!((cell.width - 25.0).abs() < 0.5, "{cell:?}");
+    let start = page
+        .position_at_point(cell.x + 1.0, cell.y + cell.height / 2.0)
+        .unwrap();
+    assert_eq!(start, range.start());
+    let cfi = book.cfi_for_position(start).unwrap().unwrap();
+    assert_eq!(book.resolve_cfi(&cfi).unwrap(), start);
+    let sentence = book.sentence_range_at(start).unwrap().unwrap();
+    assert!(!page.rects_for_range(sentence).is_empty());
+}
+
 /// 字の位置があっても、描く物は増えない。
 #[test]
 fn a_text_layer_draws_nothing() {

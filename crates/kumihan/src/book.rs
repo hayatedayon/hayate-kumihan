@@ -748,6 +748,8 @@ impl FixedLayoutPage {
     /// [`OpenOptions::with_page_text_positions`] set to `false` makes none.
     ///
     /// The pages of [`fixed_layout_spread_pages`](Book::fixed_layout_spread_pages)
+    /// and of
+    /// [`BookSession::fixed_layout_spread_page_typeset`](crate::BookSession::fixed_layout_spread_page_typeset)
     /// answer from these positions: the point and range calls of
     /// [`Page`](crate::Page), such as
     /// [`position_at_point`](crate::Page::position_at_point) and

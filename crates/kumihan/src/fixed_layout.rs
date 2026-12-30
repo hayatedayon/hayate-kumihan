@@ -429,6 +429,16 @@ pub(crate) fn spread_page(
         let mut links = Vec::new();
         // 字の位置と、それを載せる矩形と章。
         let mut layers = Vec::new();
+        // 組むページと同じ見開きでは、字の層を載せない（字形と同じページに置けない）。
+        let with_typeset = typeset_text
+            && spread.placements.iter().any(|placement| {
+                placement.rect.width > 0.0
+                    && placement.rect.height > 0.0
+                    && book
+                        .fixed_pages()
+                        .get(placement.page_index)
+                        .is_some_and(|page| page.is_typeset())
+            });
         let mixed = chapters.any(|chapter| Some(chapter) != first);
         for (order, placement) in spread.placements.iter().enumerate() {
             if !placement.rect.x.is_finite()
@@ -504,8 +514,7 @@ pub(crate) fn spread_page(
                     z_index: order as i32,
                 });
             }
-            // 組む口では、字のページと合わせるまで字の層を載せない。
-            if !typeset_text {
+            if !with_typeset {
                 if let Some(map) = &page.text_map {
                     let chapter = page.chapter_index.unwrap_or(0);
                     // 本文と合わない位置を出すより、出さない。
