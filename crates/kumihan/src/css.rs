@@ -135,6 +135,8 @@ pub struct StyleSheet {
     /// 持って分け合うが、照合は子の規則ごとに親をたどるので、親を子に書き写したときの字の長さを
     /// 元の CSS の長さに比例する量までにする。
     nesting_left: usize,
+    /// 規則が持つセレクタの合計（[`MAX_SELECTORS_PER_SHEET`] まで）。
+    selectors_held: usize,
     /// `@font-face` だけを読んでいる（[`StyleSheet::font_faces_of`]）。
     faces_only: bool,
     /// `@font-face` の数か、`unicode-range` の範囲の数の上限で、落とした物がある。
@@ -2580,7 +2582,9 @@ h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; }
 /// magnitude below these.
 pub(crate) const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RULES: usize = 10_000;
-const MAX_SELECTORS_PER_RULE: usize = 64;
+const MAX_SELECTORS_PER_RULE: usize = 4096;
+/// 1 枚のシートの規則が持つセレクタの合計の上限。入れ子で分け合う並びは、規則ごとに数える。
+const MAX_SELECTORS_PER_SHEET: usize = MAX_RULES * 64;
 const MAX_SELECTOR_PARTS: usize = 32;
 /// `:not(:is(:has(…)))` のように括弧でくるむ入れ子の深さの上限。
 /// 解析も照合も入れ子の深さだけ再帰するので、上限が無いと
@@ -2591,7 +2595,7 @@ const MAX_SELECTOR_NESTING: usize = 16;
 /// その倍を当てて、手で書く CSS の規則は落とさない。
 const NESTING_PER_SOURCE_BYTE: usize = 16;
 const NESTING_FLOOR: usize = 64 * 1024;
-const MAX_DECLS_PER_RULE: usize = 256;
+const MAX_DECLS_PER_RULE: usize = 4096;
 const MAX_FONT_FACES: usize = 1024;
 
 /// Parser context carried into nested rules / at-rules.
@@ -3128,7 +3132,9 @@ impl StyleSheet {
         if selectors.is_empty() || self.faces_only {
             return;
         }
-        if self.rule_count() >= MAX_RULES {
+        if self.rule_count() >= MAX_RULES
+            || self.selectors_held + selectors.len() > MAX_SELECTORS_PER_SHEET
+        {
             self.left_out = true;
             return;
         }
@@ -3198,6 +3204,7 @@ impl StyleSheet {
             (property, value, important, read)
         }));
         let decls = interned.into_boxed_slice();
+        self.selectors_held += selectors.len();
         self.rules.push(Rule {
             selectors,
             light_dark,
@@ -3599,23 +3606,20 @@ impl StyleSheet {
     /// 擬似要素でない要素に `content` を書く指定があるか。
     pub(crate) fn replaces_content(&self) -> bool {
         // `content` は、擬似要素でない要素に書いたときだけ、その中身の代わりになる。
-        (self.rules_by_id.values())
-            .chain(self.rules_by_class.values())
-            .chain(self.rules_by_tag.values())
-            .flatten()
-            .chain(&self.rules_universal)
-            .any(|&index: &usize| {
-                self.rules.get(index).is_some_and(|rule| {
-                    rule.origin != Origin::Ua
-                        && rule.decls.iter().any(|(property, value, ..)| {
-                            &**property == "content" && &**value != "normal" && &**value != "none"
-                        })
+        // 索引の束は 1 つの規則をキーの数だけ持つ。束をなめると、セレクタの数 × 宣言の数になる。
+        self.rules.iter().any(|rule| {
+            rule.origin != Origin::Ua
+                && rule.decls.iter().any(|(property, value, ..)| {
+                    &**property == "content" && &**value != "normal" && &**value != "none"
                 })
-            })
-            || self
-                .user
-                .as_deref()
-                .is_some_and(StyleSheet::replaces_content)
+                && rule
+                    .selectors
+                    .iter()
+                    .any(|sel| selector_pseudo_element(sel).is_none())
+        }) || self
+            .user
+            .as_deref()
+            .is_some_and(StyleSheet::replaces_content)
     }
 
     /// `root` が根の要素（`html`）のとき、その字の大きさを `rem` にした文脈を返す。
@@ -12633,6 +12637,35 @@ mod tests {
                 "{what} past {max}"
             );
         }
+    }
+
+    /// 初期化の CSS は、80 個を超える要素を 1 つの規則に並べる。最後の要素まで効き、知らせも出ない。
+    #[test]
+    fn a_long_reset_list_reaches_its_last_element() {
+        let names = "html,body,div,span,applet,object,iframe,h1,h2,h3,h4,h5,h6,p,blockquote,pre,a,\
+                     abbr,acronym,address,big,cite,code,del,dfn,em,img,ins,kbd,q,s,samp,small,strike,\
+                     strong,sub,sup,tt,var,b,u,i,center,dl,dt,dd,ol,ul,li,fieldset,form,label,legend,\
+                     table,caption,tbody,tfoot,thead,tr,th,td,article,aside,canvas,details,embed,figure,\
+                     figcaption,footer,header,hgroup,menu,nav,output,ruby,section,summary,time,mark,\
+                     audio,video";
+        assert!(names.split(',').count() > 80);
+        let sheet = StyleSheet::parse(&format!("{names} {{ text-indent: 3em }}"));
+        assert!(!sheet.left_out());
+        let root = ComputedStyle::default();
+        let style = sheet.resolve_path(&[elem("video", None)], &ctx());
+        assert_ne!(style.text_indent, root.text_indent);
+    }
+
+    /// シートのセレクタの合計の上限を超えた規則は、知らせて外す。
+    #[test]
+    fn selectors_past_the_total_of_a_sheet_are_told() {
+        let rule = format!(
+            "{} {{ color: red }}",
+            vec!["p"; MAX_SELECTORS_PER_RULE].join(",")
+        );
+        let fits = MAX_SELECTORS_PER_SHEET / MAX_SELECTORS_PER_RULE;
+        assert!(!StyleSheet::parse(&rule.repeat(fits)).left_out());
+        assert!(StyleSheet::parse(&rule.repeat(fits + 1)).left_out());
     }
 
     /// `inset()` の `round` は、4 隅と縦横で同じ長さのときだけ角を丸める。

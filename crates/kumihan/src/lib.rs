@@ -1660,8 +1660,9 @@ pub enum Limit {
     /// out, come to more than 64 KiB plus 16 times the bytes of the sheet; and
     /// `@media` or `@container` queries longer than 4 KiB. The rules past them
     /// do not apply; no text is left out. So are the limits on a single rule:
-    /// 64 selectors in its list, 32 compound selectors in one of them,
-    /// parentheses and nesting 16 deep, and 256 declarations.
+    /// 4,096 selectors in its list, 32 compound selectors in one of them,
+    /// parentheses and nesting 16 deep, and 4,096 declarations; and 640,000
+    /// selectors in the rules of one sheet, together.
     /// The warning is given once for a chapter, beside any other limit the
     /// chapter reached.
     StyleRules,
