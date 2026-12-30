@@ -83,9 +83,10 @@ The argument of `RenderOptions::new` is the scale, the number of pixels in which
 The lengths of `LayoutSettings` stay in CSS px on every screen, and on a screen with more pixels you raise only this scale and do not multiply the lengths of the settings by it.
 
 Examples for each kind of use are in `crates/render-tiny-skia/examples/`; run one with, for example, `cargo run -p hayate-kumihan-render-tiny-skia --example render_page`.
-Eleven examples read a book.
+Fourteen examples read a book.
 For what goes on the screen, `render_page` draws horizontal and vertical text, `reading_app` turns pages and saves the reading position, `search_and_select` searches and selects a range, `selection` selects words and sentences from a point on the screen, `navigate` follows the table of contents, links and notes, and `fixed_layout` shows fixed-layout books.
 Besides these, `book_info` reads the metadata and cover, `library_scan` goes through a folder of books, `extract_text` takes the text out of a book, `read_aloud` is for reading aloud, and `export_svg` writes a page as SVG.
+`progress` jumps with a slider and shows how far along the reader is, `two_pages` puts two pages of a reflowable book side by side, and `narration` follows a recorded reading.
 Without arguments they run on a short book that the example builds itself.
 To try your own book, give a file such as an EPUB after `--` (a folder of books for `library_scan`).
 `html_card` draws HTML or plain text as one picture without a book, and takes the font to set it in with `--font` after `--`.

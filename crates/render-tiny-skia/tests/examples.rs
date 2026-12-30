@@ -15,8 +15,12 @@ mod fixed_layout;
 mod html_card;
 #[path = "../examples/library_scan.rs"]
 mod library_scan;
+#[path = "../examples/narration.rs"]
+mod narration;
 #[path = "../examples/navigate.rs"]
 mod navigate;
+#[path = "../examples/progress.rs"]
+mod progress;
 #[path = "../examples/read_aloud.rs"]
 mod read_aloud;
 #[path = "../examples/reading_app.rs"]
@@ -27,6 +31,8 @@ mod render_page;
 mod search_and_select;
 #[path = "../examples/selection.rs"]
 mod selection;
+#[path = "../examples/two_pages.rs"]
+mod two_pages;
 
 use std::path::PathBuf;
 
@@ -71,6 +77,9 @@ fn examples_run_with_the_test_font() {
     example!(book_info, ["cover.png"]);
     example!(read_aloud, ["aloud-1.png"]);
     example!(selection, ["selected.png"]);
+    example!(progress, ["slider-start.png", "slider-middle.png"]);
+    example!(two_pages, ["two-pages.png"]);
+    example!(narration, ["narration-1.png", "narration-2.png"]);
     example!(fixed_layout, ["spread.png", "spread-typeset.png"]);
     example!(extract_text, [] as [&str; 0]);
     example!(html_card, ["card.png", "caption.png", "clamped.png"]);

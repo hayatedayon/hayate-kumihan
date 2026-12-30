@@ -83,9 +83,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `LayoutSettings` の長さはどの画面でも CSS の px のままで、画素の多い画面では、この倍率だけを上げて、設定の長さには掛けません。
 
 使い方ごとの見本は `crates/render-tiny-skia/examples/` に置いてあり、たとえば `cargo run -p hayate-kumihan-render-tiny-skia --example render_page` で実行できます。
-本を読む見本は 11 本です。
+本を読む見本は 14 本です。
 画面に出す使い方では、横組みと縦組みの描画が `render_page`、ページ送りと読む位置の保存が `reading_app`、検索と範囲の選択が `search_and_select`、画面の点から語や文を選ぶ操作が `selection`、目次・リンク・注が `navigate`、固定レイアウトの表示が `fixed_layout` です。
 ほかに、書誌と表紙は `book_info`、フォルダの本の一括の調査は `library_scan`、本文の文字の取り出しは `extract_text`、読み上げは `read_aloud`、SVG への書き出しは `export_svg` が扱います。
+読み進んだ割合の表示とつまみでの移動は `progress`、流し込みの本の見開きは `two_pages`、録音の読み上げに合わせた表示は `narration` が扱います。
 引数を付けなければ、これらは見本の中で組み立てる短い本で動きます。
 手元の本で試すときは、`--` の後に EPUB などのファイル（`library_scan` は本の入ったフォルダ）を指定してください。
 本を使わず HTML や文字列を 1 枚の絵にする見本は `html_card` で、`--` の後の `--font` で組む字体のファイルを指定できます。
