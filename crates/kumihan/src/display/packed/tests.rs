@@ -6,7 +6,7 @@ use super::super::{
     Transform, CONTINUES_CLUSTER, HIDDEN, SIDEWAYS,
 };
 use super::super::{GroupEffects, Item, Items};
-use super::{Packed, SAME_RUN, SECOND_PAIR};
+use super::{Packed, REWRITTEN, SAME_RUN, SECOND_PAIR};
 use crate::color::Color;
 use crate::fonts::{FontId, FontWeight};
 use crate::DecodedImage;
@@ -712,11 +712,109 @@ fn walked(source: Source<'_>, groups: &Groups, within: Option<Rect>) -> (String,
     (format!("{items:?} {bounds:?}"), format!("{back:?}"))
 }
 
+// 表に入らない大きさ、下がる字の番号、`offset` のある字を混ぜた列。
+fn crowded(seed: u64, count: usize, vertical: bool) -> Vec<DisplayItem> {
+    let mut items = shuffled(seed, count, vertical);
+    let mut number = 0;
+    for (i, item) in items.iter_mut().enumerate() {
+        let DisplayItem::Glyph(g) = item else {
+            continue;
+        };
+        let size = 1.0 + ((i as u64 * 7 + seed) % 150) as f32;
+        if vertical {
+            g.cell_h = size;
+        } else {
+            g.cell_w = size;
+        }
+        number += 1;
+        if seed % 2 == 0 {
+            g.char_offset = (count - number) as u32;
+        }
+        if i % 3 != 0 {
+            g.offset = [1, (i % 7) as i16];
+        }
+    }
+    items
+}
+
+#[test]
+fn a_packed_form_read_from_both_ends_gives_the_same_items() {
+    for seed in 0..20 {
+        let items = crowded(seed, 400, seed % 3 == 0);
+        let packed = round_trip(items.clone(), seed % 3 == 0);
+        let open = Source::Open(&items);
+        let closed = Source::Packed(&packed);
+        let glyphs = |source: Source<'_>, groups: &Groups| {
+            let mut out = Vec::new();
+            for item in Items::new(source, groups, None) {
+                let Item::Glyphs(run) = item else {
+                    out.push(format!("{item:?}"));
+                    continue;
+                };
+                let mut both = run.glyphs();
+                while let Some(glyph) = both.next() {
+                    out.push(format!("{glyph:?}"));
+                    out.extend(both.next_back().map(|glyph| format!("{glyph:?}")));
+                }
+            }
+            out
+        };
+        assert_eq!(glyphs(open, &None), glyphs(closed, &None), "seed {seed}");
+        let entries = |source: Source<'_>| {
+            let mut both = source.entries();
+            let mut out = Vec::new();
+            while let Some(entry) = both.next() {
+                out.push(entry.z_index());
+                out.extend(both.next_back().map(|entry| entry.z_index()));
+            }
+            out
+        };
+        assert_eq!(entries(open), entries(closed), "seed {seed}");
+        for from in [1, 37, 200, 399] {
+            let part = from..items.len().min(from + 90);
+            // 大きさが NaN の矩形があるので、文字列で比べる。
+            assert_eq!(
+                format!("{:?}", open.paint_bounds(part.clone())),
+                format!("{:?}", closed.paint_bounds(part.clone())),
+                "seed {seed}, {part:?}"
+            );
+            let walk = |source: Source<'_>| {
+                let flat = source.flat(part.clone(), None);
+                let back: Vec<_> = flat.clone().rev().map(|item| format!("{item:?}")).collect();
+                (
+                    flat.map(|item| format!("{item:?}")).collect::<Vec<_>>(),
+                    back,
+                )
+            };
+            assert_eq!(walk(open), walk(closed), "seed {seed}, {part:?}");
+        }
+    }
+}
+
+#[test]
+fn falling_char_numbers_are_rewritten_once_for_each_glyph() {
+    let count = 5000;
+    let items: Vec<DisplayItem> = (0..count)
+        .map(|i| DisplayItem::Glyph(glyph(i as f32, 0.0, count - i)))
+        .collect();
+    let before = REWRITTEN.with(std::cell::Cell::get);
+    let packed = round_trip(items, false);
+    assert_eq!(packed.segments.len(), 1);
+    assert_eq!(
+        REWRITTEN.with(std::cell::Cell::get) - before,
+        count as usize
+    );
+}
+
 #[test]
 fn walking_the_packed_form_gives_the_same_items() {
-    for seed in 0..60 {
+    for seed in 0..90 {
         let vertical = seed % 2 == 0;
-        let items = shuffled(seed, 200, vertical);
+        let items = if seed < 60 {
+            shuffled(seed, 200, vertical)
+        } else {
+            crowded(seed, 200, vertical)
+        };
         let packed = Packed::pack(items.clone(), vertical).expect("few items");
         let mut groups = None;
         if seed % 3 == 0 {

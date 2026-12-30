@@ -262,13 +262,21 @@ pub(super) struct Packed {
     images: Vec<(u32, ImagePlacement)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで、詰める時に番号の差を書き直した字の数。
+    static REWRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 詰めている間の引き方と、今の区切り。
 #[derive(Default)]
 struct Packer {
     styles: HashMap<StyleKey, u32, foldhash::fast::RandomState>,
     /// 鍵の 2 つ目は `effects` の中身のハッシュ。違う中身がぶつかった分だけ列に並ぶ。
     rect_styles: HashMap<(RectKey, u64), Vec<u32>, foldhash::fast::RandomState>,
-    /// 今の区切りの字の番号の最大。最小は区切りの `char_base`。
+    /// 今の区切りの字の番号の最小と最大。区切りを閉じるまで、字の番号の差は
+    /// `char_base`（区切りの最初の字の番号）から 16 ビットで回して引いた値。
+    min: u32,
     max: u32,
     /// 前の字の大きさの番号。
     extent: usize,
@@ -315,6 +323,7 @@ impl Packed {
                 DisplayItem::Image(image) => out.images.push((at, image)),
             }
         }
+        out.close_segment(&packer);
         out.segments.shrink_to_fit();
         out.styles.shrink_to_fit();
         out.extents.shrink_to_fit();
@@ -337,6 +346,7 @@ impl Packed {
         let pair = match self.join(packer, g, cross, cross_size) {
             Some(pair) => pair,
             None => {
+                self.close_segment(packer);
                 let style = self.style(packer, g);
                 self.segments.push(Segment {
                     first: number,
@@ -347,6 +357,7 @@ impl Packed {
                     long_len: 0,
                     flags: if vertical { VERTICAL } else { 0 },
                 });
+                packer.min = g.char_offset;
                 packer.max = g.char_offset;
                 0
             }
@@ -356,15 +367,9 @@ impl Packed {
         if len == LONG_LEN {
             segment.long_len = g.char_len;
         }
-        // 字の番号が戻った時（移して置いた行など）だけ、区切りの前の字の差を書き直す。
-        if g.char_offset < segment.char_base {
-            let back = (segment.char_base - g.char_offset) as u16;
-            for glyph in &mut self.glyphs[segment.first as usize..] {
-                glyph.char_delta += back;
-            }
-            segment.char_base = g.char_offset;
-        }
-        let char_delta = (g.char_offset - segment.char_base) as u16;
+        // 字の番号は下がることもある（右から左の行など）ので、差はここでは回して持つ。
+        let char_delta = g.char_offset.wrapping_sub(segment.char_base) as u16;
+        packer.min = packer.min.min(g.char_offset);
         packer.max = packer.max.max(g.char_offset);
         let extent_index = self.extent_index(packer, number, extent);
         if g.offset != [0, 0] {
@@ -380,6 +385,26 @@ impl Packed {
                 | u32::from(pair) << PAIR_SHIFT
                 | (extent_index as u32) << EXTENT_SHIFT,
         });
+    }
+
+    /// 今の区切りを閉じる。字の番号が区切りの最初の字より下がっていれば、番号の差を
+    /// 最小の番号からの差に直す（区切りの字ごとに 1 度だけ）。
+    fn close_segment(&mut self, packer: &Packer) {
+        let Some(segment) = self.segments.last_mut() else {
+            return;
+        };
+        debug_assert!(packer.max - packer.min <= u32::from(u16::MAX));
+        if packer.min >= segment.char_base {
+            return;
+        }
+        // 回して引いた差に足し戻すと、最小の番号からの差になる（幅は 16 ビットに収まる）。
+        let back = (segment.char_base - packer.min) as u16;
+        for glyph in &mut self.glyphs[segment.first as usize..] {
+            glyph.char_delta = glyph.char_delta.wrapping_add(back);
+            #[cfg(test)]
+            REWRITTEN.with(|n| n.set(n.get() + 1));
+        }
+        segment.char_base = packer.min;
     }
 
     /// 字 `number` の行の向きの大きさ `extent` の番号。表に入らなければ `extent_more` に置く。
@@ -425,9 +450,7 @@ impl Packed {
         if g.char_len >= LONG_LEN && segment.long_len != 0 && segment.long_len != g.char_len {
             return None;
         }
-        if packer.max.max(g.char_offset) - segment.char_base.min(g.char_offset)
-            > u32::from(u16::MAX)
-        {
+        if packer.max.max(g.char_offset) - packer.min.min(g.char_offset) > u32::from(u16::MAX) {
             return None;
         }
         let same = |pair: usize| {
