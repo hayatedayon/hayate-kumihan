@@ -5,7 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use crate::book::Book;
+use crate::book::{Book, MediaOverlay};
+use crate::overlay_data::OverlayIndex;
 use crate::{ErrorKind, Result};
 
 /// 章の `id` から字の位置への対応。
@@ -31,21 +32,38 @@ const ANCHOR_BYTES: usize = 4 << 20;
 const ENTRY_BYTES: usize = 96;
 
 #[derive(Debug)]
-struct Entry {
-    found: Result<Anchors>,
+struct Entry<T> {
+    found: Result<T>,
     bytes: usize,
     used: u64,
 }
 
-#[derive(Debug, Default)]
-struct Memo {
-    chapters: HashMap<usize, Entry>,
+/// 章ごとの表の覚え。上限を超えれば、長く使っていない章から捨てる。
+#[derive(Debug)]
+struct Memo<T> {
+    chapters: HashMap<usize, Entry<T>>,
     bytes: usize,
     clock: u64,
 }
 
-impl Memo {
-    fn get(&mut self, index: usize) -> Option<Result<Anchors>> {
+impl<T> Default for Memo<T> {
+    fn default() -> Self {
+        Memo {
+            chapters: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+        }
+    }
+}
+
+/// `id` を名前に持つ表が確保するバイト数（見積もり）。
+fn table_bytes<V>(table: &HashMap<String, V>) -> usize {
+    let names: usize = table.keys().map(String::capacity).sum();
+    names + table.capacity() * (size_of::<(String, V)>() + 1)
+}
+
+impl<T: Clone> Memo<T> {
+    fn get(&mut self, index: usize) -> Option<Result<T>> {
         self.clock += 1;
         let entry = self.chapters.get_mut(&index)?;
         entry.used = self.clock;
@@ -53,12 +71,8 @@ impl Memo {
     }
 
     /// 入れた章の表は、1 つで `limit` を超えても残す。
-    fn insert(&mut self, index: usize, found: Result<Anchors>, limit: usize) {
-        let bytes = ENTRY_BYTES
-            + found.as_ref().map_or(0, |anchors| {
-                let names: usize = anchors.keys().map(String::capacity).sum();
-                names + anchors.capacity() * (size_of::<(String, usize)>() + 1)
-            });
+    fn insert(&mut self, index: usize, found: Result<T>, heap: usize, limit: usize) {
+        let bytes = ENTRY_BYTES + heap;
         if let Some(old) = self.chapters.remove(&index) {
             self.bytes -= old.bytes;
         }
@@ -91,7 +105,11 @@ fn is_lasting(error: &crate::Error) -> bool {
 pub(crate) struct AnchorTable {
     /// 章のファイル名から章の番号。同じ名前が 2 度あれば、先の章。
     chapters: OnceLock<HashMap<String, usize>>,
-    anchors: Mutex<Memo>,
+    anchors: Mutex<Memo<Anchors>>,
+    /// 録音の区切りが名指す要素の範囲。
+    spans: Mutex<Memo<Arc<crate::media_overlay::Spans>>>,
+    /// 録音の区切りを引く表。
+    overlay_index: Mutex<Option<Arc<OverlayIndex>>>,
     /// 本全体の注の一覧。[`crate::Book::link_action`] が、初めて要るときに作る。
     notes: Mutex<Option<Result<Arc<Notes>>>>,
     /// 章を解析した回数。
@@ -119,7 +137,11 @@ impl AnchorTable {
         // 鎖を放してから捨てる。
         let released = std::mem::take(&mut *lock(&self.anchors));
         drop(released);
+        let released = std::mem::take(&mut *lock(&self.spans));
+        drop(released);
         let released = lock(&self.notes).take();
+        drop(released);
+        let released = lock(&self.overlay_index).take();
         drop(released);
     }
 
@@ -148,7 +170,7 @@ impl AnchorTable {
         if found.as_ref().is_err_and(|error| !is_lasting(error)) {
             return found;
         }
-        lock(&self.anchors).insert(chapter_index, found.clone(), ANCHOR_BYTES);
+        self.remember(chapter_index, found.clone());
         found
     }
 
@@ -157,7 +179,39 @@ impl AnchorTable {
         if found.as_ref().is_err_and(|error| !is_lasting(error)) {
             return;
         }
-        lock(&self.anchors).insert(chapter_index, found, ANCHOR_BYTES);
+        self.remember(chapter_index, found);
+    }
+
+    fn remember(&self, chapter_index: usize, found: Result<Anchors>) {
+        let heap = found.as_ref().map_or(0, |anchors| table_bytes(anchors));
+        lock(&self.anchors).insert(chapter_index, found, heap, ANCHOR_BYTES);
+    }
+
+    /// 章の区切りの範囲の表。無ければ `make` で作る。[`AnchorTable::anchors`] と同じく、
+    /// 読み直せる失敗と取り消しは覚えない。
+    pub(crate) fn spans(
+        &self,
+        chapter_index: usize,
+        make: impl FnOnce() -> Result<Arc<crate::media_overlay::Spans>>,
+    ) -> Result<Arc<crate::media_overlay::Spans>> {
+        let known = lock(&self.spans).get(chapter_index);
+        if let Some(known) = known {
+            return known;
+        }
+        let found = crate::book::guard(make).map_err(|error| error.in_chapter(chapter_index));
+        if found.as_ref().is_err_and(|error| !is_lasting(error)) {
+            return found;
+        }
+        let heap = found.as_ref().map_or(0, |spans| table_bytes(spans));
+        lock(&self.spans).insert(chapter_index, found.clone(), heap, ANCHOR_BYTES);
+        found
+    }
+
+    /// 録音の区切りを引く表。本ごとに 1 度作る。
+    pub(crate) fn overlay_index(&self, overlays: &[MediaOverlay]) -> Arc<OverlayIndex> {
+        Arc::clone(
+            lock(&self.overlay_index).get_or_insert_with(|| Arc::new(OverlayIndex::new(overlays))),
+        )
     }
 
     /// 覚えた注の一覧。
@@ -189,20 +243,38 @@ mod tests {
 
     #[test]
     fn the_table_used_longest_ago_goes_first_over_the_limit() {
-        let table = |name: &str| Ok(Arc::new(HashMap::from([(name.to_string(), 0)])));
+        let table = |name: &str| Arc::new(HashMap::from([(name.to_string(), 0)]));
+        let put = |memo: &mut Memo<Anchors>, index, name: &str, limit| {
+            let found = table(name);
+            let heap = table_bytes(&found);
+            memo.insert(index, Ok(found), heap, limit);
+        };
         let mut memo = Memo::default();
-        memo.insert(0, table("a"), usize::MAX);
+        put(&mut memo, 0, "a", usize::MAX);
         let one = memo.bytes;
         let limit = one * 2;
-        memo.insert(1, table("b"), limit);
+        put(&mut memo, 1, "b", limit);
         assert!(memo.get(0).is_some());
-        memo.insert(2, table("c"), limit);
+        put(&mut memo, 2, "c", limit);
         assert!(memo.get(1).is_none());
         assert!(memo.get(0).is_some() && memo.get(2).is_some());
         assert_eq!(memo.bytes, limit);
         // 1 つで上限を超える表も、入れた直後は残す。
-        memo.insert(3, table("d"), 1);
+        put(&mut memo, 3, "d", 1);
         assert_eq!(memo.chapters.len(), 1);
         assert_eq!(memo.bytes, one);
+    }
+
+    /// 録音の区切りの範囲の表も、`id` の表と同じ上限で古い章から捨てる。
+    #[test]
+    fn the_tables_of_clip_ranges_are_dropped_over_the_limit() {
+        let table = AnchorTable::default();
+        for chapter in 0..8 {
+            let spans = HashMap::from([("x".repeat(ANCHOR_BYTES / 4), (0, 0))]);
+            table.spans(chapter, || Ok(Arc::new(spans))).unwrap();
+        }
+        let memo = lock(&table.spans);
+        assert!(memo.chapters.len() < 4, "{}", memo.chapters.len());
+        assert!(memo.bytes <= ANCHOR_BYTES);
     }
 }

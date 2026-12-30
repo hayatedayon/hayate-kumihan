@@ -115,7 +115,7 @@ fn the_main_types_are_send_and_sync() {
     assert::<hayate_kumihan::reading::DictionaryContext>();
     assert::<hayate_kumihan::contents::BookLink>();
     assert::<hayate_kumihan::contents::ChapterImage>();
-    assert::<hayate_kumihan::media_overlay::OverlayPosition>();
+    assert::<hayate_kumihan::OverlayClip>();
     assert::<hayate_kumihan::notes::Footnote>();
     assert::<hayate_kumihan::notes::NoteReference>();
     assert::<hayate_kumihan::GlyphImage>();

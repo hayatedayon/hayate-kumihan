@@ -191,8 +191,11 @@ CFF の字体の字形は、本の字体も含め、読む字節の上限の中�
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
 | SMIL解析 | 対応済み | クリップ・断片・文字オフセット・音声パス |
-| 時刻→現在位置 | 対応済み | `overlay_position_at` |
-| 位置→時刻 | 対応済み | `Book::overlay_time_for_offset` |
+| 時刻→区切り | 対応済み | `Book::overlay_clip_at_time` |
+| 位置→区切り | 対応済み | `Book::overlay_clip_at_position` |
+| 次の区切り・前の区切り | 対応済み | `Book::next_overlay_clip`・`previous_overlay_clip` |
+| 最初の区切り | 対応済み | `Book::first_overlay_clip` |
+| 位置より後の区切り | 対応済み | `Book::overlay_clip_from_position` |
 | 音声再生・ハイライト追従UI | アプリ側 | このライブラリは変換APIまで |
 
 ## 読書アプリの機能との突き合わせ（Hayate Reader を例に）

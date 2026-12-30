@@ -237,8 +237,19 @@ Book | struct | {  ..private }
     .fixed_layout_spread_page:fn(self: &Self, spread: &FixedSpread, viewport: Size) -> Result<FixedPageLayout>
     .fixed_layout_spread_pages:fn(self: &Self, viewport: Size, options: &FixedSpreadOptions) -> Result<Vec<FixedPageLayout>>
     .fixed_layout_single_page:fn(self: &Self, page_index: usize, viewport: Size) -> Result<FixedPageLayout>
-    .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
-    .overlay_total_duration_ms:fn(self: &Self) -> u64
+    .overlay_clip_at_time:fn(self: &Self, audio_href: &str, time_ms: u64) -> Result<Option<OverlayClip>>
+    .overlay_clip_at_time_with:fn(self: &Self, audio_href: &str, time_ms: u64, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .overlay_clip_at_position:fn(self: &Self, position: BookPosition) -> Result<Option<OverlayClip>>
+    .overlay_clip_at_position_with:fn(self: &Self, position: BookPosition, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .first_overlay_clip:fn(self: &Self, non_linear: NonLinear) -> Result<Option<OverlayClip>>
+    .first_overlay_clip_with:fn(self: &Self, non_linear: NonLinear, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .overlay_clip_from_position:fn(self: &Self, position: BookPosition, non_linear: NonLinear) -> Result<Option<OverlayClip>>
+    .overlay_clip_from_position_with:fn(self: &Self, position: BookPosition, non_linear: NonLinear, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .next_overlay_clip:fn(self: &Self, clip: &OverlayClip, non_linear: NonLinear) -> Result<Option<OverlayClip>>
+    .next_overlay_clip_with:fn(self: &Self, clip: &OverlayClip, non_linear: NonLinear, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .previous_overlay_clip:fn(self: &Self, clip: &OverlayClip, non_linear: NonLinear) -> Result<Option<OverlayClip>>
+    .previous_overlay_clip_with:fn(self: &Self, clip: &OverlayClip, non_linear: NonLinear, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .overlay_total_duration_ms:fn(self: &Self) -> Option<u64>
     .footnotes:fn(self: &Self) -> Result<FootnoteList>
     .footnotes_with:fn(self: &Self, cancel: &CancelToken) -> Result<FootnoteList>
     .note_references:fn(self: &Self) -> Result<NoteReferenceList>
@@ -412,7 +423,6 @@ Chapter | struct | {  ..private }
     .plain_text:fn(self: Self) -> Result<Arc<str>>
     .cfi:fn(self: Self) -> Result<ChapterCfi<'a>>
     .is_image_only:fn(self: Self) -> Result<bool>
-    .overlay_position_at:fn(self: Self, time_ms: u64) -> Result<Option<OverlayPosition>>
     .speech_segments:fn(self: Self, options: &SpeechOptions) -> Result<SpeechSegments>
     .ssml:fn(self: Self, options: &SsmlOptions) -> Result<Ssml>
 ChapterCfi | struct | {  ..private }
@@ -1002,9 +1012,10 @@ LinkTarget | enum [non_exhaustive] | { Internal{href: Arc<str>, chapter_index: u
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-MediaOverlay | struct [non_exhaustive] | { chapter_index: Option<usize>, smil_href: String, duration_ms: Option<u64>, clips: Vec<OverlayClip> }
+MediaOverlay | struct [non_exhaustive] | { chapter_index: Option<usize>, smil_href: String, duration_ms: Option<u64> ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .clips:fn(self: &Self) -> impl DoubleEndedIterator+ExactSizeIterator+?
 Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: Vec<Creator>, language: Option<String>, identifier: Option<String>, publisher: Option<String>, description: Option<String>, date: Option<String>, subjects: Vec<String>, contributors: Vec<String>, contributor_details: Vec<Creator>, dc_type: Option<String>, format: Option<String>, source: Option<String>, relation: Option<String>, coverage: Option<String>, rights: Option<String>, accessibility: AccessibilityMetadata, titles: Vec<String>, languages: Vec<String>, identifiers: Vec<String>, modified: Option<String>, series: Option<String>, series_index: Option<String>, meta_properties: Vec<(String, String)> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1044,12 +1055,14 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
     .open_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<Book>
 OptionalText | trait | methods: 
-OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, audio_href: String, clip_begin_ms: u64, clip_end_ms: Option<u64> }
+OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, audio_href: Arc<str>, clip_begin_ms: u64, clip_end_ms: Option<u64>, chapter_index: Option<usize>, overlay_index: usize, clip_index: usize, structures: Vec<OverlayStructure>, range: Option<ChapterRange>, anchor: Option<AnchorMatch> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchor: AnchorMatch, clip_index: usize, audio_href: String, clip_elapsed_ms: u64 }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .is_in:fn(self: &Self, term: &str) -> bool
+OverlayStructure | struct [non_exhaustive] | { epub_type: String, element: u32 }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .has_type:fn(self: &Self, term: &str) -> bool
 Page | struct | {  ..private }
     traits: Clone, Debug
     auto: Send, Sync, Unpin
@@ -1616,8 +1629,19 @@ book::Book | struct | {  ..private }
     .fixed_layout_spread_page:fn(self: &Self, spread: &FixedSpread, viewport: Size) -> Result<FixedPageLayout>
     .fixed_layout_spread_pages:fn(self: &Self, viewport: Size, options: &FixedSpreadOptions) -> Result<Vec<FixedPageLayout>>
     .fixed_layout_single_page:fn(self: &Self, page_index: usize, viewport: Size) -> Result<FixedPageLayout>
-    .overlay_time_for_offset:fn(self: &Self, position: BookPosition) -> Result<Option<u64>>
-    .overlay_total_duration_ms:fn(self: &Self) -> u64
+    .overlay_clip_at_time:fn(self: &Self, audio_href: &str, time_ms: u64) -> Result<Option<OverlayClip>>
+    .overlay_clip_at_time_with:fn(self: &Self, audio_href: &str, time_ms: u64, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .overlay_clip_at_position:fn(self: &Self, position: BookPosition) -> Result<Option<OverlayClip>>
+    .overlay_clip_at_position_with:fn(self: &Self, position: BookPosition, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .first_overlay_clip:fn(self: &Self, non_linear: NonLinear) -> Result<Option<OverlayClip>>
+    .first_overlay_clip_with:fn(self: &Self, non_linear: NonLinear, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .overlay_clip_from_position:fn(self: &Self, position: BookPosition, non_linear: NonLinear) -> Result<Option<OverlayClip>>
+    .overlay_clip_from_position_with:fn(self: &Self, position: BookPosition, non_linear: NonLinear, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .next_overlay_clip:fn(self: &Self, clip: &OverlayClip, non_linear: NonLinear) -> Result<Option<OverlayClip>>
+    .next_overlay_clip_with:fn(self: &Self, clip: &OverlayClip, non_linear: NonLinear, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .previous_overlay_clip:fn(self: &Self, clip: &OverlayClip, non_linear: NonLinear) -> Result<Option<OverlayClip>>
+    .previous_overlay_clip_with:fn(self: &Self, clip: &OverlayClip, non_linear: NonLinear, cancel: &CancelToken) -> Result<Option<OverlayClip>>
+    .overlay_total_duration_ms:fn(self: &Self) -> Option<u64>
     .footnotes:fn(self: &Self) -> Result<FootnoteList>
     .footnotes_with:fn(self: &Self, cancel: &CancelToken) -> Result<FootnoteList>
     .note_references:fn(self: &Self) -> Result<NoteReferenceList>
@@ -1683,7 +1707,6 @@ book::Chapter | struct | {  ..private }
     .plain_text:fn(self: Self) -> Result<Arc<str>>
     .cfi:fn(self: Self) -> Result<ChapterCfi<'a>>
     .is_image_only:fn(self: Self) -> Result<bool>
-    .overlay_position_at:fn(self: Self, time_ms: u64) -> Result<Option<OverlayPosition>>
     .speech_segments:fn(self: Self, options: &SpeechOptions) -> Result<SpeechSegments>
     .ssml:fn(self: Self, options: &SsmlOptions) -> Result<Ssml>
 book::ChapterSpec | struct | {  ..private }
@@ -1726,9 +1749,10 @@ book::ImageInfo | struct [non_exhaustive] | { href: String, media_type: String, 
 book::LinkAction | enum [non_exhaustive] | { Note(Box<Footnote>), Jump(AnchoredPosition), External(&'a str), Unknown }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-book::MediaOverlay | struct [non_exhaustive] | { chapter_index: Option<usize>, smil_href: String, duration_ms: Option<u64>, clips: Vec<OverlayClip> }
+book::MediaOverlay | struct [non_exhaustive] | { chapter_index: Option<usize>, smil_href: String, duration_ms: Option<u64> ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .clips:fn(self: &Self) -> impl DoubleEndedIterator+ExactSizeIterator+?
 book::Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: Vec<Creator>, language: Option<String>, identifier: Option<String>, publisher: Option<String>, description: Option<String>, date: Option<String>, subjects: Vec<String>, contributors: Vec<String>, contributor_details: Vec<Creator>, dc_type: Option<String>, format: Option<String>, source: Option<String>, relation: Option<String>, coverage: Option<String>, rights: Option<String>, accessibility: AccessibilityMetadata, titles: Vec<String>, languages: Vec<String>, identifiers: Vec<String>, modified: Option<String>, series: Option<String>, series_index: Option<String>, meta_properties: Vec<(String, String)> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1758,9 +1782,14 @@ book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, 
     .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
     .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
     .open_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<Book>
-book::OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, audio_href: String, clip_begin_ms: u64, clip_end_ms: Option<u64> }
+book::OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, audio_href: Arc<str>, clip_begin_ms: u64, clip_end_ms: Option<u64>, chapter_index: Option<usize>, overlay_index: usize, clip_index: usize, structures: Vec<OverlayStructure>, range: Option<ChapterRange>, anchor: Option<AnchorMatch> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+    .is_in:fn(self: &Self, term: &str) -> bool
+book::OverlayStructure | struct [non_exhaustive] | { epub_type: String, element: u32 }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .has_type:fn(self: &Self, term: &str) -> bool
 book::PageProgressionDirection | enum | { Ltr, Rtl }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -2337,9 +2366,6 @@ glyph_paint::SweepBrush | struct [non_exhaustive] | { center: Point, start_deg: 
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 media_overlay | mod | 
-media_overlay::OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchor: AnchorMatch, clip_index: usize, audio_href: String, clip_elapsed_ms: u64 }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-    auto: Send, Sync, Unpin
 notes | mod | 
 notes::Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>, range: ChapterRange, text: String, truncated: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

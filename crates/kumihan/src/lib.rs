@@ -304,6 +304,7 @@ mod open_reader_tests;
 mod open_warnings_tests;
 #[cfg(test)]
 mod orientation_tests;
+mod overlay_data;
 #[cfg(feature = "epub")]
 mod package;
 mod pagination;
@@ -711,8 +712,8 @@ pub use layout::hyphenate::HyphenationPatterns;
 #[doc(no_inline)]
 pub use book::{
     AccessibilityMetadata, Cover, Creator, FixedLayoutImage, FixedLayoutPage, GuideEntry,
-    ImageInfo, MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide,
-    PublicationRendition, Rendition, RenditionSpread,
+    ImageInfo, MediaOverlay, OverlayClip, OverlayStructure, PageProgressionDirection,
+    PageSpreadSide, PublicationRendition, Rendition, RenditionSpread,
 };
 #[doc(no_inline)]
 pub use cache::{CacheError, StaleReason};
@@ -785,7 +786,6 @@ pub use location::{
     AnchorMatch, AnchoredPosition, BookPosition, BookRange, ChapterRange, ChapterRanges,
     CharOffset, TextRange, VALUE_FORMAT,
 };
-pub use media_overlay::OverlayPosition;
 pub use notes::{
     Footnote, FootnoteList, NoteKind, NoteReference, NoteReferenceList, PreparedLinks,
 };
@@ -1770,8 +1770,9 @@ pub enum Limit {
     /// The cap on the number of style sheets one chapter reads and on the
     /// depth of their `@import`s.
     StyleSheets,
-    /// The cap on the number of read-aloud documents (media overlays) and of
-    /// their clips. The ones past it are left out.
+    /// The cap on the number of read-aloud documents (media overlays), of the
+    /// clips of each, and on the memory all of them together may take. What
+    /// is past it is left out.
     MediaOverlays,
     /// The cap on the chapters, where a format leaves out the ones past it
     /// rather than refuse the book, and the cap of 10,000 on the parts of a web

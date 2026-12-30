@@ -328,7 +328,7 @@ impl Book {
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let book = hayate_kumihan::open("book.epub")?;
-    /// if let Some(clip) = book.media_overlays().first().and_then(|o| o.clips.first()) {
+    /// if let Some(clip) = book.media_overlays().first().and_then(|o| o.clips().next()) {
     ///     let mut audio = book.open_resource(&clip.audio_href)?;
     ///     let mut start = [0; 4096];
     ///     audio.read(&mut start)?;

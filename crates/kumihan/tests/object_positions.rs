@@ -86,8 +86,8 @@ fn a_position_on_an_object_answers_as_the_text_position_does() {
         book.heading_at(text).unwrap()
     );
     assert_eq!(
-        book.overlay_time_for_offset(object).unwrap(),
-        book.overlay_time_for_offset(text).unwrap()
+        book.overlay_clip_at_position(object).unwrap(),
+        book.overlay_clip_at_position(text).unwrap()
     );
     assert_eq!(
         book.sentence_range_at(object).unwrap(),

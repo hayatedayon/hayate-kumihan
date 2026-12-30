@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if overlay.chapter_index != Some(index) {
             continue;
         }
-        for clip in &overlay.clips {
+        for clip in overlay.clips() {
             if let Some(node) = clip
                 .fragment
                 .as_deref()

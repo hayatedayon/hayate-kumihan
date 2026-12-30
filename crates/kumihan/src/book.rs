@@ -19,7 +19,7 @@ pub(crate) use crate::error::{Error, Result};
 pub use crate::html::SemanticEntry;
 pub(crate) use crate::html::{chapter_plain_text, try_chapter_plain_text};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
-use crate::location::{BookPosition, BookRange, CharOffset};
+use crate::location::{AnchorMatch, BookPosition, BookRange, ChapterRange, CharOffset};
 use crate::search::UnreadChapter;
 use crate::sheet_cache::{CssText, SheetCache, SheetTotals};
 use crate::ErrorKind;
@@ -248,8 +248,8 @@ impl Inner {
 impl Book {
     /// Give back what the book remembers to make later work faster: the text of
     /// chapters that was read for searching and for locations, the maps behind
-    /// EPUB CFIs, the places of the `id`s that links name and the parsed style
-    /// sheets. They are made again when needed,
+    /// EPUB CFIs, the places of the `id`s that links and media overlays name and
+    /// the parsed style sheets. They are made again when needed,
     /// and results do not change. The chapters, style sheets, images and fonts of
     /// the book stay, so the book is as usable as before.
     ///
@@ -361,6 +361,8 @@ pub struct Inner {
     pub(crate) guide: Vec<GuideEntry>,
     pub(crate) rendition: Rendition,
     pub(crate) media_overlays: Vec<MediaOverlay>,
+    /// 録音を上限で切った。
+    pub(crate) overlays_cut: bool,
     pub(crate) spine_cfi_step: usize,
     pub(crate) fixed_layout_pages: Vec<FixedLayoutPage>,
     pub(crate) renditions: Vec<PublicationRendition>,
@@ -481,6 +483,8 @@ pub(crate) struct BookParts {
     pub(crate) guide: Vec<GuideEntry>,
     pub(crate) rendition: Rendition,
     pub(crate) media_overlays: Vec<MediaOverlay>,
+    /// 録音を上限で切った。
+    pub(crate) overlays_cut: bool,
     pub(crate) spine_cfi_step: usize,
     pub(crate) fixed_layout_pages: Vec<FixedLayoutPage>,
     pub(crate) renditions: Vec<PublicationRendition>,
@@ -607,6 +611,7 @@ impl BookParts {
             guide,
             rendition,
             media_overlays,
+            overlays_cut,
             spine_cfi_step,
             fixed_layout_pages,
             renditions,
@@ -668,6 +673,7 @@ impl BookParts {
             guide,
             rendition,
             media_overlays,
+            overlays_cut,
             spine_cfi_step,
             fixed_layout_pages,
             renditions,
@@ -1587,6 +1593,10 @@ pub struct Rendition {
 
 /// One media overlay document (SMIL) and its synchronisation
 /// clips in document order.
+///
+/// What the package says about the narration as a whole, such as
+/// `media:narrator`, `media:active-class` and `media:playback-active-class`,
+/// is in [`Metadata::meta_properties`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct MediaOverlay {
@@ -1597,22 +1607,90 @@ pub struct MediaOverlay {
     pub smil_href: String,
     /// Total duration from `media:duration`, milliseconds.
     pub duration_ms: Option<u64>,
-    /// The clips in document order.
-    pub clips: Vec<OverlayClip>,
+    /// 区切り。同じ SMIL を指す overlay は分け合う。
+    pub(crate) data: Arc<crate::overlay_data::OverlayData>,
+    /// [`Book::media_overlays`] の中の番号。
+    pub(crate) index: usize,
 }
 
 /// One synchronised text/audio clip (`<par>` in SMIL).
+///
+/// The clips of [`MediaOverlay::clips`] say what the overlay says. A clip
+/// that a lookup of [`Book`] gives, such as
+/// [`Book::overlay_clip_at_time`] or [`Book::next_overlay_clip`], also has its
+/// place in the text, [`range`](OverlayClip::range) and
+/// [`anchor`](OverlayClip::anchor).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct OverlayClip {
     /// Fragment id in the content document.
     pub fragment: Option<String>,
-    /// Archive path of the audio resource.
-    pub audio_href: String,
-    /// Start of the audio clip, in milliseconds.
+    /// Archive path of the audio resource. Clips of the same file share the
+    /// name.
+    #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_name"))]
+    pub audio_href: Arc<str>,
+    /// Start of the clip in the audio file, in milliseconds.
     pub clip_begin_ms: u64,
-    /// End of the audio clip in milliseconds; `None` plays to the end of the audio.
+    /// End of the clip in the audio file, in milliseconds. `None` plays to
+    /// the end of the audio: the book says no end, or one that is not after
+    /// the start. The library does not read how long the audio is.
     pub clip_end_ms: Option<u64>,
+    /// Chapter of the overlay, [`MediaOverlay::chapter_index`].
+    pub chapter_index: Option<usize>,
+    /// Index of the overlay in [`Book::media_overlays`].
+    pub overlay_index: usize,
+    /// Which of the [`MediaOverlay::clips`] this is, from 0.
+    pub clip_index: usize,
+    /// The structures the clip is in, from the outermost: the `epub:type` of
+    /// the `body` and of each `seq` around the `par`, and of the `par`
+    /// itself. A reading system uses them to skip footnotes or page numbers,
+    /// or to leave a table or a list.
+    pub structures: Vec<OverlayStructure>,
+    /// The characters of the element the clip names, all of them. Empty, at
+    /// the place of the element, when it has no text; the whole chapter when
+    /// the clip names no element. `None` in [`MediaOverlay::clips`] and for an
+    /// overlay without a chapter.
+    pub range: Option<ChapterRange>,
+    /// Whether the element the clip names was found, and if not, why. `None`
+    /// where [`range`](OverlayClip::range) is.
+    pub anchor: Option<AnchorMatch>,
+}
+
+#[cfg(feature = "serde")]
+fn serialize_name<S: serde::Serializer>(
+    name: &Arc<str>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(name)
+}
+
+impl OverlayClip {
+    /// Whether the clip is in a structure with the `epub:type` term `term`,
+    /// such as `footnote`, `pagebreak` or `table`.
+    pub fn is_in(&self, term: &str) -> bool {
+        self.structures.iter().any(|s| s.has_type(term))
+    }
+}
+
+/// One element of a media overlay that has an `epub:type` and holds a clip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct OverlayStructure {
+    /// The `epub:type` as written: terms separated by spaces.
+    pub epub_type: String,
+    /// Tells the elements of one overlay apart: clips in the same element have
+    /// the same number. To leave a structure, go on until a clip no longer
+    /// has this number (or is in another overlay).
+    pub element: u32,
+}
+
+impl OverlayStructure {
+    /// Whether [`epub_type`](OverlayStructure::epub_type) holds `term`.
+    pub fn has_type(&self, term: &str) -> bool {
+        self.epub_type.split_ascii_whitespace().any(|t| t == term)
+    }
 }
 
 /// Source-image facts for zoom display, without decoding.
@@ -1693,7 +1771,7 @@ impl Book {
 
     /// Plain text of a range, for copying a selection made with
     /// [`Page::position_at_point`](crate::Page::position_at_point).
-    /// It takes a [`ChapterRange`](crate::ChapterRange) or a [`BookRange`]; the text of the
+    /// It takes a [`ChapterRange`] or a [`BookRange`]; the text of the
     /// chapters of a range that crosses them is joined with nothing in
     /// between. The two ends of a range are put in order when the range is
     /// made. Ends past the end of a chapter are clamped, and chapters the

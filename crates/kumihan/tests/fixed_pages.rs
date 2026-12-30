@@ -9,9 +9,9 @@ use common::png_gray1;
 use hayate_kumihan::{
     display::{ClipCoord, ClipPath, GradientKind, ImageRendering, Transform},
     formats::Format,
-    BookPosition, BookRange, BookSession, CharOffset, Color, ColorScheme, Engine,
-    FixedSpreadOptions, Item, LayoutSettings, LinePitchMode, LinkTarget, OpenOptions, PageLayout,
-    Rect, Size, TextRange, WritingMode,
+    BookPosition, BookSession, CharOffset, Color, ColorScheme, Engine, FixedSpreadOptions, Item,
+    LayoutSettings, LinePitchMode, LinkTarget, OpenOptions, PageLayout, Rect, Size, TextRange,
+    WritingMode,
 };
 use std::io::Write;
 
@@ -2331,19 +2331,13 @@ fn the_clips_of_a_media_overlay_are_found_on_a_text_page() {
     let body = r#"<p><span id="a">前の文</span><span id="b">後の文</span></p>"#;
     let (mut session, settings) = session_on(&overlaid_book("", &[(body, "")], Some(smil)));
     let layout = session.fixed_layout_page_typeset(0, &settings).unwrap();
-    let chapter = session.book().chapter(0).expect("the chapter");
-    let first = chapter
-        .overlay_position_at(0)
-        .unwrap()
-        .expect("the first clip");
-    let second = chapter
-        .overlay_position_at(1_000)
-        .unwrap()
-        .expect("the second clip");
-    assert!(first.anchor.is_matched() && second.anchor.is_matched());
-    let rects = layout
-        .page
-        .rects_for_range(BookRange::new(first.position, second.position));
+    let at = |time_ms| {
+        let clip = session.book().overlay_clip_at_time("a.mp3", time_ms);
+        clip.unwrap().expect("a clip")
+    };
+    let (first, second) = (at(0), at(1_000));
+    assert!(first.anchor.unwrap().is_matched() && second.anchor.unwrap().is_matched());
+    let rects = layout.page.rects_for_range(first.range.unwrap());
     assert!(!rects.is_empty());
     let holds = |c: char| {
         let cell = glyph(&layout, c);

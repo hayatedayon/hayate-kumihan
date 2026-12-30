@@ -44,15 +44,11 @@ pub fn run(args: &Args) -> Result<()> {
         ssml.marks.len()
     );
 
-    // 本に録音があれば、時刻から本の中の位置を引ける。音声の再生は呼ぶ側で行う。
-    for chapter in session.book().chapters() {
-        if let Some(at) = chapter.overlay_position_at(1000)? {
-            println!(
-                "chapter {}: at 1s of {} is {:?}",
-                chapter.index() + 1,
-                at.audio_href,
-                at.position
-            );
+    // 本に録音があれば、位置から区切りを引ける。音声の再生は呼ぶ側で行う。
+    if let Some(sentence) = sentences.first() {
+        let from = sentence.range.start();
+        if let Some(clip) = session.book().overlay_clip_at_position(from)? {
+            println!("{} from {} ms", clip.audio_href, clip.clip_begin_ms);
         }
     }
     Ok(())

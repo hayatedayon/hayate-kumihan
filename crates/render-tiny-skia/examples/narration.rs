@@ -22,49 +22,51 @@ pub fn run(args: &Args) -> Result<()> {
         None => hayate_kumihan::open(narrated_book(&args.out)?)?,
     };
     let mut session = engine.session(book)?;
-    let chapter_index = session
-        .book()
-        .media_overlays()
-        .iter()
-        .find_map(|overlay| overlay.chapter_index)
-        .ok_or("the book has no narration")?;
-    let pages = session.layout_chapter(chapter_index, &settings)?.pages;
-    println!(
-        "{} ms of narration",
-        session.book().overlay_total_duration_ms()
-    );
+    match session.book().overlay_total_duration_ms() {
+        Some(duration) => println!("{duration} ms of narration"),
+        None => println!("the book does not say how long the narration is"),
+    }
 
-    // While the sound plays, ask where the voice is at the current time.
+    // Start at the first clip in reading order. To start where the reader is,
+    // `overlay_clip_from_position` takes the top of the page. While the sound
+    // plays, `overlay_clip_at_time` tells which clip is at the current time of
+    // the current audio file; between clips there may be none, so keep the
+    // last highlight then.
     let mut renderer = Renderer::new();
+    let mut clip = session.book().first_overlay_clip(settings.non_linear)?;
+    if clip.is_none() {
+        return Err("the book has no narration".into());
+    }
     let mut last = None;
-    for (i, time_ms) in [500, 3500].into_iter().enumerate() {
-        let chapter = session.book().chapter(chapter_index).ok_or("no chapter")?;
-        let at = chapter
-            .overlay_position_at(time_ms)?
-            .ok_or("no clip at this time")?;
-        // A clip marks an element. Highlight the sentence that starts there.
-        let sentence = session
-            .book()
-            .sentence_range_at(at.position)?
-            .ok_or("no sentence")?;
-        let index = at.position.page_in(&pages).ok_or("no page")?;
+    for i in 1..=2 {
+        let Some(current) = clip else { break };
+        let range = current.range.ok_or("the clip has no place in the text")?;
+        let pages = session
+            .layout_chapter(range.chapter_index(), &settings)?
+            .pages;
+        let index = range.start().page_in(&pages).ok_or("no page")?;
         let mut page = pages[index].clone();
-        page.apply_highlights(&[Highlight::new(sentence, Color::rgba(255, 220, 0, 110))]);
+        page.apply_highlights(&[Highlight::new(range, Color::rgba(255, 220, 0, 110))]);
         println!(
-            "{time_ms} ms: clip {} of {}, {} ms in, page {}",
-            at.clip_index + 1,
-            at.audio_href,
-            at.clip_elapsed_ms,
+            "{} from {} ms, page {}",
+            current.audio_href,
+            current.clip_begin_ms,
             index + 1
         );
-        args.save(&mut renderer, &page, &format!("narration-{}.png", i + 1))?;
-        last = Some(at);
+        args.save(&mut renderer, &page, &format!("narration-{i}.png"))?;
+        // At its end, go on with the next clip, which may be in another audio
+        // file and another chapter.
+        clip = session
+            .book()
+            .next_overlay_clip(&current, settings.non_linear)?;
+        last = Some(current);
     }
     let last = last.ok_or("no clip")?;
 
-    // Tap a sentence to play from there: the position gives the time to seek to.
-    if let Some(time_ms) = session.book().overlay_time_for_offset(last.position)? {
-        println!("seek to {time_ms} ms");
+    // Tap a place to play from there: the position gives the clip to seek to.
+    let tapped = last.range.ok_or("the clip has no place in the text")?;
+    if let Some(found) = session.book().overlay_clip_at_position(tapped.start())? {
+        println!("seek to {} ms of {}", found.clip_begin_ms, found.audio_href);
     }
 
     // The audio comes out of the book as a stream; hand it to a player.

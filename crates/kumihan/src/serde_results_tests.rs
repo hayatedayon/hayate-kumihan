@@ -27,8 +27,8 @@ use crate::speech::{SpeechSegment, SpeechSegments, Ssml, SsmlMark};
 use crate::{
     AnchorMatch, AnchoredPosition, Book, BookPosition, BookRange, ChapterRange, ChapterRanges,
     CharOffset, Color, Error, ErrorKind, Format, Highlight, HitVisibility, LayoutWarning,
-    LayoutWarningKind, Limit, NonLinear, OverlayPosition, SearchHit, SearchOptions, TextRange,
-    UnreadChapter, WritingMode,
+    LayoutWarningKind, Limit, NonLinear, OverlayClip, OverlayStructure, SearchHit, SearchOptions,
+    TextRange, UnreadChapter, WritingMode,
 };
 
 /// 公開した版の見本のフォルダ。いちばん後ろが今の版。公開した版の中の物は書き換えない。
@@ -450,13 +450,21 @@ fn results_of_reading_are_written_as_the_samples_say() {
         },
     );
     written(
-        "overlay-position",
-        &OverlayPosition {
-            position: at(1, 0),
-            anchor: AnchorMatch::MissingId,
-            clip_index: 0,
+        "overlay-clip",
+        &OverlayClip {
+            fragment: Some("p1".into()),
             audio_href: "c2.mp3".into(),
-            clip_elapsed_ms: 1000,
+            clip_begin_ms: 1000,
+            clip_end_ms: None,
+            chapter_index: Some(1),
+            overlay_index: 0,
+            clip_index: 0,
+            structures: vec![OverlayStructure {
+                epub_type: "table".into(),
+                element: 1,
+            }],
+            range: Some(range(1, 0, 4)),
+            anchor: Some(AnchorMatch::Matched),
         },
     );
     written(

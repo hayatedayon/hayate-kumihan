@@ -476,8 +476,23 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             );
             let _ = call!(
                 seen,
-                "Book.overlay_time_for_offset",
-                book.overlay_time_for_offset(at)
+                "Book.overlay_clip_at_position",
+                book.overlay_clip_at_position(at)
+            );
+            let _ = call!(
+                seen,
+                "Book.overlay_clip_at_position_with",
+                book.overlay_clip_at_position_with(at, &Default::default())
+            );
+            let _ = call!(
+                seen,
+                "Book.overlay_clip_from_position",
+                book.overlay_clip_from_position(at, NonLinear::OutOfFlow)
+            );
+            let _ = call!(
+                seen,
+                "Book.overlay_clip_from_position_with",
+                book.overlay_clip_from_position_with(at, NonLinear::InFlow, &Default::default())
             );
             let _ = call!(seen, "Book.heading_at", book.heading_at(at));
             let _ = call!(

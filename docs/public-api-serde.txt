@@ -53,7 +53,8 @@ NonLinear | Deserialize, Serialize
 NoteKind | Serialize
 NoteReference | Serialize
 NoteReferenceList | Serialize
-OverlayPosition | Serialize
+OverlayClip | Serialize
+OverlayStructure | Serialize
 PageLabel | Serialize
 PageLabelSource | Serialize
 PagePlacement | Serialize
@@ -95,6 +96,8 @@ book::GuideEntry | Deserialize, Serialize
 book::ImageInfo | Serialize
 book::Metadata | Deserialize, Serialize
 book::NonLinear | Deserialize, Serialize
+book::OverlayClip | Serialize
+book::OverlayStructure | Serialize
 book::PageProgressionDirection | Deserialize, Serialize
 book::PageSpreadSide | Serialize
 book::PublicationRendition | Deserialize, Serialize
@@ -107,7 +110,6 @@ contents::ImageSource | Serialize
 contents::LinkKind | Serialize
 display::Rect | Deserialize, Serialize
 formats::Format | Deserialize, Serialize
-media_overlay::OverlayPosition | Serialize
 notes::Footnote | Serialize
 notes::FootnoteList | Serialize
 notes::NoteKind | Serialize

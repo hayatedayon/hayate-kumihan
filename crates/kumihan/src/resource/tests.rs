@@ -320,9 +320,9 @@ fn many_threads_read_one_reader_of_a_book() {
 #[test]
 fn an_overlay_keeps_an_address_outside_the_book_as_written() {
     let book = open_bytes(&epub(true, None, &[]), Format::Epub).unwrap();
-    let clips = &book.media_overlays()[0].clips;
-    assert_eq!(clips[0].audio_href, "a.mp3");
-    assert_eq!(clips[1].audio_href, "https://example.com/x/../b.mp3?v=1");
+    let clips: Vec<_> = book.media_overlays()[0].clips().collect();
+    assert_eq!(&*clips[0].audio_href, "a.mp3");
+    assert_eq!(&*clips[1].audio_href, "https://example.com/x/../b.mp3?v=1");
     assert_eq!(
         whole(&book, &clips[1].audio_href).unwrap_err().kind(),
         ErrorKind::NotFound
@@ -445,8 +445,8 @@ fn a_percent_encoded_name_in_an_overlay_reads_its_file() {
         ("a b.mp3", b"sound", false),
     ]);
     let book = open_reader(Cursor::new(bytes), Format::Epub).unwrap();
-    let href = &book.media_overlays()[0].clips[0].audio_href;
-    assert_eq!(*whole(&book, href).unwrap(), b"sound"[..]);
+    let href = book.media_overlays()[0].clips().next().unwrap().audio_href;
+    assert_eq!(*whole(&book, &href).unwrap(), b"sound"[..]);
 }
 
 #[test]

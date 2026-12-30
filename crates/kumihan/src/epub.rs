@@ -21,6 +21,7 @@ use crate::book::*;
 use crate::html::*;
 use crate::image::image_dimensions;
 use crate::info::Protection;
+use crate::overlay_data::{OverlayBudget, OverlayBuilder, OverlayData};
 use crate::package::*;
 
 /// The renditions that `META-INF/container.xml` of an EPUB declares, to choose
@@ -715,7 +716,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         &mut warnings,
     );
     let guide = resolve_guide(guide_raw, &opf_path, &chapter_hrefs);
-    let media_overlays = load_media_overlays(
+    let (media_overlays, overlays_cut) = load_media_overlays(
         &mut zip,
         &opf_path,
         &manifest,
@@ -843,6 +844,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         guide,
         rendition,
         media_overlays,
+        overlays_cut,
         spine_cfi_step,
         fixed_layout_pages,
         renditions,
@@ -1287,6 +1289,163 @@ pub(crate) fn parse_clock_ms(value: &str) -> Option<u64> {
     }
 }
 
+const MAX_CLIPS: usize = 100_000;
+/// `seq` の入れ子で `epub:type` を控える段の数と、1 つの値の長さ。
+const MAX_OVERLAY_DEPTH: usize = 16;
+const MAX_OVERLAY_TYPE_BYTES: usize = 256;
+
+#[derive(Default)]
+struct SmilClips {
+    data: OverlayData,
+    truncated: bool,
+    broken: bool,
+}
+
+/// SMIL の `par` を区切りにする。`par` の中の `text` と `audio` は、どちらが先でもよい。
+/// `budget` が尽きれば、そこまでの区切りで終える。
+fn smil_clips(smil: &str, smil_href: &str, budget: &mut OverlayBudget) -> SmilClips {
+    let mut found = SmilBuild::default();
+    let mut reader = quick_xml::Reader::from_str(smil);
+    // 開いている `body` と `seq` の、いちばん内側の `epub:type` を持つ要素とその深さ。
+    let mut structure: (Option<u32>, usize) = (None, 0);
+    let mut open: Vec<(Option<u32>, usize)> = Vec::new();
+    // 今の `par`: `epub:type`、指す先、音声。
+    let mut in_par = false;
+    let mut par_type: Option<String> = None;
+    let mut fragment = None;
+    let mut audio = None;
+    loop {
+        let event = reader.read_event();
+        let (element, empty) = match &event {
+            Ok(quick_xml::events::Event::Start(e)) => (Some(e), false),
+            Ok(quick_xml::events::Event::Empty(e)) => (Some(e), true),
+            Ok(quick_xml::events::Event::End(e)) => {
+                match e.name().as_ref().rsplit(':').next().unwrap_or("") {
+                    "seq" | "body" => {
+                        if let Some(around) = open.pop() {
+                            structure = around;
+                        }
+                    }
+                    "par" => {
+                        in_par = false;
+                        if let Some(audio) = audio.take() {
+                            found.push(
+                                audio,
+                                fragment.take(),
+                                par_type.take(),
+                                structure.0,
+                                budget,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                (None, false)
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(_) => {
+                found.broken = true;
+                break;
+            }
+            _ => (None, false),
+        };
+        if found.truncated || budget.is_spent() {
+            break;
+        }
+        let Some(e) = element else { continue };
+        let kind = || {
+            attr(e, "epub:type").map(|value| {
+                let mut value = decode_entities(&value);
+                truncate_to_char_boundary(&mut value, MAX_OVERLAY_TYPE_BYTES);
+                value
+            })
+        };
+        match e.name().as_ref().rsplit(':').next().unwrap_or("") {
+            "seq" | "body" if !empty => {
+                open.push(structure);
+                if let Some(kind) = kind().filter(|_| structure.1 < MAX_OVERLAY_DEPTH) {
+                    if let Some(node) = found.builder.node(&kind, structure.0, budget) {
+                        structure = (Some(node), structure.1 + 1);
+                    }
+                }
+            }
+            "par" if !empty => {
+                in_par = true;
+                (par_type, fragment, audio) = (kind(), None, None);
+            }
+            "text" => {
+                fragment = attr(e, "src")
+                    .map(|s| decode_entities(&s))
+                    .and_then(|s| s.split_once('#').map(|(_, f)| percent_decode(f)));
+            }
+            "audio" => {
+                let clip = SmilAudio {
+                    href: attr(e, "src")
+                        .map(|s| audio_name(smil_href, &decode_entities(&s)))
+                        .unwrap_or_default(),
+                    begin: attr(e, "clipBegin").and_then(|v| parse_clock_ms(&v)),
+                    end: attr(e, "clipEnd").and_then(|v| parse_clock_ms(&v)),
+                };
+                if in_par {
+                    audio.get_or_insert(clip);
+                } else {
+                    // `par` の外の `audio` は形が違うが、直前の `text` の区切りとして残す。
+                    found.push(clip, fragment.clone(), None, structure.0, budget);
+                }
+            }
+            _ => {}
+        }
+    }
+    // 閉じていない `par` は、読めた分を区切りにする。
+    if let Some(audio) = audio {
+        found.push(audio, fragment, None, structure.0, budget);
+    }
+    SmilClips {
+        data: found.builder.finish(),
+        truncated: found.truncated,
+        broken: found.broken,
+    }
+}
+
+struct SmilAudio {
+    href: String,
+    begin: Option<u64>,
+    end: Option<u64>,
+}
+
+/// 読んでいる途中の SMIL。
+#[derive(Default)]
+struct SmilBuild {
+    builder: OverlayBuilder,
+    truncated: bool,
+    broken: bool,
+}
+
+impl SmilBuild {
+    /// `own` は `par` の `epub:type`、`around` は外側の要素。
+    fn push(
+        &mut self,
+        audio: SmilAudio,
+        fragment: Option<String>,
+        own: Option<String>,
+        around: Option<u32>,
+        budget: &mut OverlayBudget,
+    ) {
+        if self.builder.len() >= MAX_CLIPS {
+            self.truncated = true;
+            return;
+        }
+        let node = match own {
+            Some(kind) => self.builder.node(&kind, around, budget),
+            None => around,
+        };
+        let times = (audio.begin.unwrap_or(0), audio.end);
+        let fragment = fragment.as_deref().unwrap_or("");
+        self.builder
+            .clip(fragment, &audio.href, times, node, budget);
+    }
+}
+
 /// Load media overlays: for each manifest item with a
 /// `media-overlay` attribute, parse the SMIL document's clips.
 /// Playback is the host application's job.
@@ -1297,10 +1456,13 @@ fn load_media_overlays<R: Read + Seek>(
     chapters: &[ChapterPart],
     durations: &HashMap<String, u64>,
     warnings: &mut Warnings,
-) -> Vec<MediaOverlay> {
+) -> (Vec<MediaOverlay>, bool) {
     const MAX_OVERLAYS: usize = 1_000;
-    const MAX_CLIPS: usize = 100_000;
     let mut overlays = Vec::new();
+    let mut cut = false;
+    let mut budget = OverlayBudget::new();
+    // 読んだ SMIL。同じ物を指す項目は、区切りを分け合う。
+    let mut read: HashMap<String, Arc<OverlayData>> = HashMap::new();
     // 決まった順: 本文の href の順。同じ href の項目は manifest に書かれた順
     // （`sort_by` は安定なので、`values()` の順が保たれる）。
     let mut items: Vec<&ManifestItem> = manifest
@@ -1312,6 +1474,7 @@ fn load_media_overlays<R: Read + Seek>(
         let past_limit = BookWarningKind::LimitReached(crate::Limit::MediaOverlays);
         if overlays.len() >= MAX_OVERLAYS {
             warnings.push(past_limit, None);
+            cut = true;
             break;
         }
         let Some(id) = item.media_overlay.as_ref() else {
@@ -1323,56 +1486,32 @@ fn load_media_overlays<R: Read + Seek>(
         };
         let smil_item = effective_item(manifest, smil_item);
         let smil_href = resolve(opf_path, &smil_item.href);
-        let Ok(smil) = read_xml_entry(zip, &smil_href) else {
-            warnings.push(
-                unread_kind(zip, &smil_href, MAX_ENTRY_BYTES),
-                Some(&smil_href),
-            );
-            continue;
+        let data = match read.get(&smil_href) {
+            Some(data) => Arc::clone(data),
+            None => {
+                let Ok(smil) = read_xml_entry(zip, &smil_href) else {
+                    warnings.push(
+                        unread_kind(zip, &smil_href, MAX_ENTRY_BYTES),
+                        Some(&smil_href),
+                    );
+                    continue;
+                };
+                budget.charge(size_of::<OverlayData>() + smil_href.len());
+                let found = smil_clips(&smil, &smil_href, &mut budget);
+                if found.truncated || budget.is_spent() {
+                    warnings.push(past_limit, Some(&smil_href));
+                    cut = true;
+                }
+                if found.broken {
+                    warnings.push(BookWarningKind::ResourceUnreadable, Some(&smil_href));
+                }
+                let data = Arc::new(found.data);
+                read.insert(smil_href.clone(), Arc::clone(&data));
+                data
+            }
         };
         let content_href = resolve(opf_path, &effective_item(manifest, item).href);
         let chapter_index = chapters.iter().position(|c| c.href == content_href);
-        let mut clips = Vec::new();
-        let mut reader = quick_xml::Reader::from_str(&smil);
-        let mut text_src: Option<String> = None;
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
-                    let name = e.name();
-                    let local = name.as_ref().rsplit(':').next().unwrap_or("");
-                    match local {
-                        "text" => text_src = attr(&e, "src").map(|s| decode_entities(&s)),
-                        "audio" => {
-                            if clips.len() >= MAX_CLIPS {
-                                warnings.push(past_limit, Some(&smil_href));
-                                break;
-                            }
-                            let fragment = text_src
-                                .as_deref()
-                                .and_then(|s| s.split_once('#'))
-                                .map(|(_, f)| percent_decode(f));
-                            clips.push(OverlayClip {
-                                fragment,
-                                audio_href: attr(&e, "src")
-                                    .map(|s| audio_name(&smil_href, &decode_entities(&s)))
-                                    .unwrap_or_default(),
-                                clip_begin_ms: attr(&e, "clipBegin")
-                                    .and_then(|v| parse_clock_ms(&v))
-                                    .unwrap_or(0),
-                                clip_end_ms: attr(&e, "clipEnd").and_then(|v| parse_clock_ms(&v)),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(quick_xml::events::Event::Eof) => break,
-                Err(_) => {
-                    warnings.push(BookWarningKind::ResourceUnreadable, Some(&smil_href));
-                    break;
-                }
-                _ => {}
-            }
-        }
         overlays.push(MediaOverlay {
             chapter_index,
             smil_href,
@@ -1380,10 +1519,15 @@ fn load_media_overlays<R: Read + Seek>(
                 .media_overlay
                 .as_ref()
                 .and_then(|id| durations.get(id).copied()),
-            clips,
+            data,
+            index: overlays.len(),
         });
+        // 上限に当たった後は、残りを読まない。
+        if budget.is_spent() {
+            break;
+        }
     }
-    overlays
+    (overlays, cut)
 }
 
 /// 章が指すシートを、アーカイブから引く。
@@ -3210,6 +3354,9 @@ mod epub_feature_tests {
 <meta property="rendition:flow">paginated</meta>
 <meta property="rendition:viewport">width=1200, height=1600</meta>
 <meta property="media:duration" refines="#smil1">0:01:30</meta>
+<meta property="media:narrator">読み手</meta>
+<meta property="media:active-class">-epub-media-overlay-active</meta>
+<meta property="media:playback-active-class">-epub-media-overlay-playing</meta>
 </metadata>
 <manifest>
 <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
@@ -3306,11 +3453,20 @@ mod epub_feature_tests {
         let overlay = &book.media_overlays[0];
         assert_eq!(overlay.chapter_index, Some(0));
         assert_eq!(overlay.duration_ms, Some(90_000));
-        assert_eq!(overlay.clips.len(), 2);
-        assert_eq!(overlay.clips[0].clip_end_ms, Some(2500));
-        assert_eq!(overlay.clips[1].clip_begin_ms, 2500);
-        assert_eq!(overlay.clips[1].clip_end_ms, Some(5000));
-        let fragment = overlay.clips[0].fragment.as_deref().unwrap();
+        assert_eq!(overlay.clips().len(), 2);
+        for (property, value) in [
+            ("media:narrator", "読み手"),
+            ("media:active-class", "-epub-media-overlay-active"),
+            ("media:playback-active-class", "-epub-media-overlay-playing"),
+        ] {
+            let held = (property.to_string(), value.to_string());
+            assert!(book.metadata.meta_properties.contains(&held), "{property}");
+        }
+        assert_eq!(overlay.clips().next().unwrap().clip_end_ms, Some(2500));
+        assert_eq!(overlay.clips().nth(1).unwrap().clip_begin_ms, 2500);
+        assert_eq!(overlay.clips().nth(1).unwrap().clip_end_ms, Some(5000));
+        let fragment = overlay.clips().next().unwrap().fragment.unwrap();
+        let fragment = fragment.as_str();
         assert!(book.anchor_offset(0, fragment).unwrap().is_some());
         // Deobfuscated font restored.
         assert_eq!(
@@ -3499,7 +3655,7 @@ line2</pre>
         assert_eq!(book.media_overlays.len(), 2);
         let mut clips = 0;
         for overlay in &book.media_overlays {
-            for clip in &overlay.clips {
+            for clip in overlay.clips() {
                 assert_eq!(
                     offset(overlay.chapter_index, &clip.fragment),
                     expected(overlay.chapter_index, &clip.fragment),
@@ -3512,8 +3668,7 @@ line2</pre>
         assert!(clips >= 20, "位置が決まったクリップが少ない: {clips}");
         // 見つからない id と、コメントの中の id は位置を持たない。
         let nothing = book.media_overlays[0]
-            .clips
-            .iter()
+            .clips()
             .find(|c| c.fragment.as_deref() == Some("nothing"))
             .unwrap();
         assert_eq!(
@@ -4037,5 +4192,212 @@ mod ancestor_path_tests {
             "表の行が {} 個ある（タグ {tags}）",
             parsed.elems.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod smil_tests {
+    use std::sync::Arc;
+
+    use super::smil_clips;
+    use crate::book::{MediaOverlay, OverlayClip};
+    use crate::overlay_data::OverlayBudget;
+
+    fn read(body: &str) -> Vec<OverlayClip> {
+        read_within(body, &mut OverlayBudget::new())
+    }
+
+    fn read_within(body: &str, budget: &mut OverlayBudget) -> Vec<OverlayClip> {
+        let smil = format!(
+            "<smil xmlns=\"http://www.w3.org/ns/SMIL\" xmlns:epub=\"http://www.idpf.org/2007/ops\">{body}</smil>"
+        );
+        let overlay = MediaOverlay {
+            chapter_index: Some(2),
+            smil_href: "o/a.smil".to_string(),
+            duration_ms: None,
+            data: Arc::new(smil_clips(&smil, "o/a.smil", budget).data),
+            index: 5,
+        };
+        overlay.clips().collect()
+    }
+
+    #[test]
+    fn a_par_takes_its_text_in_either_order() {
+        let found = read(
+            "<body><par><text src=\"c.xhtml#s1\"/><audio src=\"a.mp3\" clipEnd=\"1s\"/></par>\
+             <par><audio src=\"a.mp3\" clipBegin=\"1s\" clipEnd=\"2s\"/><text src=\"c.xhtml#s2\"/></par>\
+             <par><text src=\"c.xhtml#s3\"/></par>\
+             <par><audio src=\"a.mp3\" clipBegin=\"3s\" clipEnd=\"3s\"/><text src=\"c.xhtml#%E3%81%82\"/></par></body>",
+        );
+        let clips: Vec<_> = found
+            .iter()
+            .map(|c| (c.fragment.as_deref(), c.clip_begin_ms, c.clip_end_ms))
+            .collect();
+        assert_eq!(
+            clips,
+            [
+                (Some("s1"), 0, Some(1_000)),
+                (Some("s2"), 1_000, Some(2_000)),
+                // 始め以前の終わりは、終わりが無い扱い。
+                (Some("あ"), 3_000, None),
+            ]
+        );
+        let last = &found[2];
+        assert_eq!(&*last.audio_href, "o/a.mp3");
+        assert_eq!(
+            (last.chapter_index, last.overlay_index, last.clip_index),
+            (Some(2), 5, 2)
+        );
+    }
+
+    /// 章ごとに `media-overlay` を持つ本。`smils[n]` は章 n が指す SMIL の番号。
+    fn narrated(smils: &[usize]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let mut add = |name: &str, content: &str| {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        };
+        add(
+            "META-INF/container.xml",
+            "<container><rootfiles><rootfile full-path=\"p.opf\"/></rootfiles></container>",
+        );
+        let (mut items, mut refs) = (String::new(), String::new());
+        for (n, smil) in smils.iter().enumerate() {
+            items += &format!(
+                "<item id=\"c{n}\" href=\"c{n}.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o{smil}\"/>"
+            );
+            refs += &format!("<itemref idref=\"c{n}\"/>");
+            add(
+                &format!("c{n}.xhtml"),
+                "<html><body><p id=\"a\">x</p></body></html>",
+            );
+        }
+        let mut written = smils.to_vec();
+        written.sort_unstable();
+        written.dedup();
+        for smil in written {
+            items += &format!(
+                "<item id=\"o{smil}\" href=\"o{smil}.smil\" media-type=\"application/smil+xml\"/>"
+            );
+            let pars: String = (0..100)
+                .map(|i| {
+                    format!(
+                        "<par><audio src=\"a.mp3\" clipBegin=\"{i}s\" clipEnd=\"{}s\"/></par>",
+                        i + 1
+                    )
+                })
+                .collect();
+            add(
+                &format!("o{smil}.smil"),
+                &format!("<smil><body>{pars}</body></smil>"),
+            );
+        }
+        add(
+            "p.opf",
+            &format!("<package version=\"3.0\"><metadata/><manifest>{items}</manifest><spine>{refs}</spine></package>"),
+        );
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn cuts(book: &crate::Book) -> usize {
+        let cut = crate::BookWarningKind::LimitReached(crate::Limit::MediaOverlays);
+        book.warnings().iter().filter(|w| w.kind == cut).count()
+    }
+
+    /// 同じ SMIL を指す項目は、読むのも持つのも 1 度にする。
+    #[test]
+    fn overlays_of_one_smil_share_its_clips() {
+        crate::overlay_data::TEST_MAX_BYTES.set(Some(6_000));
+        let book = crate::open_bytes(&narrated(&[0; 20]), crate::Format::Epub);
+        crate::overlay_data::TEST_MAX_BYTES.set(None);
+        let book = book.unwrap();
+        let overlays = book.media_overlays();
+        assert_eq!((overlays.len(), cuts(&book)), (20, 0));
+        assert!(Arc::ptr_eq(&overlays[0].data, &overlays[19].data));
+        assert_eq!(book.overlay_total_duration_ms(), Some(100_000));
+    }
+
+    /// 上限に当たったら、そこまでを残して残りを読まず、知らせは 1 つ。全体の長さは分からない。
+    #[test]
+    fn the_narration_past_the_budget_is_not_read() {
+        crate::overlay_data::TEST_MAX_BYTES.set(Some(6_000));
+        let book = crate::open_bytes(&narrated(&[0, 1, 2, 3]), crate::Format::Epub);
+        crate::overlay_data::TEST_MAX_BYTES.set(None);
+        let book = book.unwrap();
+        let kept: Vec<usize> = book
+            .media_overlays()
+            .iter()
+            .map(|overlay| overlay.clips().len())
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept[0] == 100 && kept[1] > 0 && kept[1] < 100, "{kept:?}");
+        assert_eq!(cuts(&book), 1);
+        assert_eq!(book.overlay_total_duration_ms(), None);
+        let found = book.overlay_clip_at_time("a.mp3", 0).unwrap();
+        assert!(found.is_some());
+    }
+
+    /// 区切りは名前の字の写しを持たない。持つと、区切りの数に比例して膨らむ。
+    #[test]
+    fn a_clip_holds_no_copy_of_what_others_share() {
+        let found =
+            read("<body><par><audio src=\"a.mp3\"/></par><par><audio src=\"a.mp3\"/></par></body>");
+        assert!(Arc::ptr_eq(&found[0].audio_href, &found[1].audio_href));
+    }
+
+    /// 上限に当たれば、そこまでの区切りを残す。同じ字は 1 度だけ数える。
+    #[test]
+    fn clips_past_the_budget_are_left_out() {
+        let par = "<par><text src=\"c.xhtml#a\"/><audio src=\"a.mp3\"/></par>";
+        let body = format!(
+            "<body epub:type=\"bodymatter\">{}</body>",
+            par.repeat(1_000)
+        );
+        let mut budget = OverlayBudget::new();
+        assert_eq!(read_within(&body, &mut budget).len(), 1_000);
+        assert!(!budget.is_spent());
+        crate::overlay_data::TEST_MAX_BYTES.set(Some(2_000));
+        let mut budget = OverlayBudget::new();
+        crate::overlay_data::TEST_MAX_BYTES.set(None);
+        let kept = read_within(&body, &mut budget).len();
+        assert!(budget.is_spent());
+        assert!((10..100).contains(&kept), "{kept}");
+    }
+
+    #[test]
+    fn the_types_of_a_par_and_of_what_holds_it_are_kept() {
+        let par = |kind: &str| {
+            format!("<par{kind}><text src=\"c.xhtml#a\"/><audio src=\"a.mp3\"/></par>")
+        };
+        let body = format!(
+            "<body epub:type=\"bodymatter\"><seq epub:type=\"table\">{}<seq>{}</seq></seq>\
+             <seq epub:type=\"table\">{}</seq>{}</body>",
+            par(""),
+            par(" epub:type=\"pagebreak\""),
+            par(""),
+            par(""),
+        );
+        let found = read(&body);
+        let kinds: Vec<Vec<(&str, u32)>> = found
+            .iter()
+            .map(|clip| {
+                clip.structures
+                    .iter()
+                    .map(|s| (s.epub_type.as_str(), s.element))
+                    .collect()
+            })
+            .collect();
+        let body = kinds[0][0];
+        let table = kinds[0][1];
+        assert_eq!((body.0, table.0), ("bodymatter", "table"));
+        assert_eq!(kinds[0].len(), 2);
+        // 同じ要素の中は同じ番号、別の要素は別の番号。
+        assert_eq!(kinds[1][..2], [body, table]);
+        assert_eq!(kinds[1][2].0, "pagebreak");
+        assert_eq!(kinds[2][1].0, "table");
+        assert_ne!(kinds[2][1].1, table.1);
+        assert_eq!(kinds[3], [body]);
     }
 }
