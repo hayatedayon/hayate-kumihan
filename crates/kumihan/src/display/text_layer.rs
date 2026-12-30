@@ -214,6 +214,17 @@ impl Page {
         self.text_layers.push(layer);
     }
 
+    /// 章 `chapter` の層の字の、章の中の位置と枠と読む向き。
+    pub(super) fn each_layer_cell(
+        &self,
+        chapter: usize,
+        mut each: impl FnMut(usize, Rect, FlowDirection),
+    ) {
+        for cell in self.layers_of(chapter).flat_map(TextLayer::cells) {
+            each(cell.at, cell.rect, cell.direction);
+        }
+    }
+
     /// 章の番号と字の枠を、すべての層から。
     fn layer_cells(&self) -> impl Iterator<Item = (usize, Cell)> + '_ {
         self.text_layers

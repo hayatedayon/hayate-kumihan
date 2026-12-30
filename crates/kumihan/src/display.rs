@@ -29,6 +29,8 @@ mod packed;
 mod page_items;
 mod text_layer;
 mod turn;
+mod walk;
+pub(crate) use walk::PlacedChars;
 mod view;
 
 pub use group::{GroupEffects, Layer};
@@ -215,6 +217,12 @@ impl<'a> LineLookup<'a> {
     /// [`Page::line_holding`] と同じ行。章の違うページを合わせたものは、`chapter` に字の章を
     /// 渡し、その章の行から引く（相手のページの行の箱が字を囲むことがある）。
     fn holding(&self, glyph: &PageGlyph<'_>, chapter: Option<usize>) -> Option<&'a LineBox> {
+        self.holding_index(glyph, chapter)
+            .map(|line| &self.lines[line])
+    }
+
+    /// [`LineLookup::holding`] の行の番号。
+    fn holding_index(&self, glyph: &PageGlyph<'_>, chapter: Option<usize>) -> Option<usize> {
         let offset = glyph.char_offset;
         let started = self
             .by_start
@@ -232,7 +240,7 @@ impl<'a> LineLookup<'a> {
                 found = Some(line);
             }
         }
-        found.map(|line| &self.lines[line])
+        found
     }
 }
 
@@ -284,6 +292,13 @@ const _: () = {
     }
     assert!(all.count_ones() as usize == LINE_FLAGS.len());
 };
+
+// 本文の字形を引いた数。手間がページの字の数に比例することを試験で確かめる。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GLYPH_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 /// [`Page::push_line`] の、空行の改行の位置が無いことの印。
 pub(crate) const NO_BREAK_OFFSET: u32 = u32::MAX;
@@ -2175,10 +2190,17 @@ impl Page {
     }
 
     fn base_glyphs(&self) -> impl DoubleEndedIterator<Item = PageGlyph<'_>> {
-        self.items.source().entries().filter_map(|item| match item {
-            Entry::Glyph(g) if !g.annotation() => Some(g),
-            _ => None,
-        })
+        self.items
+            .source()
+            .entries()
+            .filter_map(|item| match item {
+                Entry::Glyph(g) if !g.annotation() => Some(g),
+                _ => None,
+            })
+            .inspect(|_| {
+                #[cfg(test)]
+                GLYPH_VISITS.with(|visits| visits.set(visits.get() + 1));
+            })
     }
 
     /// 点や範囲で指せる本文の字。`visibility: hidden` の字は除く。

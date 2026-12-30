@@ -3,6 +3,9 @@
 //! 節は文書の順の 1 本の配列に並べ、親の番号と子孫の終わりを持つ。字は写さず、章の平文を
 //! 木が 1 つ持って、節の範囲で切り出す。
 
+mod page;
+pub use page::A11yLineRun;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -173,6 +176,13 @@ pub enum A11yRole {
 
 /// The direction in which text runs. It is `TopToBottom` in a vertical chapter, and otherwise
 /// follows the `dir` attribute and `bdo`.
+///
+/// [`A11yNode::direction`](crate::A11yNode::direction) says how the source
+/// declares the text of a node;
+/// [`A11yLineRun::direction`](crate::A11yLineRun::direction) says which way the
+/// characters of a run are read on the page. The two can differ, as on a turned
+/// page. To place text on a screen, use the one of the run. That of a run of one
+/// character comes from the kind of the letter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -188,6 +198,8 @@ pub enum A11yDirection {
     RightToLeft,
     /// Top to bottom.
     TopToBottom,
+    /// Bottom to top: a line of a page turned to the left.
+    BottomToTop,
 }
 
 /// The unit in which characters are counted.

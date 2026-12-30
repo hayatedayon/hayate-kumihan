@@ -9,8 +9,8 @@ pub(crate) use tree::{svg_name, tree_for_screen};
 pub(crate) use tree::accessibility_tree;
 
 pub use tree::{
-    A11yCell, A11yDirection, A11yMediaSource, A11yNode, A11yNodeId, A11yOptions, A11yRole,
-    A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
+    A11yCell, A11yDirection, A11yLineRun, A11yMediaSource, A11yNode, A11yNodeId, A11yOptions,
+    A11yRole, A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
 };
 
 use crate::book::Book;

@@ -235,6 +235,24 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             text.position_at(n, A11yTextUnit::Utf16)
         );
         let _ = call!(seen, "A11yTree.node", tree.node(n));
+        for page in &pages {
+            call!(
+                seen,
+                "A11yTree.bounds_of",
+                tree.bounds_of(page, n, &mut Vec::new())
+            );
+            call!(
+                seen,
+                "A11yTree.line_runs_on",
+                tree.line_runs_on(page, &mut Vec::new())
+            );
+            let _ = call!(seen, "A11yTree.nodes_on", tree.nodes_on(page).count());
+            let _ = call!(
+                seen,
+                "A11yTree.node_at_point",
+                tree.node_at_point(page, n as f32, -(n as f32))
+            );
+        }
         let _ = call!(
             seen,
             "BookSession.accessibility_tree",

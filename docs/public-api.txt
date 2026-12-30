@@ -8,9 +8,17 @@ A11yCell | struct | {  ..private }
     .column_span:fn(self: Self) -> usize
     .row_headers:fn(self: Self) -> impl Iterator
     .column_headers:fn(self: Self) -> impl Iterator
-A11yDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom }
+A11yDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom, BottomToTop }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+A11yLineRun | struct | {  ..private }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .node:fn(self: &Self) -> usize
+    .line:fn(self: &Self) -> usize
+    .range:fn(self: &Self) -> ChapterRange
+    .rect:fn(self: &Self) -> Rect
+    .direction:fn(self: &Self) -> A11yDirection
 A11yMediaSource | struct | {  ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -118,6 +126,10 @@ A11yTextUnit | enum [non_exhaustive] | { Char, Utf16, Utf8 }
 A11yTree | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
+    .nodes_on:fn(self: &Self, page: &Page) -> impl Iterator
+    .line_runs_on:fn(self: &Self, page: &Page, out: &mut Vec<A11yLineRun>)
+    .bounds_of:fn(self: &Self, page: &Page, node: usize, out: &mut Vec<Rect>)
+    .node_at_point:fn(self: &Self, page: &Page, x: f32, y: f32) -> Option<A11yNode<'_>>
     .chapter_index:fn(self: &Self) -> usize
     .len:fn(self: &Self) -> usize
     .root:fn(self: &Self) -> A11yNode<'_>
@@ -1325,9 +1337,17 @@ assist::A11yCell | struct | {  ..private }
     .column_span:fn(self: Self) -> usize
     .row_headers:fn(self: Self) -> impl Iterator
     .column_headers:fn(self: Self) -> impl Iterator
-assist::A11yDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom }
+assist::A11yDirection | enum [non_exhaustive] | { LeftToRight, RightToLeft, TopToBottom, BottomToTop }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+assist::A11yLineRun | struct | {  ..private }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .node:fn(self: &Self) -> usize
+    .line:fn(self: &Self) -> usize
+    .range:fn(self: &Self) -> ChapterRange
+    .rect:fn(self: &Self) -> Rect
+    .direction:fn(self: &Self) -> A11yDirection
 assist::A11yMediaSource | struct | {  ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1435,6 +1455,10 @@ assist::A11yTextUnit | enum [non_exhaustive] | { Char, Utf16, Utf8 }
 assist::A11yTree | struct | {  ..private }
     traits: Debug
     auto: Send, Sync, Unpin
+    .nodes_on:fn(self: &Self, page: &Page) -> impl Iterator
+    .line_runs_on:fn(self: &Self, page: &Page, out: &mut Vec<A11yLineRun>)
+    .bounds_of:fn(self: &Self, page: &Page, node: usize, out: &mut Vec<Rect>)
+    .node_at_point:fn(self: &Self, page: &Page, x: f32, y: f32) -> Option<A11yNode<'_>>
     .chapter_index:fn(self: &Self) -> usize
     .len:fn(self: &Self) -> usize
     .root:fn(self: &Self) -> A11yNode<'_>

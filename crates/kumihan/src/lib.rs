@@ -666,9 +666,9 @@ cfg_xml! {
 // one of them names (`tools/public-api.sh` fails when one is missing). Everything
 // else is reached through its module (`hayate_kumihan::reading::spread_layout`, ...).
 pub use assist::{
-    A11yCell, A11yDirection, A11yMediaSource, A11yNode, A11yNodeId, A11yOptions, A11yRole,
-    A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree, DictionaryLookup,
-    HitContext, RubyReading,
+    A11yCell, A11yDirection, A11yLineRun, A11yMediaSource, A11yNode, A11yNodeId, A11yOptions,
+    A11yRole, A11ySetPosition, A11yStyles, A11yTable, A11yText, A11yTextUnit, A11yTree,
+    DictionaryLookup, HitContext, RubyReading,
 };
 pub use book::{
     Book, BookBuilder, BookWarning, BookWarningKind, Chapter, ChapterSpec, FractionPosition,
