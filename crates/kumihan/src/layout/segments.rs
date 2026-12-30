@@ -158,7 +158,7 @@ pub(super) fn chapter_segments(
     // 直前のセルを作ったスタイルと結合の数。同じなら指定を作り直さない。
     let mut cell_style: Option<(Arc<ComputedStyle>, (usize, usize))> = None;
     let mut overlay_boxes = OverlayBoxes::default();
-    let mut percent_memo: Vec<Option<PercentMemo>> = Vec::new();
+    let mut percent_memo = PercentMemos::default();
     // 表ごとの、塊として流すかの判定。
     let mut flowed: std::collections::HashMap<ElemId, Option<flow_table::Flowed>> =
         Default::default();

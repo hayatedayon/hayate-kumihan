@@ -6932,10 +6932,11 @@ impl ImageLimits {
             Some(base) => width_px(px, style.size_pct[slot], base, vertical),
             None => px,
         };
-        let min = (
-            width(style.min_width, 4).unwrap_or(0.0).max(0.0),
-            style.min_height.unwrap_or(0.0).max(0.0),
-        );
+        // 下限は有限にする（`max` は数でない値を 0 にし、`min` は無限大を切る）。
+        // `clamp` は数でない値をそのまま返すので、使わない。
+        #[allow(clippy::manual_clamp)]
+        let least = |v: Option<f32>| v.unwrap_or(0.0).max(0.0).min(f32::MAX);
+        let min = (least(width(style.min_width, 4)), least(style.min_height));
         let max = (
             width(style.max_width, 2).map_or(f32::INFINITY, |m| m.max(min.0)),
             style.max_height.map_or(f32::INFINITY, |m| m.max(min.1)),
@@ -7029,7 +7030,7 @@ fn image_fit(
     max_w: f32,
     max_h: f32,
 ) -> ImageFit {
-    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let (iw, ih) = (img.width().max(1) as f32, img.height().max(1) as f32);
     // Display size: CSS size wins, else intrinsic capped
     // to the text area (never upscale raster images).
     let (mut w, mut h) = match (width, height) {
@@ -11437,6 +11438,14 @@ impl OverlayBoxes {
     }
 }
 
+/// [`resolve_percent_boxes`] の控え。余白と `padding` を解いた指定と、段の間を解いた指定を、
+/// それぞれ経路の深さごとに持つ。
+#[derive(Default)]
+struct PercentMemos {
+    boxes: Vec<Option<PercentMemo>>,
+    gaps: Vec<Option<PercentMemo>>,
+}
+
 /// [`resolve_percent_boxes`] が経路の深さごとに控える、直前に解いた指定。章の中で祖先はほとんど
 /// 変わらないので、同じ指定を同じ条件で解く塊は、写さずに共に持つ。
 struct PercentMemo {
@@ -11461,7 +11470,7 @@ fn resolve_percent_boxes(
     vertical: bool,
     length: f32,
     paper: bool,
-    memo: &mut Vec<Option<PercentMemo>>,
+    memo: &mut PercentMemos,
     mut overlay: impl FnMut(usize, u32, &ComputedStyle) -> bool,
 ) -> Option<f32> {
     // 行の方向の両端の辺。上 0・右 1・下 2・左 3。
@@ -11497,10 +11506,10 @@ fn resolve_percent_boxes(
                 && (0..4).any(|side| side != start && side != end && style.padding_pct[side] != 0)
                 && overlay(depth, *node, style);
             let given = (base.to_bits(), margins, stacked);
-            if memo.len() <= depth {
-                memo.resize_with(depth + 1, || None);
+            if memo.boxes.len() <= depth {
+                memo.boxes.resize_with(depth + 1, || None);
             }
-            match &memo[depth] {
+            match &memo.boxes[depth] {
                 Some(m) if m.given == given && std::sync::Arc::ptr_eq(&m.from, style) => {
                     *style = std::sync::Arc::clone(&m.to);
                 }
@@ -11527,7 +11536,7 @@ fn resolve_percent_boxes(
                             }
                         }
                     }
-                    memo[depth] = Some(PercentMemo {
+                    memo.boxes[depth] = Some(PercentMemo {
                         from,
                         given,
                         to: std::sync::Arc::clone(style),
@@ -11562,10 +11571,27 @@ fn resolve_percent_boxes(
             && !in_items
             && (style.column_count.is_some() || style.column_width.is_some())
         {
-            let gap = base * f32::from(style.gap_pct) / 10_000.0;
-            let solved = std::sync::Arc::make_mut(style);
-            solved.column_gap = Some(gap);
-            solved.gap_pct = 0;
+            if memo.gaps.len() <= depth {
+                memo.gaps.resize_with(depth + 1, || None);
+            }
+            let given = (base.to_bits(), false, false);
+            match &memo.gaps[depth] {
+                Some(memo) if memo.given == given && std::sync::Arc::ptr_eq(&memo.from, style) => {
+                    *style = std::sync::Arc::clone(&memo.to);
+                }
+                _ => {
+                    let from = std::sync::Arc::clone(style);
+                    let gap = base * f32::from(style.gap_pct) / 10_000.0;
+                    let solved = std::sync::Arc::make_mut(style);
+                    solved.column_gap = Some(gap);
+                    solved.gap_pct = 0;
+                    memo.gaps[depth] = Some(PercentMemo {
+                        from,
+                        given,
+                        to: std::sync::Arc::clone(style),
+                    });
+                }
+            }
         }
     }
     Some(base)
@@ -13133,6 +13159,8 @@ impl<'a> LineBreaker<'a> {
             }
         }
         let mut cluster = ClusterRun::default();
+        // この行で、空白を行の外へ出した。
+        let mut hung = false;
         loop {
             // 1 行が長いまとまりや見えない字で伸びる間も、取り消しの印を見る。
             if line.len() % CANCEL_CHECK_ITEMS == CANCEL_CHECK_ITEMS - 1
@@ -13279,6 +13307,10 @@ impl<'a> LineBreaker<'a> {
                     }
                 }
                 _ => {}
+            }
+            // 空白を行の外へ出した行はそこで閉じる。幅の無い空白の後ろに、狭い字を続けて置かない。
+            if hung && shows_something(item) && !is_hanging_space(item) {
+                return Some(self.finish(line, false));
             }
             // 行より長い式は、分けられる所で分け、残りは行に収まる大きさに縮める。
             // 下限より小さくなる式は、本文の字に置き換える。
@@ -13515,8 +13547,8 @@ impl<'a> LineBreaker<'a> {
                         !banned
                     });
                 if hangs {
-                    let hung = hung_space(item);
-                    line.push(hung);
+                    hung = true;
+                    line.push(hung_space(item));
                     self.consume();
                     continue;
                 }
@@ -24334,7 +24366,7 @@ mod glyph_tests {
             false,
             600.0,
             false,
-            &mut Vec::new(),
+            &mut PercentMemos::default(),
             |_, _, _| false,
         );
         let max = crate::css::MAX_LENGTH_PX;

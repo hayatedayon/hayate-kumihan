@@ -192,8 +192,11 @@ fn spaces_past_the_end_of_a_wrapped_line_keep_their_glyphs_and_take_no_room() {
     for (vertical, align) in [(false, "left"), (false, "right"), (true, "left")] {
         let css = format!("p {{ white-space: pre-wrap; text-indent: 0; text-align: {align} }}");
         let gs = glyphs_in(&body, &css, vertical);
-        // 全部の字に字形があるので、下線や選択の矩形が出る。
+        // 行に入らない空白も、幅 0 の字形として残る。
         assert_eq!(gs.iter().map(|g| g.ch).collect::<String>(), text);
+        if !vertical {
+            assert!(gs.iter().any(|g| g.ch == ' ' && g.cell_w == 0.0));
+        }
         if align == "right" {
             let last = gs.iter().rfind(|g| g.ch == 'あ').unwrap();
             assert!((last.x + last.cell_w - 360.0).abs() < 0.5, "{}", last.x);
@@ -238,6 +241,32 @@ fn a_hung_line_in_a_right_to_left_cell_stays_inside_the_cell_padding() {
                 "{align}: {} {}",
                 g.ch,
                 g.x
+            );
+        }
+    }
+}
+
+/// 空白を行の外へ出した行はそこで閉じ、空白より狭い字でも次の行に送る。
+#[test]
+fn a_narrow_glyph_after_a_hung_space_starts_the_next_line() {
+    for (css, space, narrow) in [
+        ("word-spacing: 20px", " ", 'i'),
+        ("margin-right: 5px", "\u{3000}", '1'),
+    ] {
+        for wrap in ["pre-wrap", "normal"] {
+            // `normal` の半角の空白は前から行の終わりになるので、見るのは全角の空白の側。
+            if wrap == "normal" && space == " " {
+                continue;
+            }
+            let body = format!("<p>{}{space}{narrow}</p>", "あ".repeat(15));
+            let css = format!("p {{ white-space: {wrap}; text-indent: 0; margin: 0; {css} }}");
+            let gs = glyphs(&body, &css);
+            let last = gs.iter().find(|g| g.ch == narrow).unwrap();
+            assert!(last.y > gs[0].y, "{wrap} {narrow}: {} {}", last.x, last.y);
+            assert!(
+                (last.x - gs[0].x).abs() < 0.5,
+                "{wrap} {narrow}: {}",
+                last.x
             );
         }
     }
