@@ -18,7 +18,7 @@ mod source;
 #[cfg(feature = "epub")]
 pub(crate) use source::Heads;
 #[cfg(any(feature = "epub", feature = "web"))]
-pub(crate) use source::{keep_path, keep_reader, Source, Stamp};
+pub(crate) use source::{keep_bytes, keep_path, keep_reader, Source, Stamp};
 
 /// 元を持たない build では、どの本も元を持たない。
 #[cfg(not(any(feature = "epub", feature = "web")))]
@@ -31,6 +31,10 @@ mod no_source {
 
     pub(crate) fn keep_reader<R>(_: &mut crate::book::Book, _: R, _: bool) {}
 
+    pub(crate) fn keep_bytes(_: &mut crate::book::Book, _: &[u8], _: bool) -> crate::Result<()> {
+        Ok(())
+    }
+
     impl Stamp {
         pub(crate) fn before(_: &std::path::Path, _: crate::formats::Format) -> Option<Self> {
             None
@@ -38,7 +42,7 @@ mod no_source {
     }
 }
 #[cfg(not(any(feature = "epub", feature = "web")))]
-pub(crate) use no_source::{keep_path, keep_reader, Source, Stamp};
+pub(crate) use no_source::{keep_bytes, keep_path, keep_reader, Source, Stamp};
 
 /// 暗号の一覧に載る項目の、中身の種類。
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -279,9 +283,16 @@ impl Book {
     ///
     /// Images and fonts the book holds are given from memory, for every book.
     /// Anything else is read from the file of the book, which only EPUB and
-    /// Web Publication books keep: those opened by a path, and those opened by
-    /// [`open_reader`](crate::open_reader) that list an audio or video file or
-    /// have a media overlay. A book opened from bytes keeps no file.
+    /// Web Publication books keep: those opened by a path, and, when they list
+    /// an audio or video file or have a media overlay, those opened by
+    /// [`open_reader`](crate::open_reader) or
+    /// [`open_bytes`](crate::open_bytes).
+    ///
+    /// For such a book `open_bytes` keeps a copy of the whole file as long as
+    /// the book or a copy of it lives, which
+    /// [`release_memory`](Book::release_memory) does not give back. To have no
+    /// second copy, pass the bytes to `open_reader` in a
+    /// [`std::io::Cursor`].
     ///
     /// Fonts that are obfuscated are restored. Nothing that is encrypted is
     /// given, and no address outside the book is fetched. An image or a font

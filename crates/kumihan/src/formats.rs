@@ -646,7 +646,10 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
 pub(crate) fn open_bytes_with(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
     crate::cancel::scope(options.cancel_token.as_ref(), || {
         let parts = open_bytes_as(bytes, format, options)?;
-        within_limits(with_format(parts, format).into_book(), options)
+        let media = parts.media;
+        let mut book = within_limits(with_format(parts, format).into_book(), options)?;
+        crate::resource::keep_bytes(&mut book, bytes, media)?;
+        Ok(book)
     })
 }
 

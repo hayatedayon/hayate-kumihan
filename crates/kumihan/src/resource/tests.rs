@@ -140,6 +140,22 @@ fn a_book_that_keeps_its_file_gives_what_is_not_in_memory() {
 }
 
 #[test]
+fn a_book_with_sound_opened_from_bytes_keeps_a_copy() {
+    let mut bytes = epub(true, None, &[]);
+    let book = open_bytes(&bytes, Format::Epub).unwrap();
+    // 呼ぶ側のバイト列には頼らない。
+    bytes.fill(0);
+    drop(bytes);
+    book.release_memory();
+    for book in [&book, &book.clone()] {
+        for (name, expected) in [("a.mp3", audio()), ("v.mp4", video())] {
+            assert_eq!(*whole(book, name).unwrap(), expected[..]);
+            assert_eq!(all(book, name), expected);
+        }
+    }
+}
+
+#[test]
 fn a_reader_of_a_resource_can_seek() {
     let file = File::new("seek.epub", &epub(true, None, &[]));
     let book = open(&file.0).unwrap();
@@ -164,10 +180,10 @@ fn a_reader_of_a_resource_can_seek() {
 
 #[test]
 fn a_book_that_keeps_no_file_says_so() {
-    let with_media = open_bytes(&epub(true, None, &[]), Format::Epub).unwrap();
-    // 音声も動画も無い本は、読み手を捨てる。
-    let without = open_reader(Cursor::new(epub(false, None, &[])), Format::Epub).unwrap();
-    for book in [&with_media, &without] {
+    // 音声も動画も無い本は、写しを作らず、読み手を捨てる。
+    let by_bytes = open_bytes(&epub(false, None, &[]), Format::Epub).unwrap();
+    let by_reader = open_reader(Cursor::new(epub(false, None, &[])), Format::Epub).unwrap();
+    for book in [&by_bytes, &by_reader] {
         assert!(book.source.is_none());
         assert_eq!(*whole(book, "i.png").unwrap(), b"picture"[..]);
         let error = whole(book, "a.mp3").unwrap_err();

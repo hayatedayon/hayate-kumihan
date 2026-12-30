@@ -7,9 +7,8 @@
 pub mod sample;
 
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
 
-use hayate_kumihan::{Color, Highlight};
+use hayate_kumihan::{Color, Format, Highlight};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use sample::{Args, Result};
 
@@ -17,9 +16,7 @@ pub fn run(args: &Args) -> Result<()> {
     let (engine, settings) = args.engine()?;
     let book = match &args.book {
         Some(_) => args.open()?,
-        // Opened by its path: `open_resource` reads the file again, so it
-        // does not work on a book opened from bytes.
-        None => hayate_kumihan::open(narrated_book(&args.out)?)?,
+        None => hayate_kumihan::open_bytes(&narrated_book()?, Format::Epub)?,
     };
     let mut session = engine.session(book)?;
     match session.book().overlay_total_duration_ms() {
@@ -92,9 +89,9 @@ const CHAPTER: &str = r#"<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="ja
 
 const SMIL: &str = r#"<smil xmlns="http://www.w3.org/ns/SMIL" version="3.0"><body><par><text src="c1.xhtml#s1"/><audio src="c1.mp3" clipBegin="0s" clipEnd="3s"/></par><par><text src="c1.xhtml#s2"/><audio src="c1.mp3" clipBegin="3s" clipEnd="7s"/></par></body></smil>"#;
 
-/// Write a short book with a narration. The audio file holds placeholder
+/// A short book with a narration. The audio file holds placeholder
 /// bytes, not real sound.
-fn narrated_book(out: &Path) -> Result<PathBuf> {
+fn narrated_book() -> Result<Vec<u8>> {
     let files: [(&str, Vec<u8>); 7] = [
         ("mimetype", b"application/epub+zip".to_vec()),
         ("META-INF/container.xml", CONTAINER.into()),
@@ -104,10 +101,7 @@ fn narrated_book(out: &Path) -> Result<PathBuf> {
         ("c1.smil", SMIL.into()),
         ("c1.mp3", vec![0; 4096]),
     ];
-    std::fs::create_dir_all(out)?;
-    let path = out.join("narration.epub");
-    std::fs::write(&path, sample::zip_epub(&files)?)?;
-    Ok(path)
+    sample::zip_epub(&files)
 }
 
 fn main() -> Result<()> {

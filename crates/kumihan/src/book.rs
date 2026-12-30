@@ -251,7 +251,8 @@ impl Book {
     /// EPUB CFIs, the places of the `id`s that links and media overlays name and
     /// the parsed style sheets. They are made again when needed,
     /// and results do not change. The chapters, style sheets, images and fonts of
-    /// the book stay, so the book is as usable as before.
+    /// the book stay, so the book is as usable as before. So does the file that a
+    /// book with sound or video keeps (see [`Book::resource`]).
     ///
     /// Copies of a book share what they remember, so this releases it for all of
     /// them. It can be called at any time, from any thread.

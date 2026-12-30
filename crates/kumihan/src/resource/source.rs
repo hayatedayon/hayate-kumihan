@@ -97,6 +97,11 @@ pub(crate) fn keep_path(book: &mut Book, path: &Path, stamp: Option<Stamp>) {
     attach(book, Origin::Path { path, stamp });
 }
 
+/// 音声・動画か録音の指定がある EPUB と Web Publication だけが、後でファイルを読む。
+fn reads_later(book: &Book, media: bool) -> bool {
+    keeps(book) && (media || !book.media_overlays.is_empty())
+}
+
 /// 読み手から開いた本に、読み手を覚えさせる。音声も動画も無い本は、読み手を捨てる（読み手が
 /// ファイル全体をメモリに持つことがある）。
 pub(crate) fn keep_reader<R: Read + Seek + Send + 'static>(
@@ -104,9 +109,21 @@ pub(crate) fn keep_reader<R: Read + Seek + Send + 'static>(
     reader: R,
     media: bool,
 ) {
-    if keeps(book) && (media || !book.media_overlays.is_empty()) {
+    if reads_later(book, media) {
         attach(book, Origin::Reader(Arc::new(Mutex::new(Box::new(reader)))));
     }
+}
+
+/// バイト列から開いた本に、同じ条件でファイルの写しを持たせる。
+pub(crate) fn keep_bytes(book: &mut Book, bytes: &[u8], media: bool) -> Result<()> {
+    if reads_later(book, media) {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len())
+            .map_err(|_| Error::limit_exceeded("file size"))?;
+        copy.extend_from_slice(bytes);
+        keep_reader(book, io::Cursor::new(copy), media);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "epub")]
