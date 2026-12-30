@@ -670,13 +670,16 @@ impl PaginationCache {
     /// or after the body they are placed around stopped being part of the range of the page they are on,
     /// when a `rowspan` began to end at its row group and to reach past 64 rows,
     /// when a bottom caption in a box stopped taking the space at the start of the box,
-    /// and when a book that declares one family with several fonts began to take, where a
+    /// when a book that declares one family with several fonts began to take, where a
     /// chapter declares none of them, the one declared later,
-    /// and when a table row taller than a page began to be split between the lines of its
-    /// cells, which moves page boundaries, and the text of the cells before the last one
-    /// in such a row stopped being part of the ranges of its pages,
-    /// and when the book key of an EPUB began to take the CRC and size of each chapter's
-    /// entry instead of its text.
+    /// when a table row taller than a page began to be split between the lines of its
+    /// cells, which moves page boundaries, and the text of the cells other than the longest
+    /// one in such a row stopped being part of the ranges of its pages,
+    /// when the book key of an EPUB began to take the CRC and size of each chapter's
+    /// entry instead of its text,
+    /// and when rows joined by a chain of `rowspan`s began to move to the next page together,
+    /// and to be split between pages when they do not fit an empty page, where only a set
+    /// of cells that share no row stays part of the ranges of the pages.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its

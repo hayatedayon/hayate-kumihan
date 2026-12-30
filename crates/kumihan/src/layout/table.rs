@@ -1599,6 +1599,17 @@ pub(super) fn emit_table(
         // 空のページでの行の始めまで。
         let fresh = if r == 0 { lead(true, r) } else { gap(r) };
         let unfit = |to: usize| fresh + span_to(to) + trail_of(to) > block_len + 0.5;
+        // `rowspan` が後の行のセルのある行まで伸びる行は、伸びた先までを 1 つの組にする。
+        let close = |mut end: usize| {
+            let mut k = r + 1;
+            while k <= end {
+                for &i in &row_index.cells[k] {
+                    end = end.max(placed[i].row + placed[i].rowspan - 1);
+                }
+                k += 1;
+            }
+            end
+        };
         // 見出しの行だけがページの末尾に残らないように、見出しの始めでは次の本体の行まで見る。
         // まとめると空のページにも収まらないときは、まとめない。
         if r == 0 && rows[0].spec.is_header() {
@@ -1608,16 +1619,27 @@ pub(super) fn emit_table(
             while with_body + 1 < n && is_head(with_body) {
                 with_body += 1;
             }
-            if !unfit(with_body) {
+            if !unfit(close(with_body)) {
                 last_needed = with_body;
             }
         }
-        // 空のページにも収まらない行は、セルの行の境で分ける。分けるのは、中身のあるセルが
-        // この行だけで始まる行。
+        // 空のページにも収まらない行と組は、セルの中の行の境で分ける。覆われた行は、組の先頭の行で
+        // 済んでいる。
+        let group_end = if covered {
+            last_needed
+        } else {
+            close(last_needed)
+        };
+        let spanning = (r + 1..=group_end).any(|k| !row_index.cells[k].is_empty());
         let split = !shared.paper
-            && !row_index.cells[r].is_empty()
-            && (r + 1..=last_needed).all(|k| row_index.cells[k].is_empty())
-            && unfit(last_needed);
+            && !covered
+            && (spanning || !row_index.cells[r].is_empty())
+            && unfit(group_end);
+        // 分けない組も、伸びる先が次々に続く分までを一緒に置く。途中の行は覆われていて、そこでは
+        // ページを改められない。
+        if !covered {
+            last_needed = group_end;
+        }
         let span = span_to(last_needed);
         let trail = trail_of(last_needed);
         if !split
@@ -1640,7 +1662,13 @@ pub(super) fn emit_table(
             }
         }
         // このページに置くセルの行の始め（セルごと）と、分けた行の 2 つ目より後の欠片か。
-        let cells = &row_index.cells[r];
+        let cells: std::borrow::Cow<[usize]> = match split && spanning {
+            true => (r..=last_needed)
+                .flat_map(|k| row_index.cells[k].iter().copied())
+                .collect::<Vec<_>>()
+                .into(),
+            false => row_index.cells[r].as_slice().into(),
+        };
         // 分けるセルの行の置き方は、欠片をまたいで使うので 1 度だけ作る。
         let cell_rows: Vec<Vec<RowAt>> = match split {
             true => cells.iter().map(|&i| rows_of(i)).collect(),
@@ -1649,7 +1677,7 @@ pub(super) fn emit_table(
         // 行の始めの、中身の始めからの長さ。末尾は中身の長さ。
         let offsets: Vec<Vec<f32>> = cell_rows
             .iter()
-            .zip(cells)
+            .zip(cells.iter())
             .map(|(lines, &i)| {
                 let mut offsets: Vec<f32> = lines.iter().map(|r| r.at + r.added).collect();
                 offsets.push(lines.last().map_or(0.0, |r| {
@@ -1661,77 +1689,197 @@ pub(super) fn emit_table(
             .collect();
         let mut from = vec![0usize; offsets.len()];
         let mut continued = false;
-        // ページの字の範囲に残すセルは、中身がいちばん長いセル（同じ長さなら後のセル）。どのページにも
-        // 範囲が付くようにする。
-        let kept = (0..offsets.len())
-            .max_by(|&a, &b| {
-                offsets[a]
-                    .last()
-                    .unwrap()
-                    .total_cmp(offsets[b].last().unwrap())
-            })
-            .unwrap_or(0);
+        // ページの字の範囲に残すセル。行が重ならないセルは、本文の順がページの順と同じになるので、
+        // そういう組み合わせのうち中身の長さの和がいちばん大きいものを残す（同じなら後のセル）。
+        // どのページにもなるべく範囲が付くようにする。組でない行は、いちばん長いセル 1 つ。
+        let kept = match split {
+            true => kept_cells(
+                &offsets
+                    .iter()
+                    .zip(cells.iter())
+                    .map(|(at, &i)| {
+                        let pc = &placed[i];
+                        let (a, b) = match spanning {
+                            true => (pc.row - r, pc.row + pc.rowspan - 1 - r),
+                            false => (0, 0),
+                        };
+                        (a, b, *at.last().unwrap())
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            false => Vec::new(),
+        };
         // ほかのセルの、前の欠片までの字の範囲の終わり。
         let mut moved_to: Vec<Option<u32>> = vec![None; offsets.len()];
         if split {
+            // 組の行は、高さの指定を除いた中身の高さで積み、1 本の帯にしてページごとに切り出す。
+            // 組でない行は、帯が 1 行だけ。
+            let count = if spanning { last_needed - r + 1 } else { 1 };
+            let at_row: Vec<usize> = cells
+                .iter()
+                .map(|&i| if spanning { placed[i].row - r } else { 0 })
+                .collect();
+            let to_row: Vec<usize> = cells
+                .iter()
+                .map(|&i| match spanning {
+                    true => placed[i].row + placed[i].rowspan - 1 - r,
+                    false => 0,
+                })
+                .collect();
+            let mut sizes = vec![pitch; count];
+            let mut tops = vec![0.0f32; count];
+            if spanning {
+                let mut ending: Vec<Vec<usize>> = vec![Vec::new(); count];
+                for (k, &j) in to_row.iter().enumerate() {
+                    ending[j].push(k);
+                }
+                // 行の頭を前から決め、各行は、そこで終わるセルが入る高さにする。
+                for j in 0..count {
+                    if j > 0 {
+                        tops[j] = tops[j - 1] + sizes[j - 1] + gap(r + j);
+                    }
+                    for &k in &ending[j] {
+                        let (_, _, before, after) = insets(cells[k]);
+                        let content = offsets[k].last().unwrap().max(contents[cells[k]]);
+                        let end = tops[at_row[k]] + before + content + after;
+                        sizes[j] = sizes[j].max(end - tops[j]);
+                    }
+                    if collapse {
+                        sizes[j] = sizes[j].ceil();
+                    }
+                }
+            }
+            let total = tops[count - 1] + sizes[count - 1];
+            // `collapse` の線は、分けない行と同じく整数の位置に置く。
+            let snap = |v: f32| if collapse { v.round() } else { v };
+            // このページの始めの、帯の中の位置。
+            let mut window = 0.0f32;
+            // 始まった行の順に足す、まだ終わっていないセル。
+            let mut live: Vec<usize> = Vec::new();
+            let mut waiting = 0;
+            // 前のページまでに置いたセル。
+            let mut drawn = vec![false; cells.len()];
+            let mut to = from.clone();
+            // 欠片の中の、セルの 1 行目までの長さ。
+            let mut lead_in = vec![0.0f32; cells.len()];
+            // ここより前の行は、置き終えた。
+            let mut top_row = 0;
+            // 置き始めた行の次の行。
+            let mut begun = 1;
+            // 前の欠片が行の境で終わったときの、次の行。
+            let mut boundary: Option<usize> = None;
             loop {
                 if shared.cancelled() {
                     break 'rows;
                 }
                 let first = fragment.rows.is_empty();
-                // 切れ目にはすき間も空けない。
-                let lead = if continued {
-                    0.0
-                } else if first && r > 0 {
-                    gap(r)
-                } else {
-                    lead(first, r)
+                // 切れ目にはすき間も空けない。行の境で分かれた続きは、ふつうの改ページと同じ。
+                let lead = match boundary {
+                    Some(j) => gap(r + j),
+                    None if continued => 0.0,
+                    None if first && r > 0 => gap(r),
+                    None => lead(first, r),
                 };
                 let start = start_of(flow.cursor, lead);
-                // 切れた側には余白が無いので、続きの先頭の行のルビと傍点が出る分を空ける。
-                let heads: Vec<f32> = (0..cells.len())
-                    .map(|k| match continued {
-                        true => wrapped[cells[k]].get(from[k]).map_or(0.0, |line| {
-                            head_room(line, cell_rows[k][from[k]].step, vertical)
-                        }),
-                        false => 0.0,
-                    })
-                    .collect();
-                let pad = |k: usize| {
-                    let (_, _, before, after) = insets(cells[k]);
-                    (if continued { heads[k] } else { before }, after)
+                // 空のページでは、置ける長さが無くても送り 1 つ分は進む。
+                let avail = block_len + 0.5 - start;
+                let avail = if flow.cursor <= 0.0 {
+                    avail.max(pitch)
+                } else {
+                    avail
                 };
+                while waiting < cells.len() && tops[at_row[waiting]] - window <= avail.max(0.0) {
+                    live.push(waiting);
+                    waiting += 1;
+                }
+                // 切れた側には余白が無いので、続きの先頭の行のルビと傍点が出る分を空ける。
+                let mut rest = if spanning { total - window } else { 0.0 };
+                for &k in &live {
+                    let (_, _, before, after) = insets(cells[k]);
+                    let top = tops[at_row[k]] - window;
+                    lead_in[k] = if (drawn[k] || from[k] > 0) && top <= 0.5 {
+                        wrapped[cells[k]].get(from[k]).map_or(0.0, |line| {
+                            head_room(line, cell_rows[k][from[k]].step, vertical)
+                        })
+                    } else {
+                        top.max(0.0) + before
+                    };
+                    let left = offsets[k].last().unwrap() - offsets[k][from[k]];
+                    rest = rest.max(lead_in[k] + left + after);
+                }
                 // ここに残りがすべて入るか。
-                let rest = (0..cells.len())
-                    .map(|k| {
-                        let (before, after) = pad(k);
-                        before + offsets[k].last().unwrap() - offsets[k][from[k]] + after
-                    })
-                    .fold(0.0, f32::max);
                 let mut done = start + rest + trail <= block_len + 0.5;
                 // 入らなければ、セルごとに入る行まで置く。
-                let mut to = from.clone();
-                for k in 0..cells.len() {
-                    let room = block_len + 0.5 - start - pad(k).0;
+                for &k in &live {
+                    let room = avail - lead_in[k];
                     let count = offsets[k].len() - 1;
+                    to[k] = from[k];
                     while to[k] < count && offsets[k][to[k] + 1] - offsets[k][from[k]] <= room {
                         to[k] += 1;
                     }
                 }
-                let all_placed = |to: &[usize]| {
-                    to.iter()
-                        .zip(&offsets)
-                        .all(|(&end, at)| end + 1 == at.len())
+                let all_placed = |live: &[usize], waiting: usize, to: &[usize]| {
+                    waiting == cells.len() && live.iter().all(|&k| to[k] + 1 == offsets[k].len())
                 };
-                if !done && all_placed(&to) {
+                if !done && all_placed(&live, waiting, &to) {
                     // 末尾の行だけは、下の余白と一緒に次の欠片へ送る。
-                    for (k, end) in to.iter_mut().enumerate() {
-                        if *end > from[k] {
-                            *end -= 1;
+                    for &k in &live {
+                        if to[k] > from[k] && to_row[k] + 1 == count {
+                            to[k] -= 1;
                         }
                     }
                 }
-                if !done && to == from {
+                // 次の行が 1 行も置けず、前の行がここで終わるときは、行の境で分ける。
+                let mut cut_at = None;
+                if spanning && !done {
+                    let j = live
+                        .iter()
+                        .filter(|&&k| {
+                            to[k] > 0
+                                || drawn[k]
+                                || (offsets[k].len() == 1
+                                    && tops[to_row[k]] + sizes[to_row[k]] - window <= avail)
+                        })
+                        .map(|&k| at_row[k] + 1)
+                        .fold(begun, usize::max);
+                    if j < count {
+                        let end = tops[j] - gap(r + j) - window;
+                        let closed = live
+                            .iter()
+                            .all(|&k| to_row[k] >= j || to[k] + 1 == offsets[k].len());
+                        if end > 0.5 && end <= avail && closed {
+                            let uncut = to.clone();
+                            for &k in &live {
+                                while to[k] > from[k]
+                                    && lead_in[k] + offsets[k][to[k]] - offsets[k][from[k]] > end
+                                {
+                                    to[k] -= 1;
+                                }
+                            }
+                            // 次のページは行 `j` の頭から始める。置き残した行がそれより前から
+                            // 始まるセルは、帯より下に置くことになるので、行の境の切れ目にしない。
+                            let below = live.iter().all(|&k| {
+                                at_row[k] >= j || to[k] + 1 == offsets[k].len() || {
+                                    let (_, _, before, _) = insets(cells[k]);
+                                    let line = &wrapped[cells[k]][to[k]];
+                                    let at = tops[at_row[k]] + before + offsets[k][to[k]];
+                                    at - head_room(line, cell_rows[k][to[k]].step, vertical)
+                                        >= tops[j] - 0.5
+                                }
+                            });
+                            if below {
+                                cut_at = Some((j, end));
+                            } else {
+                                to = uncut;
+                            }
+                        }
+                    }
+                }
+                // 始まっているセルに、置いていない字があるか。
+                let lines_left = live.iter().any(|&k| from[k] + 1 < offsets[k].len());
+                // 伸びたセルと行の残りだけを置くこともある。入る長さが無ければ次のページへ送る。
+                let stuck = lines_left || (flow.cursor > 0.0 && avail <= 1.0);
+                if !done && cut_at.is_none() && stuck && live.iter().all(|&k| to[k] == from[k]) {
                     if flow.cursor > 0.0 {
                         paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, false);
                         let next = paged.next_page(
@@ -1748,57 +1896,151 @@ pub(super) fn emit_table(
                         }
                         continue;
                     }
-                    // 1 行がページより長いときは、はみ出しても 1 行は置く。
-                    for (k, end) in to.iter_mut().enumerate() {
-                        *end = (from[k] + 1).min(offsets[k].len() - 1);
+                    // 1 行がページより長いときは、はみ出しても 1 行は置く。ページの頭にあるセルに
+                    // 字が残っていなければ、残っているセルのいちばん前の行を置く。
+                    let unfinished = |k: usize| from[k] + 1 < offsets[k].len();
+                    let at_head = |k: usize| tops[at_row[k]] - window <= 0.5;
+                    if live.iter().any(|&k| unfinished(k) && at_head(k)) {
+                        for &k in &live {
+                            if at_head(k) {
+                                to[k] = (from[k] + 1).min(offsets[k].len() - 1);
+                            }
+                        }
+                    } else {
+                        let line_at = |k: usize| tops[at_row[k]] + offsets[k][from[k]];
+                        let next = live.iter().copied().filter(|&k| unfinished(k));
+                        if let Some(k) = next.min_by(|&a, &b| line_at(a).total_cmp(&line_at(b))) {
+                            to[k] += 1;
+                        }
                     }
-                    done = all_placed(&to);
+                    done = all_placed(&live, waiting, &to);
+                }
+                // 置く字も帯の残りも無ければ、下の枠と余白が入らなくても終える。
+                if !done
+                    && cut_at.is_none()
+                    && waiting == cells.len()
+                    && live.iter().all(|&k| to[k] + 1 == offsets[k].len())
+                    && total - window <= 0.5
+                    && spanning
+                {
+                    done = true;
                 }
                 if done {
-                    for (k, end) in to.iter_mut().enumerate() {
-                        *end = offsets[k].len() - 1;
+                    while waiting < cells.len() {
+                        live.push(waiting);
+                        lead_in[waiting] =
+                            (tops[at_row[waiting]] - window).max(0.0) + insets(cells[waiting]).2;
+                        waiting += 1;
+                    }
+                    for &k in &live {
+                        to[k] = offsets[k].len() - 1;
                     }
                 }
-                let h = if done {
-                    rest
-                } else {
-                    (0..cells.len())
-                        .map(|k| pad(k).0 + offsets[k][to[k]] - offsets[k][from[k]])
-                        .fold(0.0, f32::max)
+                let h = match cut_at {
+                    _ if done => rest,
+                    Some((_, end)) => end,
+                    None => {
+                        let mut h = live
+                            .iter()
+                            .filter(|&&k| {
+                                !spanning || to[k] > from[k] || tops[at_row[k]] - window <= 0.5
+                            })
+                            .map(|&k| lead_in[k] + offsets[k][to[k]] - offsets[k][from[k]])
+                            .fold(0.0, f32::max);
+                        // 始まっているセルに置く字が残っていなければ、伸びたセルと行の残りを
+                        // 入るだけ置く（次の行は、このページより後で始まる）。
+                        if spanning && live.iter().all(|&k| to[k] + 1 == offsets[k].len()) {
+                            h = h.max((total - window).min(avail - 0.5));
+                        }
+                        h
+                    }
                 };
                 // `collapse` の線は、分けない行と同じく整数の位置に置く。
                 let h = if collapse { h.ceil() } else { h };
                 if first {
                     fragment.item_start = paged.page.items.len();
-                    fragment.cut_before = continued;
+                    // 行の境の切れ目は、表の切れ目にしない。
+                    fragment.cut_before = continued && boundary.is_none();
                 }
-                fragment.rows.push(PlacedRow {
-                    top: r,
-                    bottom: last_needed,
-                    start,
-                    end: start + h,
-                });
-                for (k, &i) in cells.iter().enumerate() {
+                if spanning {
+                    let placed_rows = fragment.rows.len();
+                    for j in top_row..count {
+                        let from_top = tops[j] - window;
+                        if from_top >= h {
+                            break;
+                        }
+                        let a = snap(from_top).max(0.0);
+                        let b = snap(from_top + sizes[j]).min(h);
+                        if b > a {
+                            fragment.rows.push(PlacedRow {
+                                top: r + j,
+                                bottom: r + j,
+                                start: start + a,
+                                end: start + b,
+                            });
+                        }
+                    }
+                    // 欠片の終わりは、行の間のすき間に掛かっても、置いた長さの終わりにする。
+                    if let Some(row) = fragment.rows[placed_rows..].last_mut() {
+                        row.end = start + h;
+                    }
+                } else {
+                    fragment.rows.push(PlacedRow {
+                        top: r,
+                        bottom: last_needed,
+                        start,
+                        end: start + h,
+                    });
+                }
+                for &k in &live {
+                    let i = cells[k];
                     let pc = &placed[i];
                     let (w, inline) = (span_w(pc), col_pos[pc.col]);
-                    let cut = (continued, !done);
+                    // 欠片の中の、セルの箱の始めと終わり。切れ目の印はセルごとに持つ。
+                    let (area, cut) = if spanning {
+                        let top = tops[at_row[k]] - window;
+                        let mut end = tops[to_row[k]] + sizes[to_row[k]] - window;
+                        if done && to_row[k] + 1 == count {
+                            end = h;
+                        }
+                        if top >= h && to[k] == from[k] {
+                            continue;
+                        }
+                        let (a, b) = (snap(top).max(0.0), snap(end).min(h));
+                        let cut = (
+                            (drawn[k] || from[k] > 0) && top < 0.5,
+                            !done && (end > h + 0.5 || to[k] + 1 < offsets[k].len()),
+                        );
+                        ((inline, start + a, w, (b - a).max(0.0)), cut)
+                    } else {
+                        ((inline, start, w, h), (continued, !done))
+                    };
                     let hidden = !paints || paint.hidden_cell(i);
                     if !hidden {
-                        paint.cell_background(&mut paged.page, i, (inline, start, w, h), cut);
+                        paint.cell_background(&mut paged.page, i, area, cut);
                     }
+                    // 帯の位置より上に置くことはあっても下へは置かないので、行は箱の中に収まる。
+                    // 1.0 は丸めと切り上げの分。試験は字の箱で同じことを見る。
+                    debug_assert!(
+                        !spanning
+                            || to[k] == from[k]
+                            || lead_in[k] + offsets[k][to[k]] - offsets[k][from[k]]
+                                <= tops[to_row[k]] + sizes[to_row[k]] - window + 1.0,
+                        "a line leaves the box of its cell"
+                    );
                     let placed_from = paged.page.items.len();
                     place_lines(
                         &mut paged.page,
                         i,
                         &wrapped[i][from[k]..to[k]],
                         &cell_rows[k][from[k]..to[k]],
-                        start + pad(k).0,
+                        start + lead_in[k],
                         offsets[k][from[k]],
                     );
                     // 同じページにほかのセルの字も置くので、ページの字の範囲が本文の順に並ぶように、
                     // 残すセルのほかの欠片の字は、移した字として欠片ごとに控える。欠片の間の、字に
                     // ならない位置も引けるように、前の欠片の終わりから続ける。
-                    if (continued || !done) && k != kept {
+                    if (continued || !done) && !kept[k] {
                         if let Some((start, end)) =
                             text_range(&paged.page.items.opened()[placed_from..])
                         {
@@ -1810,15 +2052,46 @@ pub(super) fn emit_table(
                         }
                     }
                     if !hidden {
-                        paint.cell_border(&mut paged.page, i, (inline, start, w, h), cut);
+                        paint.cell_border(&mut paged.page, i, area, cut);
                     }
                 }
-                from = to;
                 if done {
                     flow.cursor = start + h;
                     break;
                 }
-                fragment.cut_after = true;
+                for &k in &live {
+                    from[k] = to[k];
+                    drawn[k] |= tops[at_row[k]] - window < h;
+                    if drawn[k] || from[k] > 0 {
+                        begun = begun.max(at_row[k] + 1);
+                    }
+                }
+                boundary = cut_at.map(|(j, _)| j);
+                // 次のページは、置いていない行のうちいちばん前の行から始める。
+                window = match boundary {
+                    Some(j) => tops[j],
+                    None => live
+                        .iter()
+                        .filter(|&&k| from[k] + 1 < offsets[k].len())
+                        .map(|&k| {
+                            let (_, _, before, _) = insets(cells[k]);
+                            let line = &wrapped[cells[k]][from[k]];
+                            let at = tops[at_row[k]] + before + offsets[k][from[k]];
+                            at - head_room(line, cell_rows[k][from[k]].step, vertical)
+                        })
+                        .fold(window + h, f32::min)
+                        .max(window),
+                };
+                if spanning {
+                    live.retain(|&k| {
+                        from[k] + 1 < offsets[k].len()
+                            || tops[to_row[k]] + sizes[to_row[k]] > window
+                    });
+                    while top_row + 1 < count && tops[top_row] + sizes[top_row] <= window {
+                        top_row += 1;
+                    }
+                }
+                fragment.cut_after = boundary.is_none();
                 flow.cursor = start + h;
                 paint.finish(&mut paged.page, &mut flow.cursor, &mut fragment, false);
                 continued = true;
@@ -2051,7 +2324,38 @@ struct RowAt {
 #[cfg(test)]
 thread_local!(pub(crate) static LINE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
-/// 欠片に置いた行。分けた行の組（`rowspan`）は、`top` から `bottom` までの行を 1 つに持つ。
+/// `cells`（始めの行、終わりの行、中身の長さ。始めの行の順）から、行が重ならず長さの和がいちばん
+/// 大きいセルを選ぶ。同じ長さなら後のセルを選ぶ。
+fn kept_cells(cells: &[(usize, usize, f32)]) -> Vec<bool> {
+    let rows = cells.iter().map(|c| c.1 + 1).max().unwrap_or(0);
+    let mut ending: Vec<Vec<usize>> = vec![Vec::new(); rows];
+    for (k, &(_, end, _)) in cells.iter().enumerate() {
+        ending[end].push(k);
+    }
+    // `best[j]`: `j` 行目より前に収まるセルの長さの和の最大と、その最後のセル。
+    let mut best: Vec<(f32, Option<usize>)> = vec![(0.0, None); rows + 1];
+    for (j, ending) in ending.iter().enumerate() {
+        let mut top = best[j];
+        for &k in ending {
+            let (start, _, len) = cells[k];
+            let sum = best[start].0 + len;
+            if sum >= top.0 {
+                top = (sum, Some(k));
+            }
+        }
+        best[j + 1] = top;
+    }
+    let mut kept = vec![false; cells.len()];
+    let mut at = rows;
+    while let Some(k) = best[at].1 {
+        kept[k] = true;
+        at = cells[k].0;
+    }
+    kept
+}
+
+/// 欠片に置いた行。分けた伸びた組は行ごとに置き、次の行にセルの無い行を分けた時は、覆われた行も
+/// 合わせて `top` から `bottom` までを 1 つに持つ。
 #[derive(Clone, Copy)]
 pub(super) struct PlacedRow {
     pub(super) top: usize,

@@ -2321,7 +2321,12 @@ fn a_position_in_a_split_row_opens_the_page_that_shows_it() {
             let cells: String = (0..columns)
                 .map(|c| format!("<td>{}</td>", long_text(&format!("{c}列"))))
                 .collect();
-            let body = format!("<table><tr>{cells}</tr></table><p>後の段落</p>");
+            let table = match columns {
+                // 1 列目のセルが次の行まで伸びる組。
+                3 => spanning_table(&long_text("左"), &long_text("上"), &long_text("下")),
+                _ => format!("<table><tr>{cells}</tr></table>"),
+            };
+            let body = format!("{table}<p>後の段落</p>");
             let book = BookParts {
                 chapters: vec![ChapterPart {
                     href: "c.xhtml".to_string(),
@@ -2590,6 +2595,16 @@ fn one_chapter(css: &str, body: &str, vertical: bool) -> crate::Book {
 /// 全部の字の位置が、その字のあるページを引き、しおりがそのページに戻る。どのページにも字の範囲が
 /// 付く。
 fn positions_lead_to_their_pages(css: &str, body: &str, vertical: bool) {
+    for (index, page) in positions_lead_back_to_pages(css, body, vertical)
+        .iter()
+        .enumerate()
+    {
+        assert!(page.char_start < page.char_end, "{index}: {body}");
+    }
+}
+
+/// 全部の字の位置が、その字のあるページを引き、しおりがそのページに戻る。
+fn positions_lead_back_to_pages(css: &str, body: &str, vertical: bool) -> Vec<crate::Page> {
     use crate::cache::PaginationCache;
     let book = one_chapter(css, body, vertical);
     let mut session = Engine::new().session(book).unwrap();
@@ -2597,7 +2612,6 @@ fn positions_lead_to_their_pages(css: &str, body: &str, vertical: bool) {
     let pagination = layout.pagination();
     assert!(layout.pages.len() > 3, "{body}");
     for (index, page) in layout.pages.iter().enumerate() {
-        assert!(page.char_start < page.char_end, "{index}: {body}");
         for item in &page.items {
             let DisplayItem::Glyph(g) = item else {
                 continue;
@@ -2610,6 +2624,7 @@ fn positions_lead_to_their_pages(css: &str, body: &str, vertical: bool) {
     let cache = PaginationCache::from_pagination(&pagination).unwrap();
     let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
     resume_positions_lead_back(&layout.pages, &pagination, &restored, body);
+    layout.pages.to_vec()
 }
 
 #[test]
@@ -2765,4 +2780,642 @@ fn a_chapter_past_the_limit_of_nodes_is_told() {
             crate::Limit::DisplayItems
         )]
     );
+}
+
+/// `rowspan` で次の行まで伸びる組。`long` は左の伸びたセル、`right` は右の 2 行。
+fn spanning_table(left: &str, top: &str, bottom: &str) -> String {
+    format!(
+        "<table><tr><td rowspan=\"2\" class=\"s\">{left}</td><td>{top}</td></tr>\
+         <tr><td>{bottom}</td></tr></table>"
+    )
+}
+
+#[test]
+fn a_spanning_group_taller_than_a_page_is_split() {
+    let long = long_text("左");
+    let (top, bottom) = (long_text("上"), long_text("下"));
+    let short = "短い文。";
+    for (left, top, bottom) in [
+        (long.as_str(), top.as_str(), bottom.as_str()),
+        (long.as_str(), short, short),
+        (short, top.as_str(), bottom.as_str()),
+    ] {
+        let body = spanning_table(left, top, bottom);
+        let expected = left.chars().count() + top.chars().count() + bottom.chars().count();
+        for vertical in [false, true] {
+            for css in [
+                "td { border: 1px solid }",
+                "table { border-collapse: collapse } td { border: 1px solid }",
+            ] {
+                let out = pages(css, &body, vertical, 400.0);
+                assert!(out.len() > 2);
+                let glyphs = glyphs_of(&out);
+                let seen = glyphs.iter().map(Vec::len).sum::<usize>();
+                assert_eq!(seen, expected, "{vertical} {css}");
+                for &(c, x, y) in glyphs.iter().flatten() {
+                    assert!(
+                        (0..600).contains(&x) && (0..400).contains(&y),
+                        "{c} {x} {y}"
+                    );
+                }
+                for page in &glyphs {
+                    let places: std::collections::HashSet<_> =
+                        page.iter().map(|g| (g.1, g.2)).collect();
+                    assert_eq!(places.len(), page.len(), "{vertical} {css}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_background_of_a_spanning_cell_runs_over_every_piece() {
+    let body = spanning_table("短い文。", &long_text("上"), &long_text("下"));
+    for vertical in [false, true] {
+        let out = pages(
+            "td { border: 1px solid } .s { background: #ff0000 }",
+            &body,
+            vertical,
+            400.0,
+        );
+        assert!(out.len() > 2);
+        for page in &out {
+            assert!(
+                !rects(page, [255, 0, 0, 255]).is_empty(),
+                "{vertical}: 続きのページに背景が無い"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_spanning_group_that_fits_an_empty_page_is_not_split() {
+    let filler: String = (0..9).map(|i| format!("<p>{i}段落。</p>")).collect();
+    let body = format!(
+        "{filler}{}",
+        spanning_table("左の文。", "上の文。上の文。", "下の文。下の文。")
+    );
+    let out = pages(
+        "td { border: 1px solid; height: 90px }",
+        &body,
+        false,
+        400.0,
+    );
+    let table: Vec<usize> = glyphs_of(&out)
+        .iter()
+        .enumerate()
+        .filter(|(_, page)| page.iter().any(|g| "左上下".contains(g.0)))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(table.len(), 1, "{table:?}");
+}
+
+/// 伸びたセルが長い形、短い形、次々に伸びる形（鎖）。
+fn spanning_shapes() -> Vec<String> {
+    let (long, top, bottom) = (long_text("左"), long_text("上"), long_text("下"));
+    let chain = format!(
+        "<table><tr><td rowspan=\"2\">{}</td><td>短い。</td></tr>\
+         <tr><td rowspan=\"2\">{}</td></tr>\
+         <tr><td rowspan=\"2\">{}</td></tr>\
+         <tr><td>短い。</td></tr></table>",
+        long_text("甲"),
+        long_text("乙"),
+        long_text("丙"),
+    );
+    vec![
+        spanning_table(&long, "短い。", "短い。"),
+        spanning_table("短い。", &top, &bottom),
+        spanning_table(&long, &top, "短い。"),
+        spanning_table(&long, "短い。", &bottom),
+        chain,
+        format!(
+            "<table><thead><tr><th>見出し</th><th>見出し</th></tr></thead>\
+             <tbody><tr><td rowspan=\"2\">{long}</td><td>{top}</td></tr>\
+             <tr><td>{bottom}</td></tr></tbody></table>"
+        ),
+    ]
+}
+
+#[test]
+fn positions_in_a_spanning_group_lead_to_their_pages() {
+    for body in spanning_shapes() {
+        for vertical in [false, true] {
+            positions_lead_back_to_pages("td { border: 1px solid }", &body, vertical);
+        }
+    }
+}
+
+#[test]
+fn every_piece_of_a_spanning_group_stays_on_the_page() {
+    for body in spanning_shapes() {
+        let expected: usize = body
+            .split('<')
+            .map(|part| part.rsplit('>').next().unwrap_or("").chars().count())
+            .sum();
+        for vertical in [false, true] {
+            for css in [
+                "td, th { border: 1px solid }",
+                "table { border-collapse: collapse } td, th { border: 1px solid }",
+                "table { border-spacing: 8px } td, th { padding: 12px }",
+            ] {
+                let out = pages(css, &body, vertical, 400.0);
+                let glyphs = glyphs_of(&out);
+                let seen = glyphs.iter().map(Vec::len).sum::<usize>();
+                assert_eq!(seen, expected, "{vertical} {css} {body}");
+                for &(c, x, y) in glyphs.iter().flatten() {
+                    assert!(
+                        (0..600).contains(&x) && (0..400).contains(&y),
+                        "{c} {x} {y} {vertical} {css}"
+                    );
+                }
+                for page in &glyphs {
+                    let places: std::collections::HashSet<_> =
+                        page.iter().map(|g| (g.1, g.2)).collect();
+                    assert_eq!(places.len(), page.len(), "{vertical} {css} {body}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_chained_by_row_spans_move_to_the_next_page_together() {
+    // 2 行目で始まるセルが 3 行目まで伸びる。3 行目の前ではページを改められないので、組の全部を
+    // 次のページへ送る。
+    let filler: String = (0..11).map(|i| format!("<p>{i}段落。</p>")).collect();
+    let body = format!(
+        "{filler}<table><tr><td rowspan=\"2\">甲</td><td>乙</td></tr>\
+         <tr><td rowspan=\"2\">丙</td></tr><tr><td>丁</td></tr></table>"
+    );
+    for height in [380.0, 400.0, 420.0, 440.0] {
+        let out = pages(
+            "td { border: 1px solid; height: 60px }",
+            &body,
+            false,
+            height,
+        );
+        let glyphs = glyphs_of(&out);
+        let table: Vec<usize> = glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.iter().any(|g| "甲乙丙丁".contains(g.0)))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(table.len(), 1, "{height}: {table:?}");
+        for &(c, _, y) in glyphs.iter().flatten() {
+            assert!((0..height as i32).contains(&y), "{height} {c} {y}");
+        }
+    }
+}
+
+#[test]
+fn a_split_spanning_group_breaks_between_its_rows_as_rows_do() {
+    let text = |prefix: &str, count: usize| -> String {
+        (0..count)
+            .map(|i| format!("{prefix}{i}番目の文を読む。"))
+            .collect()
+    };
+    let (top, bottom) = (text("上", 14), text("下", 14));
+    let spanning = spanning_table("短い。", &top, &bottom);
+    let plain = format!(
+        "<table><tr><td>短い。</td><td>{top}</td></tr><tr><td></td><td>{bottom}</td></tr></table>"
+    );
+    for css in [
+        "td { border: 1px solid }",
+        "table { border-collapse: collapse } td { border: 1px solid }",
+    ] {
+        // 左の列は、分けた組では上から、分けない行では中央に置くので、右の列だけ比べる。
+        let right = |body: &str| -> Vec<Vec<(char, i32, i32)>> {
+            // 下の行が 1 行も入らない高さの紙にする。
+            let mut pages = glyphs_of(&pages(css, body, false, 340.0));
+            pages.iter_mut().for_each(|page| page.retain(|g| g.1 > 90));
+            pages
+        };
+        let (spanning, plain) = (right(&spanning), right(&plain));
+        assert_eq!(spanning.len(), 2, "{css}");
+        // `collapse` は行の高さを整数に切り上げるので、中央に置く普通の行と 1px までずれる。
+        let same = |a: &[(char, i32, i32)], b: &[(char, i32, i32)]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2.abs_diff(b.2) <= 1)
+        };
+        for (spanning, plain) in spanning.iter().zip(&plain) {
+            assert!(same(spanning, plain), "{css}");
+        }
+        assert_eq!(plain.len(), 2, "{css}");
+    }
+}
+
+#[test]
+fn the_border_of_a_split_spanning_cell_is_open_at_the_cuts() {
+    let body = spanning_table("短い。", &long_text("上"), &long_text("下"));
+    for vertical in [false, true] {
+        let out = pages(".s { border: 1px solid #00ff00 }", &body, vertical, 400.0);
+        assert!(out.len() > 2);
+        for (index, page) in out.iter().enumerate() {
+            let edges = rects(page, [0, 255, 0, 255]).len();
+            let ends = usize::from(index == 0) + usize::from(index + 1 == out.len());
+            assert_eq!(edges, 2 + ends, "{vertical} {index}");
+        }
+    }
+}
+
+/// ページの字（字の大きさの四角。半角の字は送りの幅）と画像が紙の中にあり、互いに重ならない。
+/// 0.5px は、座標の丸めの分。
+fn assert_glyph_boxes_apart(out: &[Page], size: (f32, f32), context: &str) {
+    assert_apart(out, size, None, context);
+}
+
+/// 字がすべて出ている。章の組版が失敗すると空のページが返り、重なりやページの数だけの
+/// 確認は通ってしまう。
+fn assert_letters(out: &[Page], expected: &[(char, usize)], context: &str) {
+    for &(ch, count) in expected {
+        let seen = out
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter(|item| matches!(item, DisplayItem::Glyph(g) if g.ch == ch))
+            .count();
+        assert_eq!(seen, count, "{ch} {context}");
+    }
+}
+
+/// `assert_glyph_boxes_apart` と同じ。`tight` の字どうしの重なりは見ない。
+fn assert_apart(out: &[Page], (width, height): (f32, f32), tight: Option<char>, context: &str) {
+    for (index, page) in out.iter().enumerate() {
+        // 名前、中心、半分の幅と高さ。
+        let boxes: Vec<(char, f32, f32, f32, f32)> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some((
+                    g.ch,
+                    g.x + g.cell_w / 2.0,
+                    g.y + g.cell_h / 2.0,
+                    g.cell_w.min(g.font_size) / 2.0,
+                    g.cell_h.min(g.font_size) / 2.0,
+                )),
+                DisplayItem::Image(image) => {
+                    let r = image.rect;
+                    let (w, h) = (r.width / 2.0, r.height / 2.0);
+                    Some(('画', r.x + w, r.y + h, w, h))
+                }
+                _ => None,
+            })
+            .collect();
+        for (n, &(c, x, y, w, h)) in boxes.iter().enumerate() {
+            assert!(
+                x - w >= -0.5 && y - h >= -0.5 && x + w <= width + 0.5 && y + h <= height + 0.5,
+                "紙の外: {c} {x} {y} ページ {index} {context}"
+            );
+            for &(d, a, b, e, f) in &boxes[n + 1..] {
+                assert!(
+                    (x - a).abs() >= w + e - 0.5
+                        || (y - b).abs() >= h + f - 0.5
+                        || (tight == Some(c) && c == d),
+                    "重なり: {c} ({x}, {y}) と {d} ({a}, {b}) ページ {index} {context}"
+                );
+            }
+        }
+    }
+}
+
+/// 字の大きさ、余白、画像、枠の重ね方、行の間のすき間、`rowspan`、空の行を、種を決めた乱数で
+/// 変えた表を分ける。字の欠けと重なりに加えて、ページの数と、字の位置が引くページの順を見る。
+#[test]
+fn split_tables_of_many_shapes_lose_and_overlap_nothing() {
+    let mut seed = 7u64;
+    let mut rand = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for case in 0..300 {
+        let (rows, cols) = (2 + rand(4) as usize, 2 + rand(2) as usize);
+        let mut left = vec![0usize; cols];
+        let mut body = String::from("<table>");
+        let mut expected = 0;
+        for r in 0..rows {
+            body.push_str("<tr>");
+            // 中身も余白も無い行。
+            let bare = rand(8) == 0;
+            for l in left.iter_mut() {
+                if *l > 0 {
+                    *l -= 1;
+                    continue;
+                }
+                let span = if rand(3) == 0 {
+                    2 + rand(2) as usize
+                } else {
+                    1
+                };
+                let span = span.min(rows - r);
+                let len = match rand(4) {
+                    _ if bare => 0,
+                    0 => 0,
+                    1 => 3,
+                    2 => 10 + rand(60),
+                    _ => 40 + rand(300),
+                } as usize;
+                expected += len;
+                let mut content = "あ".repeat(len);
+                if rand(8) == 0 && !bare {
+                    content.push_str("<img src=\"p.png\" style=\"width: 50px; height: 50px\"/>");
+                }
+                // 表の行の送りは本の字の大きさで決まるので、送りに収まる大きさにする。
+                let size = [11, 14, 17][rand(3) as usize];
+                let pad = [1, 7, 16][rand(3) as usize] * u32::from(!bare);
+                body.push_str(&format!(
+                    "<td rowspan=\"{span}\" style=\"font-size: {size}px; padding: {pad}px\">\
+                     {content}</td>"
+                ));
+                *l = span - 1;
+            }
+            body.push_str("</tr>");
+        }
+        body.push_str("</table>");
+        let css = [
+            "td { border: 1px solid }",
+            "table { border-collapse: collapse } td { border: 1px solid }",
+            "table { border-spacing: 8px } td { border: 3px solid }",
+            "table { border-spacing: 60px } td { border: 1px solid }",
+        ][rand(4) as usize];
+        let vertical = rand(2) == 0;
+        let height = 260.0 + rand(240) as f32;
+        let mut parts = BookParts {
+            chapters: vec![ChapterPart {
+                href: "c.xhtml".to_string(),
+                xhtml: format!("<html><body>{body}</body></html>").into(),
+                linear: true,
+                ..Default::default()
+            }],
+            css: css.to_string(),
+            vertical,
+            ..Default::default()
+        };
+        parts.images.insert("p.png".to_string(), white_png().into());
+        let settings = LayoutSettings {
+            page_height: height,
+            ..small_settings()
+        };
+        let mut session = Engine::new().session(parts.into_book()).unwrap();
+        let layout = session.layout(&settings).unwrap();
+        let pagination = layout.pagination();
+        let context = format!("{case} 縦 {vertical} 高さ {height} {css} {body}");
+        let out = &layout.pages;
+        assert!(out.len() < 100, "{} ページ {context}", out.len());
+        let mut start = out[0].char_start;
+        for (index, page) in out.iter().enumerate() {
+            assert!(start <= page.char_start, "ページの順: {index} {context}");
+            assert!(page.char_start <= page.char_end, "{index} {context}");
+            start = page.char_start;
+            for item in &page.items {
+                if let DisplayItem::Glyph(g) = item {
+                    let at =
+                        crate::BookPosition::new(0, crate::CharOffset::new(g.char_offset as usize));
+                    assert_eq!(
+                        pagination.page_for_position(at),
+                        Some(index),
+                        "{} {context}",
+                        g.char_offset
+                    );
+                }
+            }
+        }
+        let seen: usize = out
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter(|item| matches!(item, DisplayItem::Glyph(g) if g.ch == 'あ'))
+            .count();
+        assert_eq!(seen, expected, "{context}");
+        assert_glyph_boxes_apart(out, (600.0, height), &context);
+    }
+}
+
+/// 伸びたセルの行の途中に行の境が来ても、次のページで字が下のセルに掛からない。
+#[test]
+fn a_cell_that_runs_over_a_row_boundary_stays_inside_its_box() {
+    let text = |ch: char, count: usize| ch.to_string().repeat(count);
+    for height in (300..420).step_by(9) {
+        for count in (30..170).step_by(8) {
+            let body = format!(
+                "<table><tr><td rowspan=\"2\">{}</td><td style=\"font-size: 27px\">{}</td></tr>\
+                 <tr><td rowspan=\"2\">{}</td></tr><tr><td>{}</td></tr></table>",
+                text('甲', 700),
+                text('乙', count),
+                text('丙', 90),
+                text('丁', 60),
+            );
+            let settings = LayoutSettings {
+                page_height: height as f32,
+                ..small_settings()
+            };
+            let book = one_chapter("td { border: 1px solid; padding: 3px }", &body, false);
+            let mut session = Engine::new().session(book).unwrap();
+            let out = session.layout(&settings).unwrap().pages;
+            // 上の行の大きい字は、表の行の送りより大きいので、その字どうしは重なる。
+            let context = format!("{height} {count}");
+            let letters = [('甲', 700), ('乙', count), ('丙', 90), ('丁', 60)];
+            assert_letters(&out, &letters, &context);
+            assert_apart(&out, (600.0, height as f32), Some('乙'), &context);
+        }
+    }
+}
+
+/// 字の無い所が紙より長い組でも、ページを足し続けない。
+#[test]
+fn a_spanning_group_with_room_longer_than_a_page_ends() {
+    let long = long_text("長");
+    for (css, body) in [
+        (
+            "table { border-bottom: 900px solid }",
+            spanning_table("短い。", &long, ""),
+        ),
+        (
+            "table { border-bottom: 900px solid }",
+            spanning_table("短い。", &long, "短い。"),
+        ),
+        (
+            ".s { padding-bottom: 900px }",
+            spanning_table("短い。", &long, &long),
+        ),
+        (
+            ".top { padding-bottom: 900px }",
+            format!(
+                "<table><tr><td rowspan=\"2\">短い。</td><td class=\"top\">短い。</td></tr>\
+                 <tr><td>{long}</td></tr></table>"
+            ),
+        ),
+    ] {
+        // 縦組みで左の枠が行を積む向きになる指定と、横組みの下の枠を、向きに合わせて使う。
+        for vertical in [false, true] {
+            let css = match (vertical, css.starts_with("table")) {
+                (false, true) => "table { border-bottom: 900px solid }",
+                (true, true) => "table { border-left: 900px solid }",
+                _ => css,
+            };
+            let css = match vertical {
+                true => css.replace("padding-bottom", "padding-left"),
+                false => css.to_string(),
+            };
+            let out = pages(&css, &body, vertical, 400.0);
+            assert!(out.len() < 60, "{css} {vertical} {}", out.len());
+            for ch in ['長', '短'] {
+                assert_letters(&out, &[(ch, body.matches(ch).count())], &css);
+            }
+        }
+    }
+}
+
+/// 右から左の表、見出しと `tfoot` の中の組、入れ子の表のあるセル、段組みの中の表。
+#[test]
+fn spanning_groups_in_other_places_lose_nothing() {
+    let long = long_text("長");
+    let group = spanning_table(&long, "短い。", &long_text("下"));
+    let rows = group
+        .trim_start_matches("<table>")
+        .trim_end_matches("</table>");
+    let nested = spanning_table("<table><tr><td>中の表。</td></tr></table>", &long, "短い。");
+    for (css, body) in [
+        ("table { direction: rtl }", group.clone()),
+        (
+            "",
+            format!("<table><thead>{rows}</thead><tbody><tr><td>本体。</td></tr></tbody></table>"),
+        ),
+        (
+            "",
+            format!("<table><tbody><tr><td>本体。</td></tr></tbody><tfoot>{rows}</tfoot></table>"),
+        ),
+        ("", nested),
+        ("div { column-count: 2 }", format!("<div>{group}</div>")),
+    ] {
+        let expected = body
+            .split('<')
+            .map(|part| part.rsplit('>').next().unwrap_or("").chars().count())
+            .sum::<usize>();
+        for vertical in [false, true] {
+            let css = format!("td {{ border: 1px solid }} {css}");
+            let out = pages(&css, &body, vertical, 400.0);
+            let seen = glyphs_of(&out).iter().map(Vec::len).sum::<usize>();
+            assert_eq!(seen, expected, "{vertical} {css} {body}");
+            assert_glyph_boxes_apart(&out, (600.0, 400.0), &format!("{vertical} {css}"));
+        }
+    }
+}
+
+/// 固定レイアウトの本は、`rowspan` が次々に続く組も分けず、紙に収まる分を置く。
+#[test]
+fn a_chained_spanning_table_of_a_fixed_layout_book_is_not_split() {
+    use crate::book::FixedLayoutPage;
+    let long = long_text("固");
+    let filler = "<p>段落。</p>".repeat(5);
+    let body = format!(
+        "{filler}<table><tr><td rowspan=\"2\">甲</td><td>{long}</td></tr>\
+         <tr><td rowspan=\"2\">丙</td></tr><tr><td>丁</td></tr></table>"
+    );
+    let book = BookParts {
+        fixed_layout: true,
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>").into(),
+            linear: true,
+            ..Default::default()
+        }],
+        fixed_layout_pages: vec![FixedLayoutPage {
+            has_more_than_image: false,
+            reflowable: false,
+            stretched: Default::default(),
+            spine_index: 0,
+            chapter_index: Some(0),
+            href: "OEBPS/c.xhtml".to_string(),
+            idref: None,
+            linear: true,
+            width: Some(600),
+            height: Some(400),
+            image: None,
+            page_spread: None,
+            text_map: None,
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let page = Engine::new()
+        .session(book)
+        .unwrap()
+        .fixed_layout_single_page_typeset(0, crate::Size::new(600.0, 400.0), &small_settings())
+        .unwrap()
+        .page;
+    let glyphs = glyphs_of(std::slice::from_ref(&page));
+    assert!(glyphs[0].iter().any(|g| g.0 == '固'));
+    assert!(glyphs[0].iter().all(|g| (0..400).contains(&g.2)));
+}
+
+/// 見出しの行は、次の本体の行と合わせた組が空のページに収まらないときは、組に入れない。
+#[test]
+fn a_header_is_not_drawn_into_a_group_taller_than_a_page() {
+    let body = format!(
+        "<table><thead><tr><th>頭</th><th>頭</th></tr></thead><tbody>\
+         <tr><td rowspan=\"2\">{}</td><td>短。</td></tr><tr><td>短。</td></tr></tbody></table>",
+        long_text("長")
+    );
+    let out = pages("th { height: 120px }", &body, false, 400.0);
+    let glyphs = glyphs_of(&out);
+    let head = glyphs[0].iter().find(|g| g.0 == '頭').expect("見出し").2;
+    let first = glyphs[0].iter().find(|g| g.0 == '長').expect("本体").2;
+    // 見出しの行は指定の高さを保つので、本体はその下から始まる。
+    assert!(first - head > 60, "{head} {first}");
+}
+
+/// `collapse` の行の境の切れ目では、境をまたぐ伸びたセルの列に、横の線を引かない。
+#[test]
+fn a_collapsed_line_at_a_row_boundary_skips_the_spanning_cell() {
+    let text = |prefix: &str, count: usize| -> String {
+        (0..count)
+            .map(|i| format!("{prefix}{i}番目の文を読む。"))
+            .collect()
+    };
+    let body = spanning_table("短い。", &text("上", 14), &text("下", 14));
+    let css = "table { border-collapse: collapse } td { border: 2px solid #00ff00 }";
+    let out = pages(css, &body, false, 340.0);
+    assert_eq!(out.len(), 2);
+    for (page, bottom) in [(&out[0], true), (&out[1], false)] {
+        let lines: Vec<_> = rects(page, [0, 255, 0, 255])
+            .into_iter()
+            .filter(|r| r.2 > r.3)
+            .collect();
+        // 1 ページ目の一番下と、2 ページ目の一番上の線は、右の列だけに引く。
+        let edge = match bottom {
+            true => lines.iter().map(|r| r.1).fold(f32::MIN, f32::max),
+            false => lines.iter().map(|r| r.1).fold(f32::MAX, f32::min),
+        };
+        for line in lines.iter().filter(|r| (r.1 - edge).abs() < 1.0) {
+            assert!(line.0 > 60.0, "{bottom} {line:?}");
+        }
+    }
+}
+
+/// 行の間のすき間が紙より長く、空のページにも置ける長さが無い組でも、ページを足し続けない。
+#[test]
+fn a_spanning_group_with_gaps_longer_than_a_page_ends() {
+    let long = long_text("長");
+    for body in [
+        format!(
+            "<table><tr><td rowspan=\"2\"></td><td></td></tr>\
+             <tr><td rowspan=\"2\">{long}</td></tr><tr><td>{long}</td></tr></table>"
+        ),
+        "<table><tr><td rowspan=\"2\">短。</td><td></td></tr>\
+         <tr><td rowspan=\"2\"></td></tr><tr><td>短。</td></tr></table>"
+            .to_string(),
+    ] {
+        for vertical in [false, true] {
+            let spacing = if vertical { "900px 0" } else { "0 900px" };
+            let css = format!("table {{ border-spacing: {spacing} }} td {{ padding: 0 }}");
+            let out = pages(&css, &body, vertical, 400.0);
+            assert!(out.len() < 200, "{css} {body} {}", out.len());
+            for ch in ['長', '短'] {
+                assert_letters(&out, &[(ch, body.matches(ch).count())], &css);
+            }
+        }
+    }
 }
