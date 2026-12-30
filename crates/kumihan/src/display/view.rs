@@ -982,7 +982,15 @@ fn packed_next<'a>(
         let start = *cursor;
         // 次の字でない項目の手前までは、番号の続く字。
         let limit = packed.next_other(*from, cursor).min(to) - *from;
-        let mut len = 1;
+        // 掛かる字を選ばなければ、区切りの中はまとめて進む。
+        let whole = |number, segment, limit| match within {
+            None => packed.run_within(number, segment, limit),
+            Some(_) => 1,
+        };
+        let mut len = whole(number, last, limit);
+        if within.is_none() {
+            last = packed.segment_of(number + len - 1, cursor);
+        }
         while len < limit {
             let next = number + len;
             let in_next = packed.segment_of(next, cursor);
@@ -992,7 +1000,7 @@ fn packed_next<'a>(
                 break;
             }
             last = in_next;
-            len += 1;
+            len += whole(next, in_next, limit - len);
         }
         *from += len;
         return Some(Item::Glyphs(GlyphRun {

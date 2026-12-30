@@ -6,7 +6,7 @@
 use super::super::{DisplayEffects, GlyphPlacement, ImagePlacement, RectView, CONTINUES_CLUSTER};
 use super::{
     Packed, Segment, CONTINUES_SHIFT, EXTENT_ELSEWHERE, EXTENT_SHIFT, LEN_SHIFT, LONG_LEN,
-    PAIR_SHIFT, SAME_RUN, VERTICAL,
+    PAIR_SHIFT, SAME_RUN, SECOND_PAIR, VERTICAL,
 };
 use crate::display::Rect;
 use std::sync::Arc;
@@ -107,9 +107,37 @@ impl Packed {
     /// 字の番号 `number` のある区切り。印も動かす。
     #[inline]
     pub(in crate::display) fn segment_of(&self, number: u32, cursor: &mut Cursor) -> usize {
+        // 続けて読む字はたいてい印の区切りにあるので、探す前に確かめる。
+        let at = cursor.segment as usize;
+        if let Some([here, next, ..]) = self.segments.get(at..) {
+            if here.first <= number && number < next.first {
+                return at;
+            }
+        }
         let after = seek_in(&self.segments, cursor.segment + 1, |s| s.first <= number);
         cursor.segment = after - 1;
         cursor.segment as usize
+    }
+
+    /// 区切り `segment` の字 `number` から、そのまま同じ並びにできる字の数（`limit` まで、
+    /// 1 以上）。区切りの中では組が同じか、2 組が同じ並びにできれば続く。区切りの終わりで
+    /// 止まるので、次の区切りへ続くかは [`Self::same_run`] で見る。
+    pub(in crate::display) fn run_within(&self, number: u32, segment: usize, limit: u32) -> u32 {
+        let end = self
+            .segments
+            .get(segment + 1)
+            .map_or(self.glyphs.len() as u32, |next| next.first);
+        let most = limit.min(end - number);
+        let flags = self.segments[segment].flags;
+        if flags & SECOND_PAIR == 0 || flags & SAME_RUN != 0 {
+            return most;
+        }
+        let pair = self.pair(number);
+        let rest = &self.glyphs[number as usize + 1..(number + most) as usize];
+        let same = rest
+            .iter()
+            .position(|g| (g.packed >> PAIR_SHIFT & 1) as usize != pair);
+        same.map_or(most, |at| at as u32 + 1)
     }
 
     fn pair(&self, number: u32) -> usize {
