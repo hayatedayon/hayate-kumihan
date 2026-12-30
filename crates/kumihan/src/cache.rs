@@ -662,6 +662,8 @@ impl PaginationCache {
     /// reading, with `space-around` where a book says nothing,
     /// when text that `::before` or `::after` adds to an empty `rb` became the base of
     /// that `rb`'s pair, and an `rb` with no text began to count as a base,
+    /// when a ruby whose base letters differ in size or `vertical-align` began to put its
+    /// reading and its emphasis marks outside the one that reaches farthest,
     /// when `text-indent` percentages began to follow the line length, `first` alone
     /// stopped hanging punctuation at the line end, and `text-underline-offset` and
     /// `-position` began to move underlines,

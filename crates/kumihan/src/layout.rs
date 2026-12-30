@@ -14868,9 +14868,9 @@ fn item_extent(
         Item::Ruby { base, rt, left, .. } => {
             base.iter().for_each(|g| letter(g, true, reach));
             // 読みと、読みの外に出る圏点は、置き方と同じ値から測る。
-            let size = base.first().map_or(0.0, |g| g.font_size);
-            let lift = if shifted { ruby_lift(base, *left) } else { 0.0 };
-            let side = ReadingSide::new(rt, *left, size, lift);
+            let edge = ruby_edge(base, *left, vertical, shifted);
+            let size = edge.size;
+            let side = ReadingSide::new(rt, *left, vertical, edge);
             let [over, under] = side.reach(base, shifted, mark_gap);
             if over > 0.0 || under > 0.0 {
                 let (low, high) = span(size, 0.0);
@@ -15546,15 +15546,53 @@ fn settle_ruby_hang(items: &mut [Item]) {
     }
 }
 
-/// 親の字の上げ下げのうち、読みの側へいちばん寄った字の分（`vertical-align`。上げる向きが正）。
-fn ruby_lift(base: &[Glyph], left: bool) -> f32 {
-    let shifts = base.iter().map(|g| g.baseline_shift() * g.font_size);
-    let lift = if left {
-        shifts.reduce(f32::min)
-    } else {
-        shifts.reduce(f32::max)
-    };
-    lift.unwrap_or(0.0)
+/// ルビの親の字の端。読みを付ける側へいちばん出た字の、大きさと上げ下げ。
+#[derive(Debug, Clone, Copy, Default)]
+struct RubyEdge {
+    size: f32,
+    /// その字の `vertical-align` の上げ下げ。上げる向きが正。
+    lift: f32,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`ruby_edge`] を呼んだ回数と、調べた親の字の数。
+    pub(crate) static RUBY_EDGE_WORK: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// 親の字の端を 1 回の走査で出す。横組みの字は下の端を、縦組みの字は中央をそろえて置くので、
+/// 上の側は大きい字ほど、縦組みは両側とも半分の幅だけ外へ出る。横組みの下の側は上げ下げだけで
+/// 決まり、大きさは並んだ字の中の大きい方を取る。`shifted` が偽なら上げ下げを数えない。
+/// 描かない字は、描く字が無いときだけ数える。
+fn ruby_edge(base: &[Glyph], left: bool, vertical: bool, shifted: bool) -> RubyEdge {
+    #[cfg(test)]
+    RUBY_EDGE_WORK.with(|c| c.set((c.get().0 + 1, c.get().1 + base.len())));
+    let sign = if left { -1.0 } else { 1.0 };
+    let mut found = None;
+    for g in base {
+        let size = g.font_size;
+        let lift = if shifted {
+            g.baseline_shift() * size
+        } else {
+            0.0
+        };
+        let from_origin = match (vertical, left) {
+            (true, _) => size / 2.0,
+            (false, false) => size,
+            (false, true) => 0.0,
+        };
+        let key = (
+            !g.marks.not_drawn(),
+            sign * lift + from_origin,
+            size,
+            sign * lift,
+        );
+        if found.is_none_or(|(best, _)| key > best) {
+            found = Some((key, RubyEdge { size, lift }));
+        }
+    }
+    found.map_or_else(RubyEdge::default, |(_, edge)| edge)
 }
 
 /// 読みの字の大きさ。字ごとに違えば、いちばん大きい字の大きさ。
@@ -15565,6 +15603,9 @@ fn reading_size(rt: &[Glyph]) -> f32 {
 /// 読みのある側。圏点は読みの外に置く。
 struct ReadingSide {
     left: bool,
+    vertical: bool,
+    /// 読みを置く元にする親の字の大きさ（[`RubyEdge::size`]）。
+    base_size: f32,
     /// 読みの字の大きさ（[`reading_size`]）。
     size: f32,
     /// 親の字の端から読みの外の端まで。読みが無ければ 0。
@@ -15573,22 +15614,24 @@ struct ReadingSide {
 }
 
 impl ReadingSide {
-    fn new(rt: &[Glyph], left: bool, base_size: f32, lift: f32) -> Self {
+    fn new(rt: &[Glyph], left: bool, vertical: bool, edge: RubyEdge) -> Self {
         let size = reading_size(rt);
         let depth = if rt.is_empty() {
             0.0
         } else {
-            size + decoration_gap(base_size)
+            size + decoration_gap(edge.size)
         };
         ReadingSide {
             left,
+            vertical,
+            base_size: edge.size,
             size,
             depth,
-            lift,
+            lift: edge.lift,
         }
     }
 
-    /// このルビの読みと圏点が、親の字の箱の端から出る量。順に、上（縦組みは右）と下（左）。
+    /// このルビの読みと圏点が、大きさ `base_size` の字の箱の端から出る量。順に、上（縦組みは右）と下（左）。
     /// 行の高さの見積もりが使う量で、置き方と同じ値から出す。
     /// `shifted` が偽なら、親の字の上げ下げを数えない。`mark_gap` は圏点の前に空ける幅。
     fn reach(&self, base: &[Glyph], shifted: bool, mark_gap: f32) -> [f32; 2] {
@@ -15606,15 +15649,15 @@ impl ReadingSide {
                 0.0
             };
             let mark = g.emphasis().map_or(0.0, |mark| {
-                // 上げ下げを数えないときは、読みの深さだけを越える。
+                // 上げ下げを数えないときは、読みの深さと、大きさの差だけを越える。
                 let clear = match self.clear(g) {
                     clear if shifted || clear == 0.0 => clear,
-                    _ => self.depth,
+                    _ => self.depth + self.inset(g, self.left),
                 };
                 clear + mark.font_size + mark_gap
             });
             let side = &mut reach[usize::from(under)];
-            *side = side.max(toward(shift, under) + mark);
+            *side = side.max(toward(shift, under) + mark - self.inset(g, under));
         }
         reach
     }
@@ -15625,7 +15668,16 @@ impl ReadingSide {
             return 0.0;
         }
         let beyond = self.lift - g.baseline_shift() * g.font_size;
-        self.depth + if self.left { -beyond } else { beyond }
+        self.depth + if self.left { -beyond } else { beyond } + self.inset(g, self.left)
+    }
+
+    /// 親の字 `g` の箱の端が、大きさ `base_size` の字の箱の端より内側にある長さ。
+    fn inset(&self, g: &Glyph, under: bool) -> f32 {
+        match (self.vertical, under) {
+            (true, _) => (self.base_size - g.font_size) / 2.0,
+            (false, false) => self.base_size - g.font_size,
+            (false, true) => 0.0,
+        }
     }
 }
 
@@ -16094,12 +16146,12 @@ fn place_column(
                 ..
             } => {
                 let span: f32 = base.iter().map(|g| g.advance).sum();
-                let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
                 let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
                 // 読みは、上げ下げした親の字の外側に付ける。
-                let lift = ruby_lift(base, *left);
-                let outside = ReadingSide::new(rt, *left, base_size, lift);
+                let edge = ruby_edge(base, *left, true, true);
+                let (base_size, lift) = (edge.size, edge.lift);
+                let outside = ReadingSide::new(rt, *left, true, edge);
                 let rt_size = outside.size;
                 let (start, gap) = ruby_base_start(base, y, (pad_before, pad_after), align[0]);
                 let mut drawn = base
@@ -16481,9 +16533,11 @@ fn item_top(item: &Item) -> f32 {
         Item::Glyph(g) => glyph_top(g),
         Item::Sideways(glyphs, _) => glyphs.iter().map(glyph_top).fold(0.0, f32::max),
         Item::Ruby { base, rt, left, .. } => {
-            let base_size = base.first().map_or(0.0, |g| g.font_size);
-            let side = ReadingSide::new(rt, *left, base_size, ruby_lift(base, *left));
-            base_size + side.reach(base, true, 1.0)[0].max(0.0)
+            let edge = ruby_edge(base, *left, false, true);
+            let side = ReadingSide::new(rt, *left, false, edge);
+            let reading = edge.size + side.reach(base, true, 1.0)[0].max(0.0);
+            // 読みが下にあると、端の字より上へ出る親の字がある。
+            base.iter().map(glyph_top).fold(reading, f32::max)
         }
         Item::Math { .. } | Item::InlineImage { .. } => 0.0,
         _ => item_font(item),
@@ -16626,12 +16680,12 @@ fn place_row(
                 ..
             } => {
                 let span: f32 = base.iter().map(|g| g.advance).sum();
-                let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
                 let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
+                let edge = ruby_edge(base, *left, false, true);
+                let (base_size, lift) = (edge.size, edge.lift);
                 let gy = y_top + pitch - base_size - under;
-                let lift = ruby_lift(base, *left);
-                let outside = ReadingSide::new(rt, *left, base_size, lift);
+                let outside = ReadingSide::new(rt, *left, false, edge);
                 let rt_size = outside.size;
                 let (start, gap) = ruby_base_start(base, x, (pad_before, pad_after), align[0]);
                 let mut drawn = base
@@ -23041,6 +23095,31 @@ mod flow_advance_tests {
             assert_eq!(laid.outcome.cut, None, "cancelled at check {at}");
         }
     }
+
+    /// 長いルビを行に分けて置くとき、親の字の端を調べる手間は親の字の数に比例する。
+    #[test]
+    fn the_edge_of_a_long_ruby_is_read_once_a_line() {
+        for vertical in [false, true] {
+            for count in [500, 4_000] {
+                let pairs = "字<rt>あ</rt>".repeat(count);
+                let group = format!("{}<rt>{}</rt>", "字".repeat(count), "あ".repeat(count));
+                for ruby in [pairs, group] {
+                    let body = format!("<p><ruby>{ruby}</ruby></p>");
+                    let mode = if vertical {
+                        "html{writing-mode:vertical-rl}"
+                    } else {
+                        ""
+                    };
+                    RUBY_EDGE_WORK.set((0, 0));
+                    lay(&body, mode, false, usize::MAX);
+                    let (calls, letters) = RUBY_EDGE_WORK.get();
+                    // 1 行は親の字 10 字。
+                    assert!(calls <= count, "{vertical} {count}: {calls}");
+                    assert!(letters <= count * 6, "{vertical} {count}: {letters}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -25125,14 +25204,106 @@ mod glyph_tests {
             (false, 3.0, [15.0 + gap, 0.0]),
             (true, -3.0, [0.0, 15.0 + gap]),
         ] {
-            let side = ReadingSide::new(&rt, left, 21.0, lift);
+            let side = ReadingSide::new(&rt, left, false, RubyEdge { size: 21.0, lift });
             assert_eq!(side.size, 12.0);
             assert_eq!(side.reach(&base, true, 1.0), expected, "{left} {lift}");
         }
         assert_eq!(
-            ReadingSide::new(&[], false, 21.0, 0.0).reach(&base, true, 1.0),
+            ReadingSide::new(
+                &[],
+                false,
+                false,
+                RubyEdge {
+                    size: 21.0,
+                    lift: 0.0
+                }
+            )
+            .reach(&base, true, 1.0),
             [0.0, 0.0]
         );
+    }
+
+    /// 上げ下げを数えない見積もりでも、小さい字の圏点は、大きい字に付けた読みの外まで届く。
+    /// 読みが下にあるときの上の端は、端の字でなく、いちばん上へ出た親の字で決まる。
+    #[test]
+    fn marks_and_tops_count_every_size_in_a_ruby_base() {
+        let sized = |ch: char, size: f32, deco: GlyphDeco| {
+            let mut g = glyph(ch, size, false);
+            g.font_size = size;
+            g.deco = Some(Arc::new(deco));
+            g
+        };
+        let mark = || Some(Box::new(glyph('・', 10.0, false)));
+        let marked = |under| GlyphDeco {
+            emphasis: mark(),
+            emphasis_under: under,
+            ..GlyphDeco::default()
+        };
+        let rt = [sized('よ', 10.0, GlyphDeco::default())];
+        let mark_size = marked(false).emphasis.map_or(0.0, |m| m.font_size);
+        for vertical in [false, true] {
+            let base = [
+                sized('大', 40.0, GlyphDeco::default()),
+                sized('小', 20.0, marked(false)),
+            ];
+            for shifted in [false, true] {
+                let edge = ruby_edge(&base, false, vertical, shifted);
+                let side = ReadingSide::new(&rt, false, vertical, edge);
+                let reach = side.reach(&base, shifted, 1.0);
+                // 読みの外の端から、空きと圏点の分だけ出る。
+                assert_eq!(reach, [side.depth + 1.0 + mark_size, 0.0], "{vertical}");
+            }
+        }
+
+        let lowered = GlyphDeco {
+            baseline_shift: -1.0,
+            ..GlyphDeco::default()
+        };
+        let base = [sized('大', 40.0, marked(true)), sized('小', 20.0, lowered)];
+        let ruby = Item::Ruby {
+            base: base.to_vec().into(),
+            rt: rt.to_vec().into(),
+            left: true,
+            overhang: false,
+            align: [RubyAlign::SpaceAround; 2],
+            hang: [0.0; 2],
+        };
+        assert!(item_top(&ruby) >= 40.0, "{}", item_top(&ruby));
+    }
+
+    /// 端の字は、読みの側へいちばん出た字。上げ下げと大きさの両方で決まる。
+    #[test]
+    fn the_edge_of_a_ruby_base_is_its_outermost_letter() {
+        let letter = |size: f32, shift: f32| {
+            let mut g = glyph('字', size, false);
+            g.font_size = size;
+            g.deco = Some(Arc::new(GlyphDeco {
+                baseline_shift: shift,
+                ..GlyphDeco::default()
+            }));
+            g
+        };
+        let edge = |base: &[Glyph], left, vertical| {
+            let found = ruby_edge(base, left, vertical, true);
+            (found.size, found.lift)
+        };
+        let sizes = [letter(20.0, 0.0), letter(40.0, 0.0), letter(20.0, 0.0)];
+        for (left, vertical) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(edge(&sizes, left, vertical), (40.0, 0.0));
+        }
+        // 上げた小さい字（上の端は 50）が、大きい字（40）より外へ出る。
+        let raised = [letter(40.0, 0.0), letter(20.0, 1.5)];
+        assert_eq!(edge(&raised, false, false), (20.0, 30.0));
+        assert_eq!(edge(&raised, true, false), (40.0, 0.0));
+        // 縦組みは半分の幅で比べる（右の端は 10+30=40 と 20）。
+        assert_eq!(edge(&raised, false, true), (20.0, 30.0));
+        assert_eq!(edge(&raised, true, true), (40.0, 0.0));
+        // 大きさがそろっていれば、上げ下げのいちばん大きい字になる。
+        let shifts = [letter(20.0, 0.0), letter(20.0, 0.25), letter(20.0, -0.25)];
+        assert_eq!(edge(&shifts, false, false), (20.0, 5.0));
+        assert_eq!(edge(&shifts, true, false), (20.0, -5.0));
+        assert_eq!(ruby_edge(&shifts, false, false, false).lift, 0.0);
+        assert_eq!(edge(&[], false, false), (0.0, 0.0));
     }
 
     /// 組ごとに置くルビは、足せる項目の数を超えず、超える分の組は最後の項目にまとめる。
