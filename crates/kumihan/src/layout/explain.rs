@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use crate::css::explain::{rule_texts, Cancel, Part, Slot};
+use crate::book::prepare::locate_in_chapter_css;
+use crate::css::explain::{rule_texts, Cancel, Candidate, Part, Slot};
 use crate::css::{ComputedStyle, ResolveContext, StyleSheet};
 use crate::explain::{ElementStep, Folded};
 use crate::html::{Block, ElemId, ElemRef, ElemTable, Inline};
@@ -41,15 +42,20 @@ pub(crate) enum Traced {
     Found(Box<Folded>),
 }
 
-/// 章の組版が使うシート。
+/// 章の組版が使うシートの元。
 pub(crate) struct ChapterSheets<'a> {
+    pub href: &'a str,
+    pub xhtml: &'a str,
+    pub css_files: &'a [(String, String)],
+    /// `css_files` に無いシートの文を読む。
+    pub load: &'a dyn Fn(&str) -> Option<String>,
     pub book_css: &'a str,
     pub chapter_css: Option<&'a str>,
     pub layered: bool,
     pub user_css: Option<&'a str>,
 }
 
-/// 組版がこの章に使ったシートを読み直して、跡の宣言に規則の文を付ける。
+/// 組版がこの章に使ったシートを読み直して、跡の宣言に規則の文とシートの行を付ける。
 pub(crate) fn attach_texts(
     folded: &mut Folded,
     sheets: &ChapterSheets<'_>,
@@ -61,6 +67,7 @@ pub(crate) fn attach_texts(
         chapter_css,
         layered,
         user_css,
+        ..
     } = sheets;
     let main: Vec<Part<'_>> = match chapter_css {
         Some(own) if layered && own != book_css => vec![Part::Book(book_css), Part::Book(own)],
@@ -99,6 +106,110 @@ pub(crate) fn attach_texts(
                 .cloned();
         }
     }
+    locate(&mut candidates, sheets, &main);
+}
+
+/// 読み直して見つけた規則の、シートと行を求める。
+fn locate(candidates: &mut [&mut Candidate], sheets: &ChapterSheets<'_>, main: &[Part<'_>]) {
+    // 本全体の CSS の部分と、章の CSS の部分。
+    let book_part = main.iter().position(
+        |part| matches!(part, Part::Book(css) if std::ptr::eq(css.as_ptr(), sheets.book_css.as_ptr())),
+    );
+    let chapter_part = sheets
+        .chapter_css
+        .map(|_| main.len() - 1)
+        .filter(|&at| Some(at) != book_part);
+    let offsets = |wanted: Option<usize>| {
+        let mut offsets: Vec<usize> = candidates
+            .iter()
+            .filter(|candidate| candidate.slot == Slot::Main)
+            .filter_map(|candidate| candidate.text.as_ref())
+            .filter(|text| Some(text.part) == wanted)
+            .filter_map(|text| text.offset)
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets
+    };
+    let in_chapter = offsets(chapter_part);
+    let in_book = offsets(book_part);
+    let chapter_found = match sheets.chapter_css {
+        Some(joined) if !in_chapter.is_empty() => locate_in_chapter_css(
+            sheets.href,
+            sheets.xhtml,
+            sheets.css_files,
+            sheets.load,
+            joined,
+            &in_chapter,
+        ),
+        _ => vec![None; in_chapter.len()],
+    };
+    let book_found = locate_in_book_css(sheets.css_files, sheets.book_css, &in_book);
+    for candidate in candidates {
+        let Some(text) = &candidate.text else {
+            continue;
+        };
+        let Some(offset) = text.offset else {
+            continue;
+        };
+        let (offsets, found) = match candidate.slot {
+            // 利用者のシートは、名前が無く、行だけがある。
+            Slot::User => {
+                candidate.line = sheets.user_css.map(|css| line_at(css, offset));
+                continue;
+            }
+            Slot::Main if Some(text.part) == chapter_part => (&in_chapter, &chapter_found),
+            Slot::Main if Some(text.part) == book_part => (&in_book, &book_found),
+            _ => continue,
+        };
+        if let Some(Some((href, line))) = offsets
+            .binary_search(&offset)
+            .ok()
+            .and_then(|at| found.get(at))
+        {
+            candidate.href = Some(href.clone());
+            candidate.line = Some(*line);
+        }
+    }
+}
+
+/// 本全体の CSS の位置 `offsets` が、どのシートの何行目か。本全体の CSS が、`css_files` の初めの
+/// シートを順に改行でつないだ形でなければ、どの位置も答えない。
+fn locate_in_book_css(
+    css_files: &[(String, String)],
+    book_css: &str,
+    offsets: &[usize],
+) -> Vec<Option<(String, u32)>> {
+    let mut sheets = Vec::new();
+    let mut end = 0;
+    for (href, css) in css_files {
+        if offsets.is_empty() || end == book_css.len() {
+            break;
+        }
+        let rest = &book_css.as_bytes()[end..];
+        if !rest.starts_with(css.as_bytes()) || rest.get(css.len()) != Some(&b'\n') {
+            break;
+        }
+        sheets.push((end, href, css));
+        end += css.len() + 1;
+    }
+    if end != book_css.len() {
+        return vec![None; offsets.len()];
+    }
+    offsets
+        .iter()
+        .map(|&offset| {
+            let at = sheets.partition_point(|&(start, ..)| start <= offset);
+            let &(start, href, css) = sheets.get(at.checked_sub(1)?)?;
+            Some((href.clone(), line_at(css, offset - start)))
+        })
+        .collect()
+}
+
+fn line_at(text: &str, offset: usize) -> u32 {
+    let before = &text.as_bytes()[..offset.min(text.len())];
+    let breaks = before.iter().filter(|&&byte| byte == b'\n').count();
+    u32::try_from(breaks + 1).unwrap_or(u32::MAX)
 }
 
 impl TraceRequest {

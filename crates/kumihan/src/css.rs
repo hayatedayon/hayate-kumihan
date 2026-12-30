@@ -7869,6 +7869,12 @@ fn apply_all_declaration(
 }
 
 fn strip_comments(css: &str) -> String {
+    strip_comments_with(css, false)
+}
+
+/// `blank` のときは、コメントを同じ長さの空白にする（改行は残す）。結果の中の位置と行が、
+/// 元の文と同じになる。
+fn strip_comments_with(css: &str, blank: bool) -> String {
     // String-aware: `content: "/*"` is not a comment.
     let mut cleaned = String::with_capacity(css.len());
     let mut chars = css.chars().peekable();
@@ -7892,14 +7898,26 @@ fn strip_comments(css: &str) -> String {
         }
         if c == '/' && chars.peek() == Some(&'*') {
             chars.next();
+            if blank {
+                cleaned.push_str("  ");
+            }
             let mut prev = '\0';
             for c in chars.by_ref() {
+                if blank {
+                    if c == '\n' {
+                        cleaned.push('\n');
+                    } else {
+                        cleaned.extend(std::iter::repeat_n(' ', c.len_utf8()));
+                    }
+                }
                 if prev == '*' && c == '/' {
                     break;
                 }
                 prev = c;
             }
-            cleaned.push(' ');
+            if !blank {
+                cleaned.push(' ');
+            }
             continue;
         }
         cleaned.push(c);

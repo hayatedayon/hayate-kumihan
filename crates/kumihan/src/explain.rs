@@ -206,6 +206,8 @@ impl PropertyTrace {
 pub struct StyleDeclaration {
     origin: StyleOrigin,
     selector: Option<String>,
+    href: Option<String>,
+    line: Option<u32>,
     specificity: (u32, u32, u32),
     important: bool,
     value: String,
@@ -227,6 +229,21 @@ impl StyleDeclaration {
     /// for `style` and other attributes.
     pub fn selector(&self) -> Option<&str> {
         self.selector.as_deref()
+    }
+
+    /// The path in the book of the style sheet, or of the chapter document for
+    /// a `<style>` element. `None` for the default and the reader's style
+    /// sheets, and when the source could not be told.
+    pub fn href(&self) -> Option<&str> {
+        self.href.as_deref()
+    }
+
+    /// The line, counted from 1, where the rule begins: in the style sheet, or
+    /// for a `<style>` element in the chapter document. A nested rule without
+    /// its own place reports the line of the rule around it. For the reader's
+    /// style sheet, a line of [`LayoutSettings::user_css`](crate::LayoutSettings::user_css).
+    pub fn line(&self) -> Option<u32> {
+        self.line
     }
 
     /// The specificity of the selector: ids, classes and elements. All zero for
@@ -735,6 +752,8 @@ fn declaration(candidate: &Candidate, ignored: Option<IgnoredReason>) -> StyleDe
     StyleDeclaration {
         origin,
         selector,
+        href: candidate.href.clone(),
+        line: candidate.line,
         specificity: match candidate.slot {
             Slot::Inline | Slot::Attribute => (0, 0, 0),
             _ => candidate.specificity,

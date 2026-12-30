@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::{
     is_font_size_keyword, parse_font_size, parse_length, parse_length_or_auto, parse_line_height,
     parse_selector, parse_text_indent, selector_matches, selector_pseudo_element, split_top_level,
-    split_value_tokens, strip_comments, within_css_limit, DeclEnv, MatchCtx, Origin, ParseCtx,
+    split_value_tokens, strip_comments_with, within_css_limit, DeclEnv, MatchCtx, Origin, ParseCtx,
     Rule, MAX_SELECTORS_PER_RULE, NESTING_FLOOR, NESTING_PER_SOURCE_BYTE, UA_CSS,
 };
 use super::{
@@ -49,6 +49,9 @@ pub(crate) struct Candidate {
     pub rule: Option<RuleRef>,
     /// 読み直して集めた規則の文。
     pub text: Option<Arc<RuleText>>,
+    /// 宣言のあるシートと行。
+    pub href: Option<String>,
+    pub line: Option<u32>,
 }
 
 /// 読み直して集めた規則が同じ規則かを確かめる値と、当たったセレクタ。
@@ -71,6 +74,9 @@ pub(crate) struct RuleText {
     pub conditions: Vec<String>,
     pub scoped: bool,
     pub fingerprint: u64,
+    /// 規則があるシートの部分の番号と、その部分の中の始まりのバイトの位置。
+    pub part: usize,
+    pub offset: Option<usize>,
 }
 
 /// 取り消しを聞く口。
@@ -170,6 +176,8 @@ impl ElementRecord<'_> {
             value: clip(&decl.6),
             rule: None,
             text: None,
+            href: None,
+            line: None,
         });
     }
 
@@ -452,7 +460,7 @@ pub(crate) fn rule_texts(
         left: AtomicUsize::new(MAX_WRITTEN_BYTES),
     });
     let mut sheet = StyleSheet::default();
-    for part in parts {
+    for (at, part) in parts.iter().enumerate() {
         if cancelled() {
             break;
         }
@@ -461,7 +469,7 @@ pub(crate) fn rule_texts(
             Part::Book(css) => (within_css_limit(css), Origin::Book),
             Part::User(css) => (css, Origin::User),
         };
-        sheet.parse_collecting(css, origin, &shared);
+        sheet.parse_collecting(css, origin, at, &shared);
     }
     let found = shared
         .found
@@ -549,6 +557,11 @@ pub(super) struct Collecting {
     shared: Arc<Shared>,
     nest: Option<Arc<Nest>>,
     conditions: Vec<String>,
+    /// 読んでいる部分の番号と、その文の始まりの番地と長さ。
+    part: usize,
+    text: (usize, usize),
+    /// 読んでいる規則の始まり。
+    offset: Option<usize>,
 }
 
 impl Collecting {
@@ -571,6 +584,8 @@ impl Collecting {
             conditions: self.conditions.clone(),
             scoped: ctx.scope.is_some(),
             fingerprint: fingerprint(&rule.decls, rule.origin == Origin::User),
+            part: self.part,
+            offset: self.offset,
         };
         if let Ok(mut found) = self.shared.found.lock() {
             found.insert(order, Arc::new(text));
@@ -587,6 +602,9 @@ pub(super) fn enter_at_rule(collecting: &mut Option<Arc<Collecting>>, name: &str
             shared: Arc::clone(&now.shared),
             nest: now.nest.clone(),
             conditions,
+            part: now.part,
+            text: now.text,
+            offset: now.offset,
         }));
     }
 }
@@ -599,10 +617,17 @@ pub(super) fn enter_style_rule(collecting: &mut Option<Arc<Collecting>>, prelude
         parent: now.nest.clone(),
         written: OnceLock::new(),
     });
+    let (start, len) = now.text;
+    let offset = (prelude.as_ptr() as usize)
+        .checked_sub(start)
+        .filter(|&at| at < len);
     *collecting = Some(Arc::new(Collecting {
         shared: Arc::clone(&now.shared),
         nest: Some(nest),
         conditions: now.conditions.clone(),
+        part: now.part,
+        text: now.text,
+        offset,
     }));
 }
 
@@ -643,8 +668,8 @@ fn nested_text(parents: &[String], part: &str) -> String {
 }
 
 impl StyleSheet {
-    fn parse_collecting(&mut self, css: &str, origin: Origin, shared: &Arc<Shared>) {
-        let cleaned = strip_comments(css);
+    fn parse_collecting(&mut self, css: &str, origin: Origin, part: usize, shared: &Arc<Shared>) {
+        let cleaned = strip_comments_with(css, true);
         self.nesting_left = cleaned
             .len()
             .saturating_mul(NESTING_PER_SOURCE_BYTE)
@@ -654,6 +679,9 @@ impl StyleSheet {
                 shared: Arc::clone(shared),
                 nest: None,
                 conditions: Vec::new(),
+                part,
+                text: (cleaned.as_ptr() as usize, cleaned.len()),
+                offset: None,
             })),
             ..ParseCtx::default()
         };

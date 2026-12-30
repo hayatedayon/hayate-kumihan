@@ -2000,9 +2000,17 @@ impl BookSession {
         };
         let own = chapter.css()?;
         let user = settings.user_css.as_deref().filter(|user| !user.is_empty());
+        let xhtml = chapter.shared_xhtml()?;
         layout::explain::attach_texts(
             folded,
             &layout::explain::ChapterSheets {
+                href: chapter.href(),
+                xhtml: &xhtml,
+                css_files: self.book.css_files(),
+                load: &|href| {
+                    let bytes = self.book.resource(href, &crate::CancelToken::new()).ok()?;
+                    String::from_utf8(bytes.to_vec()).ok()
+                },
                 book_css: self.book.book_css(),
                 chapter_css: own.map(|css| -> &str { css }),
                 layered: self.book.layered_css,

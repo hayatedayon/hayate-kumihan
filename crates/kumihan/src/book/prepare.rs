@@ -9,6 +9,7 @@ use crate::css::media_may_match;
 use crate::html::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 /// All `epub:type` values in a document, deduplicated in
@@ -123,7 +124,8 @@ pub(crate) fn chapter_css(
     for (chapter_index, chapter) in chapters.iter().enumerate() {
         crate::cancel::check()?;
         // 1 つ多く読んで、上限で切ったかを知る。
-        let (mut refs, head, base_left_out) = based_style_refs(chapter, MAX_CHAPTER_STYLE_REFS + 1);
+        let (mut refs, head, base_left_out) =
+            based_style_refs(&chapter.href, &chapter.xhtml, MAX_CHAPTER_STYLE_REFS + 1);
         if base_left_out {
             let kind = BookWarningKind::LimitReached(crate::Limit::BaseReferences);
             warnings.push(kind, Some(&chapter.href));
@@ -313,15 +315,7 @@ pub(crate) fn chapter_css(
                     }
                 }
             }
-            match media {
-                Some(media) if !media.trim().is_empty() => {
-                    joined.push_str(&format!("@media {} {{\n{}\n}}\n", media.trim(), expanded));
-                }
-                _ => {
-                    joined.push_str(&expanded);
-                    joined.push('\n');
-                }
-            }
+            push_sheet(&mut joined, media.as_deref(), &expanded);
             if joined.len() > MAX_TOTAL_CSS_BYTES {
                 warnings.push(past_budget, Some(&chapter.href));
                 truncate_to_char_boundary(&mut joined, MAX_TOTAL_CSS_BYTES);
@@ -659,9 +653,9 @@ struct JoinedChapterCss {
 /// 章に `<base>` があれば、参照に当てる。`body` より後ろにしか無い `<base>` は、本文の参照にだけ
 /// 当てる。真は、`<base>` が上限を超えて、当てなかった参照がある。本文の参照が上限より多く増える章も
 /// 真になる。
-fn based_style_refs(chapter: &ChapterPart, max: usize) -> (Vec<StyleRef>, usize, bool) {
-    let cleaned = prepare(&chapter.xhtml);
-    let found = style_refs_prepared(&chapter.href, &cleaned, max);
+fn based_style_refs(chapter_href: &str, xhtml: &str, max: usize) -> (Vec<StyleRef>, usize, bool) {
+    let cleaned = prepare(xhtml);
+    let found = style_refs_prepared(chapter_href, &cleaned, max);
     let (mut refs, head, base_from) = (found.refs, found.head, found.base_from);
     let Some(base) = found.base else {
         return (refs, head, false);
@@ -671,7 +665,7 @@ fn based_style_refs(chapter: &ChapterPart, max: usize) -> (Vec<StyleRef>, usize,
     if base == Base::LeftOut {
         return (refs, head, true);
     }
-    let mut left = Allowance::new(chapter.xhtml.len());
+    let mut left = Allowance::new(xhtml.len());
     for style_ref in refs.iter_mut().skip(base_from) {
         match style_ref {
             StyleRef::Link { href, .. } => {
@@ -687,6 +681,144 @@ fn based_style_refs(chapter: &ChapterPart, max: usize) -> (Vec<StyleRef>, usize,
         }
     }
     (refs, head, left.used_up || base == Base::LeftOut)
+}
+
+/// つないだ CSS の後ろに、シート 1 つ分を足す。
+fn push_sheet(joined: &mut String, media: Option<&str>, expanded: &str) {
+    match media {
+        Some(media) if !media.trim().is_empty() => {
+            joined.push_str(&format!("@media {} {{\n{}\n}}\n", media.trim(), expanded));
+        }
+        _ => {
+            joined.push_str(expanded);
+            joined.push('\n');
+        }
+    }
+}
+
+/// 行の印の始まりと終わり。CSS にこの字があるシートは、行を答えない。
+const MARK_OPEN: char = '\u{1}';
+const MARK_CLOSE: char = '\u{2}';
+
+/// `css` の各行の頭に、シートの番号 `sheet` と行の番号の印を付ける。後ろには終わりの印を付ける。
+fn mark_lines(css: &str, sheet: usize) -> String {
+    let mut marked = String::with_capacity(css.len() * 2);
+    for (line, text) in css.split_inclusive('\n').enumerate() {
+        let _ = write!(marked, "{MARK_OPEN}{sheet}:{}{MARK_CLOSE}{text}", line + 1);
+    }
+    let _ = write!(marked, "{MARK_OPEN}{MARK_CLOSE}");
+    marked
+}
+
+/// 章のつないだ CSS `joined` のバイトの位置 `offsets` が、どのシートの何行目かを返す。
+/// `<style>` の中は、章の文書の名前と、その文書の中の行。
+///
+/// 開くときと同じつなぎを、行ごとの印を付けたシートで流し直す。印を抜いた結果が `joined` と
+/// 1 バイトでも違うときは、どの位置も答えない。
+pub(crate) fn locate_in_chapter_css(
+    chapter_href: &str,
+    xhtml: &str,
+    css_files: &[(String, String)],
+    load: &dyn Fn(&str) -> Option<String>,
+    joined: &str,
+    offsets: &[usize],
+) -> Vec<Option<(String, u32)>> {
+    let unknown = || vec![None; offsets.len()];
+    let (mut refs, ..) = based_style_refs(chapter_href, xhtml, MAX_CHAPTER_STYLE_REFS + 1);
+    refs.truncate(MAX_CHAPTER_STYLE_REFS);
+    // シートの名前と、その中の行に足す数。足す数が分からないシートは行を答えない。
+    let mut sheets: Vec<(String, Option<u32>)> = Vec::new();
+    // `<style>` の中身を、章の文書の中で次に探し始める位置。
+    let mut searched = 0;
+    let mut marked = String::new();
+    let mut data_fonts = DataFonts::new(0, usize::MAX);
+    let file = |href: &str, sheets: &mut Vec<(String, Option<u32>)>| -> Option<String> {
+        let css = match css_files.iter().find(|(known, _)| known == href) {
+            Some((_, css)) => Cow::Borrowed(css.as_str()),
+            // `body` の中からだけ指すシートは、本が持たないので読み直す。
+            None => {
+                let mut css = load(href)?;
+                DataFonts::new(0, 0).take(href, &mut css);
+                Cow::Owned(css)
+            }
+        };
+        sheets.push((href.to_string(), Some(0)));
+        (!css.contains(MARK_OPEN)).then(|| mark_lines(&css, sheets.len() - 1))
+    };
+    for style_ref in &refs {
+        let (css, base_href, media) = match style_ref {
+            StyleRef::Inline { css, media } => {
+                let mut css = css.clone();
+                data_fonts.take_style(chapter_href, &mut css);
+                if css.contains(MARK_OPEN) {
+                    return unknown();
+                }
+                let before = xhtml[searched..].find(css.as_str()).map(|at| {
+                    let start = searched + at;
+                    searched = start + css.len();
+                    let breaks = xhtml[..start].bytes().filter(|&b| b == b'\n').count();
+                    u32::try_from(breaks).unwrap_or(u32::MAX)
+                });
+                sheets.push((chapter_href.to_string(), before));
+                let marked = mark_lines(&css, sheets.len() - 1);
+                (marked, chapter_href.to_string(), media)
+            }
+            StyleRef::Link { href, media } => {
+                if is_external_sheet(href) {
+                    continue;
+                }
+                let full = resolve(chapter_href, href);
+                match file(&full, &mut sheets) {
+                    Some(css) => (css, full, media),
+                    None => continue,
+                }
+            }
+        };
+        let mut visited = vec![base_href.clone()];
+        let mut too_deep = false;
+        let expanded = expand_css_imports(
+            &css,
+            &base_href,
+            0,
+            &mut visited,
+            &mut |href| file(href, &mut sheets),
+            &mut too_deep,
+            &mut |_, _, _| {},
+        );
+        push_sheet(&mut marked, media.as_deref(), &expanded);
+        if marked.len() > MAX_TOTAL_CSS_BYTES * 4 {
+            return unknown();
+        }
+    }
+    // 印を抜きながら、抜いた後のどの位置から印が効くかを控える。
+    let mut plain = String::with_capacity(joined.len());
+    let mut marks: Vec<(usize, Option<(usize, u32)>)> = Vec::new();
+    let mut rest = marked.as_str();
+    while let Some(open) = rest.find(MARK_OPEN) {
+        plain.push_str(&rest[..open]);
+        let Some((inside, after)) = rest[open + 1..].split_once(MARK_CLOSE) else {
+            return unknown();
+        };
+        let at = inside
+            .split_once(':')
+            .and_then(|(sheet, line)| Some((sheet.parse().ok()?, line.parse().ok()?)));
+        marks.push((plain.len(), at));
+        rest = after;
+    }
+    plain.push_str(rest);
+    if plain != joined {
+        return unknown();
+    }
+    offsets
+        .iter()
+        .map(|&offset| {
+            let after = marks.partition_point(|&(at, _)| at <= offset);
+            let (_, at) = marks.get(after.checked_sub(1)?)?;
+            let (sheet, line) = (*at)?;
+            let (href, before): &(String, Option<u32>) = sheets.get(sheet)?;
+            Some((href.clone(), line.saturating_add((*before)?)))
+        })
+        .collect()
 }
 
 /// コメントと文字列の外の、最初の `@import` の位置。

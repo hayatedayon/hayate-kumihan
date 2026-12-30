@@ -192,12 +192,67 @@ fn the_selector_layer_and_conditions_of_a_declaration() {
     assert_eq!(color.selector(), Some("div p.x"));
     assert_eq!(color.layer(), Some("base"));
     assert_eq!(color.conditions(), ["@media (min-width: 1px)"]);
+    // 本全体の CSS は、どのシートかが分からない。
+    assert_eq!((color.href(), color.line()), (None, None));
     let indent = property(&properties, "text-indent").winner().unwrap();
     assert_eq!(indent.selector(), Some("p"));
     assert_eq!(indent.origin(), StyleOrigin::UserCss);
+    assert_eq!((indent.href(), indent.line()), (None, Some(1)));
     let ua = explain(book("", "<h1>abc</h1>"), 0, &LayoutSettings::default());
     let size = property(&ua, "font-size").winner().unwrap();
     assert_eq!(size.selector(), Some("h1"));
+}
+
+#[test]
+fn a_rule_of_a_chapter_sheet_names_its_file_and_line() {
+    let xhtml = r#"<html><head><link rel="stylesheet" href="s.css"/><style>
+/* a
+   comment */ h1 { color: red }
+</style></head><body><h1>a</h1><p class="b">cd</p><p><em>e</em></p></body></html>"#;
+    let sheets = [
+        (
+            "OEBPS/s.css",
+            "@import \"t.css\" screen;\n\n/* c */\np {\n  color: blue;\n  & em { color: teal }\n}\n",
+        ),
+        ("OEBPS/t.css", "\n.b { font-weight: bold }"),
+    ];
+    let mut css_files: Vec<(String, String)> = sheets
+        .iter()
+        .map(|&(href, css)| (href.to_string(), css.to_string()))
+        .collect();
+    let chapters = vec![ChapterPart {
+        href: "OEBPS/c.xhtml".to_string(),
+        xhtml: xhtml.to_string().into(),
+        linear: true,
+        ..Default::default()
+    }];
+    let prepared = crate::book::prepare::chapter_css(
+        &chapters,
+        &mut css_files,
+        &mut crate::chapter_fonts::DataFonts::new(0, usize::MAX),
+        &mut Default::default(),
+        &mut |_| crate::book::prepare::SheetRead::Missing,
+        false,
+    )
+    .unwrap();
+    let book = BookParts {
+        chapters,
+        css_files,
+        chapter_css: prepared.chapter_css,
+        ..Default::default()
+    }
+    .into_book();
+    let place = |offset, name| {
+        let properties = explain(book.clone(), offset, &LayoutSettings::default());
+        let winner = property(&properties, name).winner().unwrap().clone();
+        (winner.href().map(str::to_string), winner.line())
+    };
+    let at = |href: &str, line| (Some(href.to_string()), Some(line));
+    assert_eq!(place(0, "color"), at("OEBPS/c.xhtml", 3));
+    assert_eq!(place(2, "color"), at("OEBPS/s.css", 4));
+    assert_eq!(place(2, "font-weight"), at("OEBPS/t.css", 2));
+    // 入れ子の子の規則は、子の始まりの行。
+    assert_eq!(place(5, "color"), at("OEBPS/s.css", 6));
 }
 
 #[test]
@@ -368,6 +423,38 @@ fn the_recorded_declarations_and_texts_are_limited() {
     let family = property(&properties, "font-family");
     assert_eq!(family.winner().unwrap().value().chars().count(), 256);
     assert_eq!(family.computed().unwrap().chars().count(), 256);
+}
+
+#[test]
+fn a_rule_of_the_book_wide_css_names_its_file_and_line() {
+    let sheets = [
+        ("OEBPS/a.css", "p { color: red }"),
+        ("OEBPS/b.css", "\n/* x\n */\nem {\n  color: blue\n}"),
+    ];
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: "<html><body><p>a<em>b</em></p></body></html>"
+                .to_string()
+                .into(),
+            linear: true,
+            ..Default::default()
+        }],
+        css: sheets.iter().map(|(_, css)| format!("{css}\n")).collect(),
+        css_files: sheets
+            .iter()
+            .map(|&(href, css)| (href.to_string(), css.to_string()))
+            .collect(),
+        ..Default::default()
+    }
+    .into_book();
+    let place = |offset| {
+        let properties = explain(book.clone(), offset, &LayoutSettings::default());
+        let winner = property(&properties, "color").winner().unwrap().clone();
+        (winner.href().map(str::to_string), winner.line())
+    };
+    assert_eq!(place(0), (Some("OEBPS/a.css".to_string()), Some(1)));
+    assert_eq!(place(1), (Some("OEBPS/b.css".to_string()), Some(4)));
 }
 
 /// `p` の中の `a` の字の、性質 `names` の説明。
@@ -580,6 +667,81 @@ fn a_value_the_layout_does_not_read_does_not_win() {
             .collect();
         assert_eq!(ignored, [IgnoredReason::InvalidValue], "{written}");
     }
+}
+
+/// 頭と本文の `<style>`・`<link>` を持つ 1 章の EPUB を、ファイルに書いて開く。
+#[cfg(feature = "epub")]
+fn open_epub(chapter: &str, sheets: &[(&str, &str)]) -> (Book, std::path::PathBuf) {
+    use std::io::Write;
+
+    let container = "<?xml version=\"1.0\"?><container version=\"1.0\" \
+         xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles>\
+         <rootfile full-path=\"OEBPS/content.opf\" \
+         media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+    let opf = "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" \
+         version=\"3.0\" unique-identifier=\"u\">\
+         <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
+         <dc:identifier id=\"u\">x</dc:identifier><dc:title>t</dc:title></metadata>\
+         <manifest><item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/>\
+         </manifest><spine><itemref idref=\"c\"/></spine></package>";
+    let own = [
+        ("META-INF/container.xml", container),
+        ("OEBPS/content.opf", opf),
+        ("OEBPS/c.xhtml", chapter),
+    ];
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let entry = zip::write::SimpleFileOptions::default();
+    for (name, text) in own.iter().chain(sheets) {
+        zip.start_file(*name, entry).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let path = std::env::temp_dir().join(format!(
+        "explain-{}-{}.epub",
+        std::process::id(),
+        chapter.len()
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    (crate::open(&path).unwrap(), path)
+}
+
+#[cfg(feature = "epub")]
+#[test]
+fn sheets_of_the_head_and_the_body_name_their_places() {
+    let chapter = "<html><head>\n\
+        <link rel=\"stylesheet\" href=\"a.css\"/>\n\
+        <link rel=\"stylesheet\" href=\"print.css\" media=\"print\"/>\n\
+        </head><body>\n\
+        <style>\n\
+        .s { color: red }\n\
+        </style>\n\
+        <link rel=\"stylesheet\" href=\"body.css\"/>\n\
+        <link rel=\"stylesheet\" href=\"a.css\"/>\n\
+        <p class=\"s\">a</p><p class=\"b\">b</p><p class=\"a\">c</p>\n\
+        </body></html>";
+    let (book, path) = open_epub(
+        chapter,
+        &[
+            ("OEBPS/a.css", "\n.a { color: green }\n"),
+            ("OEBPS/print.css", ".a, .b, .s { color: black }"),
+            ("OEBPS/body.css", "/* b */\n\n.b { color: blue }\n"),
+        ],
+    );
+    let place = |offset| {
+        let properties = explain(book.clone(), offset, &LayoutSettings::default());
+        let winner = property(&properties, "color").winner().unwrap().clone();
+        (
+            winner.value().to_string(),
+            winner.href().map(str::to_string),
+            winner.line(),
+        )
+    };
+    let at =
+        |value: &str, href: &str, line| (value.to_string(), Some(href.to_string()), Some(line));
+    assert_eq!(place(0), at("red", "OEBPS/c.xhtml", 6));
+    assert_eq!(place(2), at("blue", "OEBPS/body.css", 3));
+    assert_eq!(place(4), at("green", "OEBPS/a.css", 2));
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

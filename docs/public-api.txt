@@ -1317,6 +1317,8 @@ StyleDeclaration | struct [non_exhaustive] | {  ..private }
     auto: Send, Sync, Unpin
     .origin:fn(self: &Self) -> StyleOrigin
     .selector:fn(self: &Self) -> Option<&str>
+    .href:fn(self: &Self) -> Option<&str>
+    .line:fn(self: &Self) -> Option<u32>
     .specificity:fn(self: &Self) -> (u32, u32, u32)
     .is_important:fn(self: &Self) -> bool
     .value:fn(self: &Self) -> &str
