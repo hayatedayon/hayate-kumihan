@@ -3849,6 +3849,26 @@ fn plan_ruby_pairs(
     shapes
 }
 
+/// 中身の無い `rb` の印 `mark` が入る組が、親の字の無い組のときに、その組の番号と `shapes` の中の
+/// 番号を返す。組の並びと合わないときは `None`。
+#[cold]
+fn baseless_pair(
+    pairs: &[crate::html::RubyPair],
+    shapes: &[PairShape],
+    mark: &RubyMark,
+) -> Option<(usize, usize)> {
+    let at = usize::try_from(mark.pair).ok()?;
+    let pair = pairs.get(at)?;
+    let previous = at.checked_sub(1).map_or(0, |p| pairs[p].base_end);
+    if mark.start != mark.end || pair.base_end != previous || previous as usize != mark.start {
+        return None;
+    }
+    let shape = shapes
+        .binary_search_by_key(&mark.pair, |shape| shape.pair)
+        .ok()?;
+    Some((at, shape))
+}
+
 /// 組ごとの `ruby-align`。組の親の字の頭の `rb` の値と、読みの頭の `rt` の値で、どちらも番号の
 /// 順に並ぶ値の切り替わりから引く。`rt` は読みの文字列。どの組も `align` と同じなら空。
 fn pair_aligns(

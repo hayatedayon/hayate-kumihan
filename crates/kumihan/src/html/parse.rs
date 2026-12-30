@@ -289,6 +289,8 @@ struct OpenRuby {
     /// 組の親の字の 1 つに数えず、次の親の字に含める。
     base_ink: bool,
     in_rt: bool,
+    /// 開いた `rb` があれば、開いた所の親の字の数。
+    open_rb: Option<usize>,
     /// `<ruby>` の所の文脈。
     ctx: InlineContext,
     /// 要素のスタックでの位置。これより外側の要素を閉じると、`ruby` も閉じる。
@@ -331,6 +333,7 @@ impl OpenRuby {
         let base = std::mem::take(&mut self.base);
         self.base_chars = 0;
         self.base_ink = false;
+        self.open_rb = None;
         // 行内にした親の字は、もう組にならない。
         self.pairs = Pairing::default();
         // `<br>` は、区切りの中でも改行の行内にする。字の番号は増える順なので、親の字は 1 回だけたどる。
@@ -447,10 +450,13 @@ impl OpenRuby {
     /// `rt`・`rb`・`rtc`・`rp` のタグの所で、そこまでの読みか親の字を組の片方にする。呼ぶ前に
     /// 読みの区間を閉じる。
     fn end_part(&mut self) {
+        let open_rb = self.open_rb.take();
         if self.in_rt {
             self.pairs.reading(self.rt.done.len());
         } else if std::mem::take(&mut self.base_ink) {
             self.pairs.base(self.base_chars);
+        } else if open_rb == Some(self.base_chars) {
+            self.pairs.empty_base();
         }
     }
 
@@ -482,6 +488,7 @@ impl OpenRuby {
             start,
             end,
             depth: self.open.len(),
+            pair: u32::MAX,
         });
         if end == usize::MAX {
             self.open.push(index);
@@ -1667,6 +1674,7 @@ pub(super) fn parse_chapter_limited(
                         base_ink: false,
                         rt_chars: 0,
                         in_rt: false,
+                        open_rb: None,
                         ctx: context(&elems, &stack, chapter_href),
                         depth,
                         start: lexeme.start,
@@ -1694,6 +1702,18 @@ pub(super) fn parse_chapter_limited(
                     open.rt.flush();
                     open.end_part();
                     open.in_rt = parts.rt;
+                    // 前の `rt` を閉じた後に、この `rb` の入る組の番号が決まる。
+                    if &*name == "rb" && !closing {
+                        open.open_rb = Some(open.base_chars);
+                        let pair = open.pairs.next_base();
+                        let mark = stack
+                            .last()
+                            .filter(|o| o.tag == name)
+                            .and_then(|o| o.ruby_mark);
+                        if let Some(mark) = mark.and_then(|(_, at)| open.marks.get_mut(at)) {
+                            mark.pair = pair;
+                        }
+                    }
                 }
             }
             "picture" => {

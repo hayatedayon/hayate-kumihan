@@ -382,3 +382,38 @@ fn generated_text_of_a_base_element_stays_with_its_pair() {
         assert!(ends[1].end <= at('後').start + 0.5, "{vertical}: {found:?}");
     }
 }
+
+/// 中身の無い `rb` に足した字は、その `rb` と組になる読みの下に置く。
+#[test]
+fn generated_text_of_an_empty_base_element_takes_the_reading_of_its_pair() {
+    // (ルビ, 生成した字の上の読み, 本文の親文字の上の読み)。
+    let cases = [
+        (
+            "<rb>漢</rb><rt>か</rt><rb class=\"e\"></rb><rt>じ</rt>",
+            'じ',
+            'か',
+        ),
+        (
+            "<rb class=\"e\"></rb><rt>か</rt><rb>漢</rb><rt>じ</rt>",
+            'か',
+            'じ',
+        ),
+        ("<rb>漢<rt>か<rb class=\"e\"><rt>じ", 'じ', 'か'),
+    ];
+    for vertical in [false, true] {
+        for (ruby, made, written) in cases {
+            for css in [".e::before{content:\"末\"}", ".e::after{content:\"末\"}"] {
+                let body = format!("<p><ruby>{ruby}</ruby>後</p>");
+                let found = cells(&body, vertical, css);
+                let at = |ch| *found.iter().find(|c| c.ch == ch).unwrap();
+                let middle = |c: Cell| (c.start + c.end) / 2.0;
+                for (base, read) in [('末', made), ('漢', written)] {
+                    assert!(
+                        (middle(at(base)) - middle(at(read))).abs() < 0.5,
+                        "{vertical} {ruby} {css}: {found:?}"
+                    );
+                }
+            }
+        }
+    }
+}

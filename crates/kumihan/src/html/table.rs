@@ -63,6 +63,8 @@ pub(crate) struct RubyMark {
     pub(crate) end: usize,
     /// 同じ `ruby` の中で、外にある要素の数。
     pub(crate) depth: usize,
+    /// `rb` だけが持つ、開いた時までにできた組の数（その `rb` が入る組の番号）。ほかは `u32::MAX`。
+    pub(crate) pair: u32,
 }
 
 /// 行ごとの要素の番号（章の開きタグの順）と、いま読んでいるタグの番号。

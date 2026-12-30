@@ -2390,7 +2390,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         rt_glyphs[i].flags.set_held();
                     }
                 }
-                let shapes = if ruby_runs.pairs().is_empty() {
+                let mut shapes = if ruby_runs.pairs().is_empty() {
                     Vec::new()
                 } else {
                     // 読みを出さないルビは、分けない。
@@ -2420,7 +2420,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                     };
                     [first(&base_aligns), first(&reading_aligns)]
                 };
-                let aligns = if shapes.is_empty() {
+                let mut aligns = if shapes.is_empty() {
                     Vec::new()
                 } else {
                     pair_aligns(ruby_runs.pairs(), rt, &base_aligns, &reading_aligns, align)
@@ -2441,6 +2441,8 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                             shaper: &mut *shaper,
                             image_cache: &mut *image_cache,
                         };
+                        // 字を足した、親の字の無い組の番号。
+                        let mut filled = None;
                         // 印は読む順に並ぶので、字の列を前から 1 回だけ進めて差し込む。
                         let mut rest = std::mem::take(glyphs).into_iter().peekable();
                         for (mark, entering) in ruby_events(marks, rt_side) {
@@ -2511,10 +2513,30 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                             {
                                 glyphs.push(g);
                             }
-                            // 組の頭の前に足す字は、その組の字にする（印を移す）。
-                            if let (true, Some(next), Some(first)) =
+                            let own_pair = (!rt_side && !added.is_empty())
+                                .then(|| baseless_pair(ruby_runs.pairs(), &shapes, &mark))
+                                .flatten();
+                            if let Some((pair, shape)) = own_pair {
+                                // 中身の無い `rb` の字は、その `rb` の組の親の字にする。
+                                shapes[shape].has_base = true;
+                                if own.ruby_align != align[0] || !aligns.is_empty() {
+                                    if aligns.is_empty() {
+                                        aligns = vec![align; ruby_runs.pairs().len()];
+                                    }
+                                    aligns[pair][0] = own.ruby_align;
+                                }
+                                if filled.replace(pair) != Some(pair) {
+                                    if let Some(first) = added.first_mut() {
+                                        first.marks.set_pair_start();
+                                    }
+                                }
+                                if let Some(next) = rest.peek_mut() {
+                                    next.marks.set_pair_start();
+                                }
+                            } else if let (true, Some(next), Some(first)) =
                                 (entering, rest.peek_mut(), added.first_mut())
                             {
+                                // 組の頭の前に足す字は、その組の字にする（印を移す）。
                                 next.marks.move_pair_marks(&mut first.marks);
                             }
                             glyphs.extend(added);

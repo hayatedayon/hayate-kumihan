@@ -81,6 +81,29 @@ impl Pairing {
         }
     }
 
+    /// 字の無い親の字が 1 つ閉じた。字が無くても親の字の 1 つに数える。
+    pub(crate) fn empty_base(&mut self) {
+        if std::mem::take(&mut self.read) {
+            self.leave_unread();
+        }
+        if self.next.is_none() {
+            self.next = Some(self.base_end);
+        } else {
+            self.waiting.push_back(self.base_end);
+        }
+    }
+
+    /// 次に来る親の字が入る組の番号。できた組と、読みを待つ親の字を数える。
+    pub(crate) fn next_base(&self) -> u32 {
+        let formed = self.pairs.len().max(usize::from(self.first.is_some()));
+        let waiting = if self.read {
+            0
+        } else {
+            usize::from(self.next.is_some()) + self.waiting.len()
+        };
+        position(formed + waiting)
+    }
+
     fn push(&mut self, base_end: u32) {
         let pair = RubyPair {
             base_end,

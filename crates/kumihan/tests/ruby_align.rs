@@ -241,7 +241,7 @@ fn letters(ruby: &str, vertical: bool, css: &str) -> (Letters, Letters) {
         for g in flat(page).iter().filter_map(Flat::glyph) {
             let cell = g.cell();
             let at = if vertical { cell.y } else { cell.x } - 40.0;
-            // 読みは仮名、親の字は漢字。
+            // `::before` で足した親の字も注記の字なので、読みは仮名かどうかで分ける。
             match g.source_char() {
                 c @ '\u{3041}'..='\u{309f}' => reading.push((c, at)),
                 c => base.push((c, at)),
@@ -290,6 +290,35 @@ fn each_base_of_a_pair_takes_the_value_of_its_own_element() {
     // 組が 1 つのルビ。
     let (base, _) = letters(r#"<rb class="s">字</rb><rt>あいうえ</rt>"#, false, css);
     placed(&base, &[('字', 0.0)], "single");
+}
+
+/// 中身の無い `rb` に足した字は、`rb` を並べた順の読みの下に置く。
+#[test]
+fn text_added_to_an_empty_rb_goes_under_the_reading_in_its_place() {
+    let css = r#".e::before{content:"字"}rb.s{ruby-align:start}"#;
+    for vertical in [false, true] {
+        let after = r#"<rb>漢</rb><rb class="e"></rb><rt>か</rt><rt>じ</rt>"#;
+        let (base, reading) = letters(after, vertical, css);
+        placed(&base, &[('漢', 0.0), ('字', 20.0)], after);
+        placed(&reading, &[('か', 5.0), ('じ', 25.0)], after);
+        let before = r#"<rb class="e"></rb><rb>漢</rb><rt>か</rt><rt>じ</rt>"#;
+        let (base, reading) = letters(before, vertical, css);
+        placed(&base, &[('字', 0.0), ('漢', 20.0)], before);
+        placed(&reading, &[('か', 5.0), ('じ', 25.0)], before);
+        // 足した字の側にも、その `rb` の値が掛かる。
+        let spread = r#"<rb>漢</rb><rb class="e s"></rb><rt>か</rt><rt>あいうえ</rt>"#;
+        let (base, _) = letters(spread, vertical, css);
+        placed(&base, &[('漢', 0.0), ('字', 20.0)], spread);
+    }
+}
+
+/// 字の無い `rb` も、親の字の 1 つに数える。
+#[test]
+fn an_rb_without_text_takes_its_reading() {
+    let ruby = "<rb></rb><rb>漢</rb><rt>あ</rt><rt>い</rt>";
+    let (base, reading) = letters(ruby, false, "");
+    placed(&base, &[('漢', 10.0)], ruby);
+    placed(&reading, &[('あ', 0.0), ('い', 15.0)], ruby);
 }
 
 /// 右から左の段落でも、ルビの中は同じ配り方になる。
