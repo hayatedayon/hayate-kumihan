@@ -4,6 +4,7 @@
 //! `reversed`、`li` の `value`、`list-item` の counter（`counter-reset`・`counter-increment`・
 //! `counter-set`）を読む。
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 use crate::css::ComputedStyle;
@@ -122,8 +123,21 @@ impl ListNumbers {
         styles: &[&ComputedStyle],
     ) -> Vec<i64> {
         let mut numbers = Vec::new();
+        self.count(ids, elems, styles, |number| numbers.push(number));
+        numbers
+    }
+
+    /// [`ListNumbers::number`] の、返り値を作らない形。番号を外側から順に `found` に渡す。
+    pub(super) fn count(
+        &mut self,
+        ids: &[ElemId],
+        elems: &[&ElemRef],
+        styles: &[impl Borrow<ComputedStyle>],
+        mut found: impl FnMut(i64),
+    ) {
         let mut hidden = false;
-        for (depth, ((&id, &elem), &style)) in ids.iter().zip(elems).zip(styles).enumerate() {
+        for (depth, ((&id, &elem), style)) in ids.iter().zip(elems).zip(styles).enumerate() {
+            let style: &ComputedStyle = style.borrow();
             hidden |= style.display_none;
             if elem.tag != "li" {
                 continue;
@@ -137,15 +151,16 @@ impl ListNumbers {
                         .rposition(|e| is_list(e))
                         .or_else(|| depth.checked_sub(1));
                     let number = at.and_then(|at| {
-                        self.next(ids[at], elems[at], styles[at], elem, style, hidden)
+                        self.next(ids[at], elems[at], styles[at].borrow(), elem, style, hidden)
                     });
                     self.items.insert(id, number);
                     number
                 }
             };
-            numbers.extend(number);
+            if let Some(number) = number {
+                found(number);
+            }
         }
-        numbers
     }
 
     /// 一覧 `list` の次の項目 `item` の番号。隠れた項目は数えない。

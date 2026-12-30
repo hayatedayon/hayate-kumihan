@@ -137,7 +137,7 @@ pub(super) fn chapter_segments(
         // 木の値は、この輪と同じ控えで引く。
         let cache = &mut walk.style_cache;
         let tree = build_box_tree(cache, &blocks, elems, css, walk.resolve_ctx);
-        walk.in_tree_order(&tree, blocks);
+        walk.with_tree_values(&tree, blocks);
         return walk.finish();
     }
     let mut blocks = blocks.into_iter();
@@ -435,10 +435,12 @@ impl ChapterWalk<'_, '_, '_> {
                 decided.as_ref().map(|t| (id, t.cell))
             });
         // 流す表の行の塊は、セルの要素の塊として組む。
+        let mut flowed_row = false;
         if let Some((_, cell)) = flow {
             if tag_role(&block.tag) == Some(TableRole::Row) {
                 block.tag = "div".into();
                 block.elem = cell;
+                flowed_row = true;
                 block_rows = elems.chain(cell).ids();
                 block_refs = block_rows.iter().map(|&id| elems.get(id)).collect();
             }
@@ -453,7 +455,6 @@ impl ChapterWalk<'_, '_, '_> {
             &block_rows,
             &block_refs,
         );
-        let flowed_row = flow.is_some();
         chain = source.chain(chain, style_cache, elems, &block_rows, flowed_row);
         // 紙の版面の `html` と `body` の `transform` は、組み終えた紙の全体に当てる
         // （[`transform_sheet`]）。ここで箱や字に持たせると 2 度当たる。
@@ -1234,11 +1235,12 @@ impl ChapterWalk<'_, '_, '_> {
         self.run.shared.cancelled() || self.first_page.is_some_and(|room| self.filled > room)
     }
 
-    /// 箱の木の行の葉の順にブロックを区間にする。飛ばすかどうか、改ページ、一覧の番号、葉と祖先の
+    /// ブロックの順に区間にしながら、箱の木の行の葉の値を使う。葉の順がブロックの順と同じことも
+    /// 確かめる。飛ばすかどうか、改ページ、一覧の番号、葉と祖先の
     /// スタイルは木から取り、この輪が決めた値と比べる。木に入らないブロックも、流す表を決めるために番号の順で渡し、
     /// 何も書き出さないことを確かめる。
     #[cfg(test)]
-    fn in_tree_order(&mut self, tree: &BoxTree, blocks: Vec<Block>) {
+    fn with_tree_values(&mut self, tree: &BoxTree, blocks: Vec<Block>) {
         let mut leaves = leaf_blocks(tree).into_iter().peekable();
         let mut blocks = blocks.into_iter();
         let mut index = 0u32;

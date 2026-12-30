@@ -154,6 +154,9 @@ pub(super) fn build_box_tree(
     let mut open: Vec<Open> = Vec::new();
     // `open` と同じ並びの要素の参照。セレクタの照合は、根からの鎖を続いた列で受け取る。
     let mut refs: Vec<&ElemRef> = Vec::new();
+    // 同じ並びの行の番号とスタイル。一覧の番号を数える時に、ブロックごとに作り直さない。
+    let mut rows: Vec<ElemId> = Vec::new();
+    let mut styles: Vec<Arc<ComputedStyle>> = Vec::new();
     // `open` の先頭から、箱を作り終えた段の数。
     let mut made = 0usize;
     let mut pending: Vec<ElemId> = Vec::new();
@@ -184,6 +187,8 @@ pub(super) fn build_box_tree(
         }
         open.truncate(depth);
         refs.truncate(depth);
+        rows.truncate(depth);
+        styles.truncate(depth);
         made = made.min(depth);
         for &row in pending.iter().rev() {
             refs.push(elems.get(row));
@@ -203,6 +208,8 @@ pub(super) fn build_box_tree(
                 tree.set_root(kind, row, style_node, &style);
                 ROOT
             });
+            rows.push(row);
+            styles.push(Arc::clone(&style));
             open.push(Open {
                 row,
                 node,
@@ -213,9 +220,7 @@ pub(super) fn build_box_tree(
         let Some(own) = open.last() else { continue };
         let (style_node, style) = (own.style_node, Arc::clone(&own.style));
         if refs.iter().any(|e| e.tag == "li") {
-            let rows: Vec<ElemId> = open.iter().map(|o| o.row).collect();
-            let styles: Vec<&ComputedStyle> = open.iter().map(|o| &*o.style).collect();
-            tree.list_numbers.number(&rows, &refs, &styles);
+            tree.list_numbers.count(&rows, &refs, &styles, |_| {});
         }
         // 中身を飛ばす要素は、区間を作る側と同じく、その要素の行を木に入れない（子孫は
         // `display_none` になる）。
