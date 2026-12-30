@@ -194,6 +194,8 @@ pub(crate) use shaper::SHAPE_CALLS;
 use svg::SvgPicture;
 #[cfg(test)]
 use svg::MAX_SVG_BOOK_IMAGES;
+#[cfg(all(test, feature = "svg"))]
+pub(crate) use svg::RANGES_HELD;
 use svg::{
     build_svg_font_db, svg_font_emphasis, svg_font_families, svg_has_text, SvgBookImages,
     SvgFontCache, SvgPreferred,

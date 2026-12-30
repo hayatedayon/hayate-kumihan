@@ -1,6 +1,7 @@
 //! `svg` の字に渡す、引く字だけを持つ字体の写し。usvg は、面が持つ字はその面で描く
 //! ので、範囲の外の字を文字の表から外す。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -9,32 +10,103 @@ const MAX_RANGED_BYTES: usize = 256 * 1024 * 1024;
 
 type Data = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
+/// 字の範囲の並び。始まりの順で、重ならない。
+pub(super) type Ranges = Arc<[(u32, u32)]>;
+
+/// `ranges`（始まりと終わりの組。順も重なりも問わない）を、始まりの順で重ならない並びにする。
+/// 空は空のまま。どの字も無い範囲だけなら、どの字にも当たらない並びにする（空はすべての字）。
+pub(super) fn sorted(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut all: Vec<(u32, u32)> = ranges.iter().copied().filter(|(lo, hi)| lo <= hi).collect();
+    all.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for (lo, hi) in all {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    if merged.is_empty() && !ranges.is_empty() {
+        merged.push(NOTHING);
+    }
+    merged
+}
+
+/// どの字にも当たらない範囲。
+const NOTHING: (u32, u32) = (u32::MAX, u32::MAX);
+
+/// 始まりの順で重ならない `ranges` に `c` が入るか。
+pub(super) fn contains(ranges: &[(u32, u32)], c: u32) -> bool {
+    ranges
+        .get(ranges.partition_point(|&(_, hi)| hi < c))
+        .is_some_and(|&(lo, _)| lo <= c)
+}
+
+/// 先に引く面の範囲の和。
+#[derive(Default)]
+pub(super) struct Taken(BTreeMap<u32, u32>);
+
+impl Taken {
+    /// `ranges`（[`sorted`] の並び。空はすべての字）から、前に足した範囲を引いた並びを返し、和に足す。
+    /// 手間は、引く並びと、そのとき和から消える区間の数に、和の大きさの対数を掛けたもの。
+    pub(super) fn take(&mut self, ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let whole = [(0, u32::from(char::MAX))];
+        let ranges = if ranges.is_empty() {
+            &whole[..]
+        } else {
+            ranges
+        };
+        let mut left = Vec::new();
+        for &(lo, hi) in ranges {
+            // `lo` より前から始まって `lo` に届く区間。
+            let mut from = match self.0.range(..=lo).next_back() {
+                Some((_, &end)) if end >= lo => end.checked_add(1),
+                _ => Some(lo),
+            };
+            let mut joined = (lo, hi);
+            if let Some((&start, &end)) = self.0.range(..=lo).next_back() {
+                if end >= lo.saturating_sub(1) {
+                    joined = (start, hi.max(end));
+                    self.0.remove(&start);
+                }
+            }
+            while let Some((&start, &end)) = self
+                .0
+                .range(lo.saturating_add(1)..=hi.saturating_add(1))
+                .next()
+            {
+                if let Some(at) = from.filter(|&at| at < start && at <= hi) {
+                    left.push((at, hi.min(start - 1)));
+                }
+                from = end.checked_add(1);
+                joined.1 = joined.1.max(end);
+                self.0.remove(&start);
+            }
+            if let Some(at) = from.filter(|&at| at <= hi) {
+                left.push((at, hi));
+            }
+            self.0.insert(joined.0, joined.1);
+        }
+        left
+    }
+}
+
 /// 初めて読むときに、引く字だけの文字の表を付けた写しを作る字体。
 pub(super) struct Ranged {
     inner: Data,
     index: u32,
-    /// 持つ字の範囲。空はすべての字。
-    ranges: Arc<[(u32, u32)]>,
-    /// 範囲の中でも持たない字。
-    except: Vec<(u32, u32)>,
+    /// 持つ字の範囲（[`sorted`] の並び）。
+    ranges: Ranges,
     /// この一覧が作った写しの合計。
     total: Arc<AtomicUsize>,
     made: OnceLock<Vec<u8>>,
 }
 
 impl Ranged {
-    pub(super) fn new(
-        inner: Data,
-        index: u32,
-        ranges: Arc<[(u32, u32)]>,
-        except: Vec<(u32, u32)>,
-        total: Arc<AtomicUsize>,
-    ) -> Self {
+    pub(super) fn new(inner: Data, index: u32, ranges: Ranges, total: Arc<AtomicUsize>) -> Self {
         Self {
             inner,
             index,
             ranges,
-            except,
             total,
             made: OnceLock::new(),
         }
@@ -43,13 +115,24 @@ impl Ranged {
 
 impl AsRef<[u8]> for Ranged {
     fn as_ref(&self) -> &[u8] {
+        // 取り消された呼び出しでは作らず、覚えもしない（次の呼び出しが作る）。
+        if self.made.get().is_none() && crate::cancel::is_cancelled() {
+            return &[];
+        }
         self.made.get_or_init(|| {
             let data: &[u8] = (*self.inner).as_ref();
             let before = self.total.fetch_add(data.len(), Ordering::Relaxed);
             if before.saturating_add(data.len()) > MAX_RANGED_BYTES {
                 return Vec::new();
             }
-            with_ranges(data, self.index, &self.ranges, &self.except).unwrap_or_default()
+            let made = with_ranges(data, self.index, &self.ranges).unwrap_or_default();
+            // 足した文字の表の分も数える。
+            let added = made.len().saturating_sub(data.len());
+            let before = self.total.fetch_add(added, Ordering::Relaxed);
+            if before.saturating_add(added) > MAX_RANGED_BYTES {
+                return Vec::new();
+            }
+            made
         })
     }
 }
@@ -58,21 +141,15 @@ fn be32(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// `data` の `index` 番の面の文字の表を、`ranges` にあり `except` に無い字だけの表にした写し。表は末尾に足し、表の目録の
+/// `data` の `index` 番の面の文字の表を、`ranges`（[`sorted`] の並び）の字だけの表にした写し。表は末尾に足し、表の目録の
 /// 位置と長さだけを書き換える。異体字の選択子の表は持たない。
-fn with_ranges(
-    data: &[u8],
-    index: u32,
-    ranges: &[(u32, u32)],
-    except: &[(u32, u32)],
-) -> Option<Vec<u8>> {
+fn with_ranges(data: &[u8], index: u32, ranges: &[(u32, u32)]) -> Option<Vec<u8>> {
     use skrifa::MetadataProvider as _;
-    let within = |list: &[(u32, u32)], c: u32| list.iter().any(|&(lo, hi)| (lo..=hi).contains(&c));
     let font = skrifa::FontRef::from_index(data, index).ok()?;
     let mut mapped: Vec<(u32, u32)> = font
         .charmap()
         .mappings()
-        .filter(|&(c, _)| (ranges.is_empty() || within(ranges, c)) && !within(except, c))
+        .filter(|&(c, _)| contains(ranges, c))
         .map(|(c, glyph)| (c, glyph.to_u32()))
         .collect();
     mapped.sort_unstable();
@@ -127,10 +204,45 @@ mod tests {
     use super::*;
     use skrifa::MetadataProvider as _;
 
+    /// 字の集まりで確かめる素朴な形と、同じ答えになる。
+    #[test]
+    fn what_earlier_faces_cover_is_taken_away() {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move |below: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % below
+        };
+        for _ in 0..2_000 {
+            let mut taken = Taken::default();
+            let mut held = std::collections::BTreeSet::new();
+            for _ in 0..6 {
+                let ranges: Vec<(u32, u32)> = (0..1 + next(4))
+                    .map(|_| {
+                        let lo = next(60);
+                        (lo, lo + next(8))
+                    })
+                    .collect();
+                let ranges = sorted(&ranges);
+                let left = taken.take(&ranges);
+                assert!(left.windows(2).all(|w| w[0].1 < w[1].0), "{left:?}");
+                for c in 0..80 {
+                    let asked = contains(&ranges, c);
+                    let expected = asked && !held.contains(&c);
+                    assert_eq!(contains(&left, c), expected, "{c} {ranges:?} {left:?}");
+                    if asked {
+                        held.insert(c);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn only_the_characters_of_the_ranges_keep_their_glyphs() {
         let data = include_bytes!("../../tests/fonts/HayateTestSerif.ttf");
-        let made = with_ranges(data, 0, &[(0x41, 0x43), (0x61, 0x61)], &[]).unwrap();
+        let made = with_ranges(data, 0, &[(0x41, 0x43), (0x61, 0x61)]).unwrap();
         let whole = skrifa::FontRef::new(data).unwrap().charmap();
         let font = skrifa::FontRef::new(&made).unwrap();
         for c in ['A', 'B', 'C', 'a'] {
@@ -139,8 +251,10 @@ mod tests {
         }
         assert_eq!(font.charmap().map('D'), None);
         assert_eq!(font.charmap().map(' '), None);
-        // 範囲が空の面はすべての字を持ち、外す字だけを持たない。
-        let made = with_ranges(data, 0, &[], &[(0x42, 0x42)]).unwrap();
+        // 先の面の範囲を引いた並びは、その字だけを持たない。
+        let mut taken = Taken::default();
+        taken.take(&[(0x42, 0x42)]);
+        let made = with_ranges(data, 0, &taken.take(&[])).unwrap();
         let font = skrifa::FontRef::new(&made).unwrap();
         assert_eq!(font.charmap().map('B'), None);
         assert_eq!(font.charmap().map('D'), whole.map('D'));

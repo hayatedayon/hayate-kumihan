@@ -3770,6 +3770,53 @@ mod tests {
         }
     }
 
+    /// `svg` の字のための一覧が持つ範囲の数は、範囲で分けた面の数に比例する（先の面の範囲を面ごとに
+    /// 写して持たない）。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn the_svg_font_list_holds_ranges_in_proportion_to_the_faces() {
+        let font = Arc::new(font_with_widths("HayateSwapFont_", 100));
+        for faces in [32usize, 128] {
+            let css: String = (0..faces)
+                .map(|face| {
+                    let ranges: Vec<String> = (0..48)
+                        .map(|at| format!("U+{:x}", 0x20000 + (face * 48 + at) * 2))
+                        .collect();
+                    format!(
+                        "@font-face {{ font-family: Two; src: url(f.ttf); \
+                         unicode-range: U+77, {}; }} ",
+                        ranges.join(",")
+                    )
+                })
+                .collect();
+            let mut book = BookParts {
+                title: "t".to_string(),
+                chapters: vec![ChapterPart {
+                    href: "c.xhtml".to_string(),
+                    xhtml: "<html><body><svg width=\"300\" height=\"80\" \
+                            xmlns=\"http://www.w3.org/2000/svg\"><text x=\"10\" y=\"50\" \
+                            font-family=\"Two\">wide</text></svg></body></html>"
+                        .to_string()
+                        .into(),
+                    linear: true,
+                    ..Default::default()
+                }],
+                css_files: vec![("s.css".to_string(), css)],
+                ..Default::default()
+            };
+            book.fonts.insert("f.ttf".to_string(), Arc::clone(&font));
+            let engine = Engine::new();
+            let mut session = engine.session(book.into_book()).unwrap();
+            crate::layout::RANGES_HELD.set(0);
+            session.layout(&settings()).unwrap();
+            let (held, declared) = (crate::layout::RANGES_HELD.get(), faces * 49);
+            assert!(
+                (declared..=declared * 3).contains(&held),
+                "faces={faces} declared={declared} held={held}"
+            );
+        }
+    }
+
     /// 字体を持ち、並列に組める大きさの本。
     fn many_chapters_with_font(count: usize, family: &str, font: Vec<u8>) -> Book {
         let mut book = book_with_font(family, font, "x");

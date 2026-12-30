@@ -1698,33 +1698,44 @@ thread_local! {
     pub(super) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(all(test, feature = "svg"))]
+thread_local! {
+    /// このスレッドで作った一覧が、面ごとに持った範囲の数の合計。
+    pub(crate) static RANGES_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 字体の家族の名前の、`svg` の字面に書く形。本の字体の内部の名前は、先頭の制御文字を除く。
 pub(super) fn written_family(name: &str) -> &str {
     name.strip_prefix('\u{1}').unwrap_or(name)
 }
 
 #[cfg(feature = "svg")]
-/// `id` の面の写し（`alias` の範囲の字から `except` を除いた字だけを持つ）を一覧に足す。
+/// `id` の面の写し（`ranges` の字だけを持つ）を一覧に足す。`number` は本の面の一覧の中の番号。
 fn push_ranged(
     db: &mut resvg::usvg::fontdb::Database,
     book_data: &mut Vec<(*const u8, String)>,
     id: resvg::usvg::fontdb::ID,
-    alias: &FontAlias,
-    except: Vec<(u32, u32)>,
+    (number, alias): (usize, &FontAlias),
+    ranges: super::svg_ranged::Ranges,
     copies: &Arc<std::sync::atomic::AtomicUsize>,
 ) -> Option<resvg::usvg::fontdb::ID> {
     use resvg::usvg::fontdb::{Language, Source, Weight};
+    use std::hash::{Hash, Hasher};
     let mut info = db.face(id)?.clone();
     let Source::Binary(data) = &info.source else {
         return None;
     };
+    #[cfg(test)]
+    RANGES_HELD.set(RANGES_HELD.get() + ranges.len());
     let name = format!("{}#{}", written_family(&alias.actual), db.len());
-    let print = format!("{name}{:?}{except:?}", alias.unicode_ranges);
+    // 写しの中身を見分ける印。範囲は字でなく値にまとめる（面の数だけ長い字を作らない）。
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ranges.hash(&mut hasher);
+    let print = format!("{}@{number}:{:x}", alias.actual, hasher.finish());
     let source: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(super::svg_ranged::Ranged::new(
         Arc::clone(data),
         info.index,
-        Arc::clone(&alias.unicode_ranges),
-        except,
+        ranges,
         Arc::clone(copies),
     ));
     book_data.push((Arc::as_ptr(&source).cast::<u8>(), print));
@@ -2031,76 +2042,94 @@ pub(super) fn build_svg_font_db(
             }
         }
     }
-    // `@font-face` の family の名前で引く面。範囲のある面は、範囲の字だけを持つ字体の写しを足す
-    // （写すのは、字を引くとき）。
+    // `@font-face` の family の名前で引く面。絵が名指す family の面だけを扱う。範囲のある面は、
+    // 範囲の字だけを持つ字体の写しを足す（写すのは、字を引くとき）。
     let mut named = Vec::new();
     let mut written = std::collections::HashMap::new();
-    // 内部の名前と範囲ごとに、写しを 1 つだけ足す。
-    type Copied<'a> = (&'a str, &'a [(u32, u32)]);
-    let mut ranged = std::collections::HashMap::<Copied<'_>, resvg::usvg::fontdb::ID>::new();
-    let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for alias in own {
-        let loaded = db
-            .faces()
-            .find(|face| {
-                face.families
-                    .first()
-                    .is_some_and(|(name, _)| name == written_family(&alias.actual))
-            })
-            .map(|face| face.id);
-        let Some(mut id) = loaded else { continue };
-        written.insert(
-            written_family(&alias.actual).to_ascii_lowercase(),
-            alias.family.clone(),
-        );
-        if !alias.unicode_ranges.is_empty() {
-            id = match ranged.get(&(alias.actual.as_str(), &alias.unicode_ranges[..])) {
-                Some(&id) => id,
-                None => {
-                    let made = push_ranged(&mut db, &mut book_data, id, alias, Vec::new(), &copies);
-                    let Some(made) = made else { continue };
-                    ranged.insert((alias.actual.as_str(), &alias.unicode_ranges[..]), made);
-                    made
-                }
-            };
+    let mut loaded = std::collections::HashMap::new();
+    for face in db.faces() {
+        if let Some((name, _)) = face.families.first() {
+            loaded.entry(name.clone()).or_insert(face.id);
         }
+    }
+    let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // 本文の家族を継いだ字は面の内部の名前で来るので、その面の family の面をすべて扱う。
+    let inherited: std::collections::HashSet<&str> = own
+        .iter()
+        .filter(|alias| {
+            wanted.contains(written_family(&alias.actual).to_ascii_lowercase().as_str())
+        })
+        .map(|alias| alias.family.as_str())
+        .collect();
+    // 太さと傾きの指定が同じ面ごとの、先の面の範囲の和。
+    let mut taken = std::collections::HashMap::new();
+    for (number, alias) in own.iter().enumerate() {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
+        let internal = written_family(&alias.actual);
+        if !wanted.contains(&alias.family) && !inherited.contains(alias.family.as_str()) {
+            continue;
+        }
+        let Some(&original) = loaded.get(internal) else {
+            continue;
+        };
+        written.insert(internal.to_ascii_lowercase(), alias.family.clone());
+        let ranges: super::svg_ranged::Ranges =
+            super::svg_ranged::sorted(&alias.unicode_ranges).into();
+        // この面を頭の面にするときに持つ字。先に引く面の範囲を除く。
+        let spec = (&alias.family, alias.weight, alias.weight_max, alias.italic);
+        let own_ranges = taken
+            .entry(spec)
+            .or_insert_with(super::svg_ranged::Taken::default)
+            .take(&ranges);
+        let numbered = (number, alias);
+        let id = if ranges.is_empty() {
+            original
+        } else {
+            let made = push_ranged(
+                &mut db,
+                &mut book_data,
+                original,
+                numbered,
+                Arc::clone(&ranges),
+                &copies,
+            );
+            let Some(made) = made else { continue };
+            made
+        };
+        let whole = [(0, u32::from(char::MAX))];
+        let declared = if ranges.is_empty() {
+            &whole[..]
+        } else {
+            &ranges[..]
+        };
+        // usvg は頭の面に字があれば代わりを聞かないので、先の面の字を持たない写しを頭にする。
+        // 持つ字の残らない面は、頭の面に選ばれない（先の面に字形が無いときの代わりにだけ引く）。
+        let primary = if own_ranges.is_empty() || own_ranges == declared {
+            id
+        } else {
+            push_ranged(
+                &mut db,
+                &mut book_data,
+                original,
+                numbered,
+                own_ranges.clone().into(),
+                &copies,
+            )
+            .unwrap_or(id)
+        };
+        #[cfg(test)]
+        RANGES_HELD.set(RANGES_HELD.get() + ranges.len());
         named.push(super::svg_resolver::NamedFace {
             family: alias.family.clone(),
             weight: alias.weight,
             weight_max: alias.weight_max,
             italic: alias.italic,
             id,
-            primary: id,
-            ranges: Arc::clone(&alias.unicode_ranges),
+            primary,
+            ranges,
         });
-    }
-    // usvg は頭の面に字があれば代わりを聞かない。先に引く面がある面は、頭の面にするときはその
-    // 範囲の字を持たせない。
-    let same = |a: &super::svg_resolver::NamedFace, b: &super::svg_resolver::NamedFace| {
-        (&a.family, a.weight, a.weight_max, a.italic)
-            == (&b.family, b.weight, b.weight_max, b.italic)
-    };
-    for at in 0..named.len() {
-        let face = &named[at];
-        let earlier = || named[..at].iter().filter(|other| same(other, face));
-        // 先にすべての字の面があれば、この面は引かれない。
-        if earlier().any(|other| other.ranges.is_empty()) {
-            continue;
-        }
-        let except: Vec<(u32, u32)> = earlier()
-            .flat_map(|other| other.ranges.iter().copied())
-            .collect();
-        if except.is_empty() {
-            continue;
-        }
-        let id = face.id;
-        let alias = own
-            .iter()
-            .find(|alias| alias.family == face.family && alias.unicode_ranges == face.ranges);
-        let Some(alias) = alias else { continue };
-        if let Some(made) = push_ranged(&mut db, &mut book_data, id, alias, except, &copies) {
-            named[at].primary = made;
-        }
     }
     let book = db
         .faces()

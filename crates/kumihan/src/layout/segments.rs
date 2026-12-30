@@ -3537,11 +3537,18 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                                 shaper.svg_serif(),
                                 shaper.chose_generic(crate::GenericFamily::Fantasy),
                             ));
-                            // 作り直しても一覧が変わらない名前（入っていない名前と本の字体の
-                            // 名前。本の字体はいつも写す）は数えない。作り直しは、総称の語と入って
-                            // いる家族が初めて名指しされたときと、太字・斜体が初めて要るときだけ。
-                            families
-                                .retain(|name| is_generic_word(name) || shaper.is_installed(name));
+                            // 作り直しても一覧が変わらない名前（入っていない名前）は数えない。
+                            // 作り直しは、総称の語と、入っている家族か本の家族が初めて名指しされた
+                            // ときと、太字・斜体が初めて要るときだけ。
+                            families.retain(|name| {
+                                is_generic_word(name)
+                                    || shaper.is_installed(name)
+                                    || font_aliases.family(name).next().is_some()
+                                    || font_aliases.iter().any(|alias| {
+                                        super::svg::written_family(&alias.actual)
+                                            .eq_ignore_ascii_case(name)
+                                    })
+                            });
                             let (bold, italic) = svg_font_emphasis(b);
                             let (bold, italic) = (bold || emphasis.0, italic || emphasis.1);
                             let known = svg_fonts

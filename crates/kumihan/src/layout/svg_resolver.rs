@@ -67,12 +67,7 @@ pub(super) struct NamedFace {
 
 impl NamedFace {
     fn covers(&self, c: char) -> bool {
-        let code = u32::from(c);
-        self.ranges.is_empty()
-            || self
-                .ranges
-                .iter()
-                .any(|&(lo, hi)| (lo..=hi).contains(&code))
+        self.ranges.is_empty() || super::svg_ranged::contains(&self.ranges, u32::from(c))
     }
 }
 
@@ -198,13 +193,27 @@ impl<'a> SvgResolver<'a> {
     /// 本の家族の頭の面。書かれた字を受け持つ面のうち、空白を範囲に持つ最初の面。どの面も字を
     /// 受け持たなければ無い（面を読まない）。
     fn book_primary<'f>(&self, book: &[&'f NamedFace]) -> Option<&'f NamedFace> {
-        let taken: HashSet<ID> = self
-            .text
-            .iter()
-            .filter_map(|&c| book.iter().find(|face| face.covers(c)))
-            .map(|face| face.id)
-            .collect();
-        let taken = || book.iter().copied().filter(|face| taken.contains(&face.id));
+        // 字ごとの受け持ちの面（宣言の順で最初に字を持つ面）を、1 度の並びにしてから引く。
+        let mut owned = super::svg_ranged::Taken::default();
+        let mut table: Vec<(u32, u32, usize)> = Vec::new();
+        for (at, face) in book.iter().enumerate() {
+            let left = owned.take(&face.ranges);
+            table.extend(left.into_iter().map(|(lo, hi)| (lo, hi, at)));
+        }
+        table.sort_unstable();
+        let mut taken = vec![false; book.len()];
+        for &c in &self.text {
+            let c = u32::from(c);
+            let found = table.get(table.partition_point(|&(_, hi, _)| hi < c));
+            if let Some(&(_, _, at)) = found.filter(|&&(lo, ..)| lo <= c) {
+                taken[at] = true;
+            }
+        }
+        let taken = || {
+            book.iter()
+                .zip(&taken)
+                .filter_map(|(face, &taken)| taken.then_some(*face))
+        };
         taken()
             .find(|face| face.covers(' '))
             .or_else(|| taken().next())
