@@ -1411,8 +1411,11 @@ impl SvgFilterCost {
             _ => 0,
         };
         // 手で書くグラデーションは 0 回。
-        for _ in 0..(stops / STOPS_AS_ONE_PAINT).min(1024) {
+        let times = (stops / STOPS_AS_ONE_PAINT).min(1024);
+        if times > 0 {
+            let before = self.paint;
             self.paint_over(rect);
+            self.paint = before + (self.paint - before) * times as f64;
         }
     }
 
@@ -1502,6 +1505,7 @@ fn svg_filter_cost(group: &resvg::usvg::Group, acc: &mut SvgFilterCost, depth: u
                                     .into_iter()
                                     .flatten()
                                     {
+                                        acc.many_stops(paint, text.abs_stroke_bounding_box());
                                         if !pattern_cost(paint, text.abs_transform(), acc, depth) {
                                             return false;
                                         }

@@ -3546,18 +3546,20 @@ fn draw_rect(
         let (left, right) = (x0.max(0), x1.min(pw).max(x0.max(0)));
         columns.clear();
         columns.extend((left..right).map(across));
-        // 角の丸くない箱は、内外を列と行で 1 度ずつ見れば足りる。
-        let square = radii.iter().all(|radius| *radius <= 0.0);
-        let spans = |from: f32, length: f32, pixel: i32| {
-            (from..=from + length).contains(&(pixel as f32 + 0.5))
+        // 半径を箱に収めた形は凸なので、1 行の中の内側はひと続きになる。端だけを見て区間を
+        // 出せば、中の画素は内外を見なくてよい。
+        let radii = fit_radii(box_width, box_height, radii);
+        let inside = |px: i32, py: i32| {
+            inside_rounded(
+                r.rect().x,
+                r.rect().y,
+                box_width,
+                box_height,
+                radii,
+                px as f32 + 0.5,
+                py as f32 + 0.5,
+            )
         };
-        if square {
-            for (px, fx) in (left..right).zip(columns.iter_mut()) {
-                if !spans(r.rect().x, box_width, px) {
-                    *fx = None;
-                }
-            }
-        }
         // 軸に沿った線形グラデーションは、列か行ごとに 1 色。
         let along = axis_of(gradient);
         by_column.clear();
@@ -3583,31 +3585,22 @@ fn draw_rect(
             let Some(fy) = down(py) else {
                 continue;
             };
-            if square && !spans(r.rect().y, box_height, py) {
-                continue;
-            }
             let row = match along {
                 Some(Axis::Down) => gradient.sample(0.5, fy),
                 _ => Color::TRANSPARENT,
             };
-            for px in left..right {
+            let (mut from, mut to) = (left, right);
+            while from < to && !inside(from, py) {
+                from += 1;
+            }
+            while to > from && !inside(to - 1, py) {
+                to -= 1;
+            }
+            for px in from..to {
                 let column = (px - left) as usize;
                 let Some(fx) = columns[column] else {
                     continue;
                 };
-                if !square
-                    && !inside_rounded(
-                        r.rect().x,
-                        r.rect().y,
-                        r.rect().width,
-                        r.rect().height,
-                        radii,
-                        px as f32 + 0.5,
-                        py as f32 + 0.5,
-                    )
-                {
-                    continue;
-                }
                 let color = match (along, period) {
                     (Some(Axis::Across), _) => by_column[column],
                     (Some(Axis::Down), _) => row,
@@ -3742,20 +3735,26 @@ fn inside_rounded(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], px: f32, py: 
     true
 }
 
-/// 角ごとに半径を持つ矩形の中の点かを返す。半径は、辺の長さを超える分を CSS と同じく一律に縮める。
-fn rounded_box((x, y, w, h): (f32, f32, f32, f32), radii: [f32; 4]) -> impl Fn(f32, f32) -> bool {
+/// 角の半径を箱に収める。辺の長さを超える分は、CSS と同じく 4 つを一律に縮める。
+fn fit_radii(w: f32, h: f32, radii: [f32; 4]) -> [f32; 4] {
     let [tl, tr, br, bl] = radii.map(|r| r.max(0.0));
     let fit = |length: f32, sum: f32| if sum > length { length / sum } else { 1.0 };
     let scale = fit(w, tl + tr)
         .min(fit(w, bl + br))
         .min(fit(h, tl + bl))
         .min(fit(h, tr + br));
+    [tl * scale, tr * scale, br * scale, bl * scale]
+}
+
+/// 角ごとに半径を持つ矩形の中の点かを返す。半径は [`fit_radii`] で箱に収める。
+fn rounded_box((x, y, w, h): (f32, f32, f32, f32), radii: [f32; 4]) -> impl Fn(f32, f32) -> bool {
+    let [tl, tr, br, bl] = fit_radii(w, h, radii);
     // 左上、右上、右下、左下の角の、中心と半径。
     let corners = [
-        (tl * scale, false, false),
-        (tr * scale, true, false),
-        (br * scale, true, true),
-        (bl * scale, false, true),
+        (tl, false, false),
+        (tr, true, false),
+        (br, true, true),
+        (bl, false, true),
     ]
     .map(|(r, right, bottom)| {
         let cx = if right { x + w - r } else { x + r };

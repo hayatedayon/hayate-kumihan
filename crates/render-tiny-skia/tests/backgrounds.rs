@@ -1,6 +1,6 @@
 //! Each layer of a background is drawn, the first one written on top.
 
-use hayate_kumihan::display::Item;
+use hayate_kumihan::display::{Item, Transform};
 use hayate_kumihan::{
     BookBuilder, Color, Engine, LayoutSettings, LayoutWarningKind, Limit, Page, Rect, RectPlacement,
 };
@@ -737,4 +737,74 @@ fn layers_are_drawn_in_vertical_writing_across_pages_and_on_the_paper() {
     // The ground of the paper takes the layers too.
     let pages = pages_of(&format!("body{{background:{layers}}}"), &tall);
     assert!(pages[0].images().next().is_some());
+}
+
+#[test]
+fn a_box_cut_by_columns_turns_and_clips_each_piece_by_its_own_place() {
+    // The shadow gives each piece an item of the whole box to compare with.
+    let css = "div { column-count: 2; color: transparent; padding: 10px; \
+               border-radius: 20px; clip-path: inset(0); transform: rotate(3deg); \
+               box-shadow: 0 0 1px black; background-image: linear-gradient(red, blue); \
+               background-origin: content-box; background-clip: content-box; \
+               background-size: 100% 50% }";
+    let body = format!("<div>{}</div>", "<br/>\u{672c}".repeat(150));
+    // In vertical writing the pieces go on to the left, so solving the box
+    // again moves the painted rectangle, not only its length.
+    for writing in ["horizontal-tb", "vertical-rl"] {
+        let css = format!("body {{ writing-mode: {writing} }} {css}");
+        each_piece_goes_by_its_own_place(&css, &body);
+    }
+}
+
+fn each_piece_goes_by_its_own_place(css: &str, body: &str) {
+    let mut checked = 0;
+    for page in pages_of(css, body) {
+        let mut outer = None;
+        for item in page.items() {
+            let Item::Rect(rect) = item else {
+                continue;
+            };
+            let (at, effects) = (rect.rect(), rect.effects());
+            // The same turn, seen from the corner of the page.
+            let on_page = effects.transform.map(|turn| {
+                Transform::translate(at.x, at.y)
+                    .then(turn)
+                    .then(Transform::translate(-at.x, -at.y))
+            });
+            if !effects.shadow.is_empty() {
+                outer = Some((at, on_page.expect("turned")));
+                continue;
+            }
+            if effects.gradient.is_none() {
+                continue;
+            }
+            let (whole, turn) = outer.expect("the box under its picture");
+            let based = effects.reference_box.expect("based on the border box");
+            for (got, want) in [
+                (at.x + based.x, whole.x),
+                (at.y + based.y, whole.y),
+                (based.width, whole.width),
+                (based.height, whole.height),
+            ] {
+                assert!((got - want).abs() < 0.01, "{based:?} {at:?} {whole:?}");
+            }
+            let on_page = on_page.expect("turned");
+            for (got, want) in on_page.0.iter().zip(turn.0) {
+                assert!((got - want).abs() < 0.01, "{on_page:?} {turn:?}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2, "one piece");
+}
+
+#[test]
+fn a_gradient_in_a_box_with_radii_past_its_sides_keeps_round_ends() {
+    let (red, white) = ([255, 0, 0], [255, 255, 255]);
+    // 40px high with 999px corners: both ends are half circles.
+    let got = colors(
+        "linear-gradient(red, red); border-radius: 999px; height: 40px; overflow: hidden",
+        &[(20, 20), (300, 2), (-21, 20), (2, 2), (-3, -3)],
+    );
+    assert_eq!(got, [red, red, red, white, white]);
 }

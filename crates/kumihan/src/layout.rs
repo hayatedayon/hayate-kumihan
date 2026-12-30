@@ -2475,27 +2475,10 @@ fn crop_start(free: f32, fraction: f32, px: f32) -> f32 {
     (free * fraction - px).clamp(0.0, free.max(0.0))
 }
 
-/// どれかの項目のグラデーションが、色の止まりを上限で切られたか。
-fn gradients_cut(pages: &[Page]) -> bool {
-    pages
-        .iter()
-        .flat_map(|page| page.items.opened())
-        .any(|item| {
-            let effects = match item {
-                DisplayItem::Glyph(g) => &g.effects,
-                DisplayItem::Rect(r) => &r.effects,
-                DisplayItem::Image(i) => &i.effects,
-            };
-            effects.as_deref().is_some_and(|e| {
-                [&e.gradient, &e.mask]
-                    .iter()
-                    .any(|g| g.as_ref().is_some_and(|g| g.cut))
-            })
-        })
-}
-
 /// 中心の位置に長さのあるグラデーションと切り抜きを、項目の箱の大きさの割合に直す。
-fn settle_centers(pages: &mut [Page]) {
+/// 返すのは、止まりを上限で切ったグラデーションを持つ項目があるか。
+fn settle_centers(pages: &mut [Page]) -> bool {
+    let mut stops_cut = false;
     for item in pages
         .iter_mut()
         .flat_map(|page| page.items.open().iter_mut())
@@ -2503,8 +2486,13 @@ fn settle_centers(pages: &mut [Page]) {
         let (rect, effects) = match item {
             DisplayItem::Rect(r) => (r.rect, &mut r.effects),
             DisplayItem::Image(i) => (i.rect, &mut i.effects),
-            _ => continue,
+            // 字が持つのはマスクだけ。中心は箱で直すので、ここでは印だけを見る。
+            DisplayItem::Glyph(g) => {
+                stops_cut |= g.effects.as_deref().is_some_and(has_cut_stops);
+                continue;
+            }
         };
+        stops_cut |= effects.as_deref().is_some_and(has_cut_stops);
         let pending = effects.as_deref().is_some_and(|e| {
             e.clip_center_px != (0.0, 0.0)
                 || [&e.gradient, &e.mask]
@@ -2542,6 +2530,13 @@ fn settle_centers(pages: &mut [Page]) {
             cy.value += py / based.1 * 100.0;
         }
     }
+    stops_cut
+}
+
+fn has_cut_stops(effects: &DisplayEffects) -> bool {
+    [&effects.gradient, &effects.mask]
+        .iter()
+        .any(|g| g.as_ref().is_some_and(|g| g.cut))
 }
 
 /// Resolve a CSS transform list into an affine matrix about the
@@ -5781,8 +5776,8 @@ fn unbroken(
     }
 }
 
-/// 置いた背景の項目 `placed` を、解き直した `fresh` の場所と敷き詰めに合わせる。項目の数が
-/// 変わる解き直しは当てない。
+/// 置いた背景の項目 `placed` を、解き直した `fresh` に合わせる。場所のほか、敷き詰め・変形の
+/// 原点・基準の箱・角の半径も解き直した値にする。項目の数が変わる解き直しは当てない。
 fn refit_backgrounds(items: &mut [DisplayItem], placed: &[DisplayItem], fresh: &[DisplayItem]) {
     if placed.len() != fresh.len() {
         return;
@@ -5790,8 +5785,10 @@ fn refit_backgrounds(items: &mut [DisplayItem], placed: &[DisplayItem], fresh: &
     for (old, new) in placed.iter().zip(fresh) {
         let (old_rect, old_effects) = place_of(old);
         let (new_rect, new_effects) = place_of(new);
-        let tile = new_effects.and_then(|e| e.tile);
-        if old_rect == new_rect && old_effects.and_then(|e| e.tile) == tile {
+        // 矩形と敷き詰めが同じなら、そこから決まるほかの欄も同じ。
+        if old_rect == new_rect
+            && old_effects.and_then(|e| e.tile) == new_effects.and_then(|e| e.tile)
+        {
             continue;
         }
         // 置いた後で足された項目があるので、同じ効果を分け合う項目を探す。
@@ -5801,18 +5798,25 @@ fn refit_backgrounds(items: &mut [DisplayItem], placed: &[DisplayItem], fresh: &
                 && rect == old_rect
                 && effects.map(std::ptr::from_ref) == old_effects.map(std::ptr::from_ref)
         });
-        let (rect, effects) = match found {
-            Some(DisplayItem::Rect(rect)) => (&mut rect.rect, &mut rect.effects),
-            Some(DisplayItem::Image(image)) => (&mut image.rect, &mut image.effects),
+        // 効果は置いた時のまま分け合っているので、解き直した物とそのまま替える。
+        let rect = match (found, new) {
+            (Some(DisplayItem::Rect(item)), DisplayItem::Rect(new)) => {
+                item.corner_radii = new.corner_radii;
+                item.effects.clone_from(&new.effects);
+                &mut item.rect
+            }
+            (Some(DisplayItem::Image(item)), DisplayItem::Image(new)) => {
+                item.corner_radius = new.corner_radius;
+                item.meta.clone_from(&new.meta);
+                item.effects.clone_from(&new.effects);
+                &mut item.rect
+            }
             _ => continue,
         };
         rect.x += new_rect.x - old_rect.x;
         rect.y += new_rect.y - old_rect.y;
         rect.width = new_rect.width;
         rect.height = new_rect.height;
-        if let Some(effects) = effects {
-            Arc::make_mut(effects).tile = tile;
-        }
     }
 }
 
@@ -9120,6 +9124,8 @@ struct RunState {
     base_left_out: std::cell::Cell<bool>,
     /// 節の数の上限で、後ろを読まなかった章がある。
     chapter_cut_off: std::cell::Cell<bool>,
+    /// 止まりを上限で切ったグラデーションを組んだ。
+    gradient_stops_left_out: std::cell::Cell<bool>,
     /// 升の数の上限を超える表があった。
     table_over_slots: std::cell::Cell<bool>,
     /// 列の数の上限を超える行があった。
@@ -9149,6 +9155,7 @@ impl RunState {
             counter_names_left_out: Default::default(),
             base_left_out: Default::default(),
             chapter_cut_off: Default::default(),
+            gradient_stops_left_out: Default::default(),
             table_over_slots: std::cell::Cell::new(false),
             table_over_columns: std::cell::Cell::new(false),
             math_glyphs_left_out: Default::default(),
@@ -19152,11 +19159,10 @@ fn layout_chapters(
             ..LayoutOutcome::default()
         };
     }
-    let gradient_stops_left_out = gradients_cut(&pages);
     LayoutOutcome {
         pages,
         cut,
-        gradient_stops_left_out,
+        gradient_stops_left_out: state.gradient_stops_left_out.get(),
         match_work_spent,
         rules_left_out: state.rules_left_out.get(),
         counter_names_left_out: state.counter_names_left_out.get(),
@@ -22471,7 +22477,9 @@ fn layout_chapters_inner(
     paged.pages.shrink_to_fit();
     #[cfg(feature = "svg")]
     open_svg_pictures(&mut paged.pages, &image_cache.opened);
-    settle_centers(&mut paged.pages);
+    if settle_centers(&mut paged.pages) {
+        run.state.gradient_stops_left_out.set(true);
+    }
     if let Some(roots) = &roots {
         transform_sheet(&mut paged.pages, settings, roots);
     }

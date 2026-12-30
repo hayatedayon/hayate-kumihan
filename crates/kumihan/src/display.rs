@@ -5434,6 +5434,9 @@ pub enum GradientKind {
 
 impl Gradient {
     /// The colour at the point `(fx, fy)`, given as fractions of the box (0.0 to 1.0 on both axes).
+    ///
+    /// The stops are searched by their positions, so the answer is unspecified
+    /// when [`stops`](Self::stops) is not in ascending order.
     pub fn sample(&self, fx: f32, fy: f32) -> Color {
         if self.stops.is_empty() {
             return Color::TRANSPARENT;

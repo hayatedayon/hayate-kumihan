@@ -1276,6 +1276,46 @@ mod tests {
     }
 
     #[test]
+    fn tiles_copied_at_a_fraction_of_a_pixel_are_the_same_as_tiles_drawn_one_by_one() {
+        let picture = image(10, 10, noise);
+        let pixels = picture.decode().unwrap();
+        let source = tiny_skia::PixmapRef::from_bytes(pixels.pixels(), 10, 10).unwrap();
+        let span = super::Span {
+            start: 0.0,
+            length: 10.0,
+        };
+        // 1.25 倍と 1.5 倍の拡大で出る大きさと、4 分の 1 画素の端数。
+        for (tile, start) in [(12.5, 0.0), (16.5, -7.25), (10.25, 3.5)] {
+            let draw = |pixmap: &mut tiny_skia::Pixmap, at: (f32, f32), step| {
+                super::draw_tiled(
+                    &mut pixmap.as_mut(),
+                    super::Source::Rgba(source),
+                    (0.0, 0.0, 120.0, 90.0),
+                    super::Tile {
+                        start: at,
+                        size: (tile, tile),
+                        step,
+                    },
+                    (span, span),
+                    false,
+                    None,
+                );
+            };
+            let mut copied = tiny_skia::Pixmap::new(120, 90).unwrap();
+            draw(&mut copied, (start, start), (Some(tile), Some(tile)));
+            // 間隔の無い 1 枚は写さないので、画素ごとに混ぜる。
+            let mut one_by_one = tiny_skia::Pixmap::new(120, 90).unwrap();
+            for across in -2..14 {
+                for down in -2..11 {
+                    let at = (start + across as f32 * tile, start + down as f32 * tile);
+                    draw(&mut one_by_one, at, (None, None));
+                }
+            }
+            assert!(copied.data() == one_by_one.data(), "{tile}");
+        }
+    }
+
+    #[test]
     fn neither_side_of_a_crop_takes_pixels_from_the_other() {
         // 左半分は黒、右半分は白の絵を、2 枚に切って隣り合わせに置く。
         let picture = image(90, 20, |x, _| {
