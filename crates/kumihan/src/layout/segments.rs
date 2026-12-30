@@ -2101,6 +2101,9 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                 // 読みを置く側は、読みの指定で決める（継承するので、`ruby` に書いた指定も届く）。
                 let mut under = None;
                 let mut merge = None;
+                // `ruby-align` の値の切り替わり。読みは字の番号、親の字は `br` も数える字の番号。
+                let mut reading_aligns: Vec<(usize, RubyAlign)> = Vec::new();
+                let mut base_aligns: Vec<(usize, RubyAlign)> = Vec::new();
                 if settings.ruby_visible {
                     // 読みの全部が 1 つの要素の中にある形は、区切りを持たず要素だけを持つ。
                     let only;
@@ -2138,6 +2141,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         let text = &rt[from..to];
                         from = to;
                         // 字形は読みの中の字の番号を持つ（組の境と、要素の足す字を置く所に使う）。
+                        let read_from = read;
                         let at = *char_offset + read;
                         if rt_runs.len() > 1 {
                             read += text.chars().count();
@@ -2157,6 +2161,9 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         }
                         under.get_or_insert(own.ruby_under);
                         merge.get_or_insert(own.ruby_merge);
+                        if reading_aligns.last().is_none_or(|c| c.1 != own.ruby_align) {
+                            reading_aligns.push((read_from, own.ruby_align));
+                        }
                         let own = style_cache.in_warichu(&open_warichu, own);
                         let mut look = style_cache.look(&own, &own, settings, font_aliases);
                         // 読みの中だけのリンクは、読みの字に付ける。ほかはルビのリンク。
@@ -2263,6 +2270,31 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         (style, run)
                     })
                     .collect();
+                // 親の字の側の `ruby-align` は、`rb` があればその値、無ければ `ruby` の値。
+                for base_run in base_runs {
+                    let mut child = base_run.ctx.elem;
+                    while let Some(parent) = elems.parent(child).filter(|&p| p != ctx.elem) {
+                        child = parent;
+                    }
+                    let value = if child != ctx.elem && elems.get(child).tag == "rb" {
+                        let rb = resolve_in_ruby(
+                            &mut *style_cache,
+                            elems,
+                            css,
+                            resolve_ctx,
+                            root_default,
+                            child,
+                            ctx.elem,
+                            style.opacity,
+                        );
+                        rb.ruby_align
+                    } else {
+                        style.ruby_align
+                    };
+                    if base_aligns.last().is_none_or(|c| c.1 != value) {
+                        base_aligns.push((base_run.start, value));
+                    }
+                }
                 // 要素ごとに整形する親の字は、本文と同じく境の約物を詰める。
                 // 1 続きだけの親の字は、隣と組む字が無いので、そのまま親の字にする。
                 let parts = split_by_base_runs(runs, base_runs);
@@ -2376,6 +2408,22 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         |at| *char_offset + before.at(at) as usize,
                         merge,
                     )
+                };
+                // 組の読みを 1 つにまとめた読みは、どの `rt` や `rb` のものでもないので、`ruby` の
+                // 値で置く。
+                let merged = shapes.is_empty() && !ruby_runs.pairs().is_empty();
+                let align = if merged {
+                    [style.ruby_align; 2]
+                } else {
+                    let first = |changes: &[(usize, RubyAlign)]| {
+                        changes.first().map_or(style.ruby_align, |c| c.1)
+                    };
+                    [first(&base_aligns), first(&reading_aligns)]
+                };
+                let aligns = if shapes.is_empty() {
+                    Vec::new()
+                } else {
+                    pair_aligns(ruby_runs.pairs(), rt, &base_aligns, &reading_aligns, align)
                 };
                 let marks = elems.ruby_marks(ctx.elem);
                 if (has_before || has_after) && !marks.is_empty() {
@@ -2508,6 +2556,7 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         rt: rt_glyphs.into(),
                         left,
                         overhang,
+                        align,
                         hang: [0.0; 2],
                     };
                     push_broken_ruby(ruby, &breaks, &mut *items);
@@ -2517,6 +2566,8 @@ fn block_items(cx: InlineStage<'_, '_, '_, '_>) -> Vec<InlineBox> {
                         rt: rt_glyphs,
                         left,
                         overhang,
+                        align,
+                        pair_aligns: aligns,
                         hang: [0.0; 2],
                     };
                     let room = block_item_limit.saturating_sub(items.len() + folded + parked);

@@ -6033,7 +6033,13 @@ fn apply_text_style_declaration(
                 style.from_font_face = None;
             }
         }
-        "ruby-align" => style.ruby_align = RubyAlign::parse(&v.to_ascii_lowercase()),
+        "ruby-align" => {
+            // 知らない値の宣言は無いものとする。
+            let value = RubyAlign::parse(&v.to_ascii_lowercase());
+            if value != RubyAlign::Other {
+                style.ruby_align = value;
+            }
+        }
         "text-underline-offset" => {
             if v.trim().eq_ignore_ascii_case("auto") {
                 style.text_underline_offset = AUTO_UNDERLINE_OFFSET;

@@ -23,9 +23,9 @@ use crate::css::{
     CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EdgeRules, ElementWritingMode,
     EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment,
     JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity,
-    Position, RepeatStyle, ResolveContext, RubyMerge, RubyOverhang, SizeAdjust, StyleSheet,
-    TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim,
-    TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
+    Position, RepeatStyle, ResolveContext, RubyAlign, RubyMerge, RubyOverhang, SizeAdjust,
+    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
+    TextSpacingTrim, TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
 };
 use crate::display::BASELINE_RATIO;
 use crate::display::{
@@ -520,6 +520,8 @@ enum Item {
         /// `ruby-overhang: none` forbids hanging into the
         /// neighbouring characters.
         overhang: bool,
+        /// `ruby-align` of the base side and of the reading side.
+        align: [RubyAlign; 2],
         /// How far the reading may hang over the character before and
         /// after the base (kana and punctuation only), in px. Set by
         /// `settle_ruby_hang` once the neighbours are known.
@@ -3636,6 +3638,7 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
         rt,
         left,
         overhang,
+        align,
         hang,
     } = ruby
     else {
@@ -3648,6 +3651,7 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
             rt,
             left,
             overhang,
+            align,
             hang,
         });
         return;
@@ -3708,6 +3712,7 @@ fn push_broken_ruby(ruby: Item, breaks: &[u32], items: &mut Vec<Item>) {
                 rt: reading.into(),
                 left,
                 overhang,
+                align,
                 hang,
             });
         }
@@ -3768,8 +3773,17 @@ impl PairEnds {
     }
 }
 
-/// 組 1 つを受け取る側。引数は親の字、読み、`[親の字の頭, 終わり, 読みの頭, 終わり]`。
-type PairPiece<'a> = dyn FnMut(&mut [Glyph], &mut [Glyph], [usize; 4]) + 'a;
+/// 組 1 つを受け取る側。引数は親の字、読み、組の番号、`[親の字の頭, 終わり, 読みの頭, 終わり]`。
+type PairPiece<'a> = dyn FnMut(&mut [Glyph], &mut [Glyph], u32, [usize; 4]) + 'a;
+
+/// 分けて置く組 1 つの形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PairShape {
+    has_base: bool,
+    has_reading: bool,
+    /// ルビの組の中の番号。
+    pair: u32,
+}
 
 /// `ruby-merge` に従って、組の印を付ける。組ごとに分けて置くときは、組ごとに親の字と読みが
 /// あるかを返し、字形のある側の組の頭すべてに印を付ける。1 つにまとめるときは空を返す。
@@ -3782,45 +3796,88 @@ fn plan_ruby_pairs(
     rt_from: usize,
     base_at: impl Fn(usize) -> usize,
     merge: RubyMerge,
-) -> Vec<[bool; 2]> {
+) -> Vec<PairShape> {
     let width = |glyphs: &[Glyph]| glyphs.iter().map(|g| g.advance).sum::<f32>();
     // 組ごとの親の字と読みの字形の範囲を、前から順に渡す。親の字の字形が無い組（`br` だけや
     // 隠れた親の字）の読みは、後ろの組に含める。親の字を持たない余りの読みは、1 つの組のまま。
     let pieces = |base: &mut [Glyph], rt_glyphs: &mut [Glyph], piece: &mut PairPiece| {
         let mut ends = PairEnds::new(rt_from);
         let (mut from, mut rt_start, mut base_end) = (0, 0, 0);
-        for pair in pairs {
+        for (index, pair) in (0u32..).zip(pairs) {
             let (to, rt_end) = ends.next(base, rt_glyphs, pair, rt, &base_at);
             let drawn_base = to > from || pair.base_end == base_end;
             base_end = pair.base_end;
             if !drawn_base || (to == from && rt_end == rt_start) {
                 continue;
             }
-            piece(base, rt_glyphs, [from, to, rt_start, rt_end]);
+            piece(base, rt_glyphs, index, [from, to, rt_start, rt_end]);
             (from, rt_start) = (to, rt_end);
         }
     };
     let mut fits = true;
     if merge == RubyMerge::Auto {
-        pieces(base, rt_glyphs, &mut |base, rt, [from, to, start, end]| {
-            fits &= width(&rt[start..end]) <= width(&base[from..to]) + 0.01;
-        });
+        pieces(
+            base,
+            rt_glyphs,
+            &mut |base, rt, _, [from, to, start, end]| {
+                fits &= width(&rt[start..end]) <= width(&base[from..to]) + 0.01;
+            },
+        );
     }
     if merge == RubyMerge::Merge || !fits {
         mark_ruby_pairs(base, rt_glyphs, pairs, rt, rt_from, base_at);
         return Vec::new();
     }
     let mut shapes = Vec::with_capacity(pairs.len());
-    pieces(base, rt_glyphs, &mut |base, rt, [from, to, start, end]| {
-        if to > from && from > 0 {
-            base[from].marks.set_pair_start();
-        }
-        if end > start && start > 0 {
-            rt[start].marks.set_pair_start();
-        }
-        shapes.push([to > from, end > start]);
-    });
+    pieces(
+        base,
+        rt_glyphs,
+        &mut |base, rt, pair, [from, to, start, end]| {
+            if to > from && from > 0 {
+                base[from].marks.set_pair_start();
+            }
+            if end > start && start > 0 {
+                rt[start].marks.set_pair_start();
+            }
+            shapes.push(PairShape {
+                has_base: to > from,
+                has_reading: end > start,
+                pair,
+            });
+        },
+    );
     shapes
+}
+
+/// 組ごとの `ruby-align`。組の親の字の頭の `rb` の値と、読みの頭の `rt` の値で、どちらも番号の
+/// 順に並ぶ値の切り替わりから引く。`rt` は読みの文字列。どの組も `align` と同じなら空。
+fn pair_aligns(
+    pairs: &[crate::html::RubyPair],
+    rt: &str,
+    base: &[(usize, RubyAlign)],
+    reading: &[(usize, RubyAlign)],
+    align: [RubyAlign; 2],
+) -> Vec<[RubyAlign; 2]> {
+    let at = |changes: &[(usize, RubyAlign)], at: usize, or: RubyAlign| {
+        changes[..changes.partition_point(|c| c.0 <= at)]
+            .last()
+            .map_or(or, |c| c.1)
+    };
+    if base.iter().all(|c| c.1 == align[0]) && reading.iter().all(|c| c.1 == align[1]) {
+        return Vec::new();
+    }
+    let (mut base_from, mut byte, mut chars) = (0, 0, 0);
+    pairs
+        .iter()
+        .map(|pair| {
+            let found = [at(base, base_from, align[0]), at(reading, chars, align[1])];
+            base_from = pair.base_end as usize;
+            let end = rt.floor_char_boundary(pair.rt_end as usize).max(byte);
+            chars += rt[byte..end].chars().count();
+            byte = end;
+            found
+        })
+        .collect()
 }
 
 /// 次の組の頭の手前までの字形を取り出す。
@@ -3841,6 +3898,9 @@ struct PairedRuby {
     rt: Vec<Glyph>,
     left: bool,
     overhang: bool,
+    align: [RubyAlign; 2],
+    /// 組ごとの `align`（ルビの組の番号の順）。どの組も `align` と同じなら空。
+    pair_aligns: Vec<[RubyAlign; 2]>,
     hang: [f32; 2],
 }
 
@@ -3848,7 +3908,7 @@ struct PairedRuby {
 /// ルビにする。`room` は足せる項目の数で、超える分の組は最後の 1 項目にまとめる。
 fn push_separate_ruby(
     ruby: PairedRuby,
-    shapes: &[[bool; 2]],
+    shapes: &[PairShape],
     mut breaks: &[u32],
     vertical: bool,
     room: usize,
@@ -3859,8 +3919,17 @@ fn push_separate_ruby(
         rt,
         left,
         overhang,
+        align,
+        pair_aligns,
         hang,
     } = ruby;
+    let align_of = |at: usize| {
+        shapes
+            .get(at)
+            .and_then(|shape| pair_aligns.get(shape.pair as usize))
+            .copied()
+            .unwrap_or(align)
+    };
     // 欧文の語の途中の組の境では、行を分けない。
     for i in 1..base.len() {
         let (head, tail) = base.split_at_mut(i);
@@ -3875,17 +3944,27 @@ fn push_separate_ruby(
     // 親の字の無い組の読みの大きさと位置は、隣の親の字から取る。
     let mut near = shapes
         .iter()
-        .any(|shape| !shape[0])
+        .any(|shape| !shape.has_base)
         .then(|| base.first().cloned())
         .flatten();
     let start = items.len();
     let (mut base, mut rt) = (base.as_slice(), rt.as_slice());
-    for (at, &[has_base, has_read]) in shapes.iter().enumerate() {
+    let mut rest = 0;
+    for (at, shape) in shapes.iter().enumerate() {
+        rest = at;
         if at + 1 == shapes.len() || items.len() - start + 1 >= room {
             break;
         }
-        let line = if has_base { take_pair(&mut base) } else { &[] };
-        let reading = if has_read { take_pair(&mut rt) } else { &[] };
+        let line = if shape.has_base {
+            take_pair(&mut base)
+        } else {
+            &[]
+        };
+        let reading = if shape.has_reading {
+            take_pair(&mut rt)
+        } else {
+            &[]
+        };
         let first = line.first().map(|g| g.char_offset);
         while let Some((&end, after)) = breaks.split_first() {
             if first.is_none_or(|first| end > first) {
@@ -3912,7 +3991,8 @@ fn push_separate_ruby(
             }
             continue;
         }
-        let piece = pair_piece(line, reading, near.as_ref(), (left, overhang, hang));
+        let look = (left, overhang, hang, align_of(at));
+        let piece = pair_piece(line, reading, near.as_ref(), look);
         push_broken_ruby(piece, inner, items);
     }
     // 残りは 1 つの項目にする。
@@ -3941,7 +4021,8 @@ fn push_separate_ruby(
         items.extend(inner.map(|&end| Item::Break(end)));
         return;
     }
-    let piece = pair_piece(line, reading, near.as_ref(), (left, overhang, hang));
+    let look = (left, overhang, hang, align_of(rest));
+    let piece = pair_piece(line, reading, near.as_ref(), look);
     push_broken_ruby(piece, breaks, items);
 }
 
@@ -3951,7 +4032,7 @@ fn pair_piece(
     base: &[Glyph],
     reading: &[Glyph],
     near: Option<&Glyph>,
-    (left, overhang, hang): (bool, bool, [f32; 2]),
+    (left, overhang, hang, align): (bool, bool, [f32; 2], [RubyAlign; 2]),
 ) -> Item {
     let marked = |glyphs: &[Glyph]| {
         let mut glyphs: Arc<[Glyph]> = glyphs.into();
@@ -3974,6 +4055,7 @@ fn pair_piece(
         rt: marked(reading),
         left,
         overhang,
+        align,
         hang,
     }
 }
@@ -4381,6 +4463,7 @@ struct LongRuby<'a> {
     at: RubyAt,
     left: bool,
     overhang: bool,
+    align: [RubyAlign; 2],
     hang_after: f32,
 }
 
@@ -4394,6 +4477,7 @@ impl LongRuby<'_> {
             rt: shared(&rt[self.at.rt_at..rt_end]),
             left: self.left,
             overhang: self.overhang,
+            align: self.align,
             hang: [0.0, 0.0],
         };
         let mut split = RubySplit {
@@ -4420,6 +4504,7 @@ impl LongRuby<'_> {
             rt: shared(&rt[self.at.rt_at..]),
             left: self.left,
             overhang: self.overhang,
+            align: self.align,
             hang: [0.0, self.hang_after],
         }
     }
@@ -12638,6 +12723,7 @@ impl<'a> LineBreaker<'a> {
             rt,
             left,
             overhang,
+            align,
             hang,
         }) = items.pop()
         else {
@@ -12648,6 +12734,7 @@ impl<'a> LineBreaker<'a> {
             rt,
             left,
             overhang,
+            align,
             hang: [hang[0], 0.0],
         };
         let width: f32 = items.iter().map(|i| i.advance()).sum::<f32>() + freed.advance();
@@ -12662,6 +12749,7 @@ impl<'a> LineBreaker<'a> {
                 rt,
                 left,
                 overhang,
+                align,
                 ..
             } = freed
             {
@@ -12672,6 +12760,7 @@ impl<'a> LineBreaker<'a> {
                         rt,
                         left,
                         overhang,
+                        align,
                         hang,
                     },
                 );
@@ -12872,14 +12961,15 @@ impl<'a> LineBreaker<'a> {
             }
         };
         self.after_space = false;
-        let (left, overhang, hang_after) = match item {
+        let (left, overhang, align, hang_after) = match item {
             Item::Ruby {
                 left,
                 overhang,
+                align,
                 hang,
                 ..
-            } => (*left, *overhang, hang[1]),
-            _ => (false, true, 0.0),
+            } => (*left, *overhang, *align, hang[1]),
+            _ => (false, true, [RubyAlign::SpaceAround; 2], 0.0),
         };
         let glyphs = match owned {
             Some(Item::Ruby { base, rt, .. }) => RubyGlyphs::Owned(base, rt),
@@ -12893,6 +12983,7 @@ impl<'a> LineBreaker<'a> {
             at,
             left,
             overhang,
+            align,
             hang_after,
         }
     }
@@ -13637,6 +13728,7 @@ impl<'a> LineBreaker<'a> {
                     rt,
                     left,
                     overhang,
+                    align,
                     hang,
                 } if hang[0] > 0.0
                     && line
@@ -13648,6 +13740,7 @@ impl<'a> LineBreaker<'a> {
                         rt: rt.clone(),
                         left: *left,
                         overhang: *overhang,
+                        align: *align,
                         hang: [0.0, hang[1]],
                     };
                     &unhung
@@ -13840,6 +13933,7 @@ impl<'a> LineBreaker<'a> {
                     rt,
                     left,
                     overhang,
+                    align,
                     hang,
                 } = item
                 {
@@ -13890,6 +13984,7 @@ impl<'a> LineBreaker<'a> {
                                 rt: shared(&rt[..cut]),
                                 left: *left,
                                 overhang: *overhang,
+                                align: *align,
                                 hang: [hang[0], 0.0],
                             };
                             let tail = Item::Ruby {
@@ -13897,6 +13992,7 @@ impl<'a> LineBreaker<'a> {
                                 rt: shared(&rt[cut..]),
                                 left: *left,
                                 overhang: *overhang,
+                                align: *align,
                                 hang: [0.0, hang[1]],
                             };
                             // 読みが親の字より少し長いだけなら、そのまま置く。親の字の 1 字分より
@@ -13931,6 +14027,7 @@ impl<'a> LineBreaker<'a> {
                                     rt: shared(&rt[..rt_end]),
                                     left: *left,
                                     overhang: *overhang,
+                                    align: *align,
                                     hang: [hang[0], 0.0],
                                 });
                                 let tail = Item::Ruby {
@@ -13938,6 +14035,7 @@ impl<'a> LineBreaker<'a> {
                                     rt: shared(&rt[rt_end..]),
                                     left: *left,
                                     overhang: *overhang,
+                                    align: *align,
                                     hang: [0.0, hang[1]],
                                 };
                                 self.consume();
@@ -15234,19 +15332,6 @@ fn balance_columns(lines: &[(f32, f32, f32)], avail: f32, n: usize) -> Vec<usize
     fill_columns(lines, high, n)
 }
 
-/// Ruby reading step along the base span. A reading no longer than
-/// the base spreads evenly over it (mono / group ruby). A longer one
-/// keeps its natural step: the item grows by `ruby_padding` instead of
-/// compressing the reading or laying it over the neighbours.
-fn ruby_step(span: f32, rt_total: f32, count: usize) -> f32 {
-    let n = count.max(1) as f32;
-    if rt_total <= span {
-        span / n
-    } else {
-        rt_total / n
-    }
-}
-
 /// 読みの字 `g` が、親の字 `base` と違うリンクを持つ。同じリンクは親の字の欄で押せる。
 fn own_link(g: &Glyph, base: &[Glyph]) -> bool {
     g.link()
@@ -15258,21 +15343,89 @@ fn ruby_count(rt: &[Glyph]) -> usize {
     rt.iter().filter(|g| g.advance > 0.0).count()
 }
 
-/// 読みの字形ごとの、行の方向の位置。前進幅のある字形は `start` から `step` ごとの場所の中央に置き、
-/// 記号は直前の親の字の後ろ（ずれを測った位置）に置く。
-fn ruby_positions<'a>(rt: &'a [Glyph], start: f32, step: f32) -> impl Iterator<Item = f32> + 'a {
-    let mut slot = start;
-    let mut after = start;
-    rt.iter().map(move |g| {
-        if g.advance > 0.0 {
-            let at = slot + (step - g.advance) / 2.0;
-            slot += step;
-            after = at + g.advance;
-            at
-        } else {
-            after
+/// `ruby-align` で、`room` の余りを `glyphs` の頭と字の間へ配る。戻り値は頭の空きと、配る所 1 つの
+/// 空き。`None` は中央に詰めて置く（`center` と、配る所の無い `space-between`・`space-around`）。
+fn ruby_spread(glyphs: &[Glyph], free: f32, align: RubyAlign) -> Option<(f32, f32)> {
+    let outer = match align {
+        RubyAlign::Start => return Some((0.0, 0.0)),
+        RubyAlign::Center => return None,
+        RubyAlign::SpaceBetween => 0.0,
+        RubyAlign::SpaceAround | RubyAlign::Other => 1.0,
+    };
+    let mut gaps = RubyGaps::default();
+    let count = glyphs.iter().filter(|g| gaps.before(g)).count();
+    if count == 0 {
+        return None;
+    }
+    let gap = free / (count as f32 + outer);
+    Some((outer * gap / 2.0, gap))
+}
+
+/// 字を順に見て、字の前が空きを配る所かを答える。欧文どうしの間と、1 まとまりの字の途中には
+/// 配らない。語の間の空白は、後ろ側だけを配る所にする。
+#[derive(Default)]
+struct RubyGaps<'a> {
+    previous: Option<&'a Glyph>,
+    /// 直前の、場所を取る字。
+    drawn: Option<char>,
+}
+
+impl<'a> RubyGaps<'a> {
+    fn before(&mut self, g: &'a Glyph) -> bool {
+        let previous = self.previous.replace(g);
+        if g.advance <= 0.0 {
+            return false;
         }
+        let Some(drawn) = self.drawn.replace(g.ch) else {
+            return false;
+        };
+        let latin = drawn != ' ' && drawn < '\u{2E80}' && g.ch < '\u{2E80}';
+        !latin && !g.marks.joined() && !previous.is_some_and(|p| g.attaches_to(p))
+    }
+}
+
+/// ルビの字形ごとの、行の方向の位置。前進幅のある字形は `start` から順に置き、配る所には `gap` を
+/// 足す。記号は直前の字の後ろ（ずれを測った位置）に置く。
+fn ruby_positions<'a>(glyphs: &'a [Glyph], start: f32, gap: f32) -> impl Iterator<Item = f32> + 'a {
+    let mut next = start;
+    let mut gaps = RubyGaps::default();
+    glyphs.iter().map(move |g| {
+        // 配らないときは、配る所を調べない。
+        if gap != 0.0 && gaps.before(g) {
+            next += gap;
+        }
+        let at = next;
+        next += g.advance.max(0.0);
+        at
     })
+}
+
+/// 親の字の頭の位置と、配る所の空き。`from` はルビの項目の頭、`pad` は項目の前後の空き。
+/// 読みの方が長いときだけ、親の字の側の `ruby-align` で項目の中に配る。
+fn ruby_base_start(base: &[Glyph], from: f32, pad: (f32, f32), align: RubyAlign) -> (f32, f32) {
+    let free = pad.0 + pad.1;
+    match (free > 0.0)
+        .then(|| ruby_spread(base, free, align))
+        .flatten()
+    {
+        Some((lead, gap)) => (from + lead, gap),
+        None => (from + pad.0, 0.0),
+    }
+}
+
+/// 読みの頭の位置と、配る所の空き。`from` は幅 `span` の親の字の、詰めて置いたときの頭。
+fn ruby_reading_start(
+    rt: &[Glyph],
+    from: f32,
+    span: f32,
+    rt_total: f32,
+    align: RubyAlign,
+) -> (f32, f32) {
+    let free = span - rt_total;
+    match (free > 0.0).then(|| ruby_spread(rt, free, align)).flatten() {
+        Some((lead, gap)) => (from + lead, gap),
+        None => (from + free / 2.0, 0.0),
+    }
 }
 
 /// Space added before and after a ruby base whose reading is longer
@@ -15878,23 +16031,30 @@ fn place_column(
                 rt,
                 left,
                 hang,
+                align,
                 ..
             } => {
                 let span: f32 = base.iter().map(|g| g.advance).sum();
                 let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
                 let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
-                y += pad_before;
                 // 読みは、上げ下げした親の字の外側に付ける。
                 let lift = ruby_lift(base, *left);
                 let outside = ReadingSide::new(rt, *left, base_size, lift);
                 let rt_size = outside.size;
-                let mut by = y;
-                for g in base.iter().filter(|g| !g.marks.not_drawn()) {
+                let (start, gap) = ruby_base_start(base, y, (pad_before, pad_after), align[0]);
+                let mut drawn = base
+                    .iter()
+                    .zip(ruby_positions(base, start, gap))
+                    .filter(|(g, _)| !g.marks.not_drawn())
+                    .peekable();
+                while let Some((g, by)) = drawn.next() {
+                    // 字の間を空けたら、線とリンクの欄は次の字まで続ける。
+                    let along = drawn.peek().map_or(g.advance, |next| next.1 - by);
                     let shift = g.baseline_shift() * g.font_size;
                     let cell_x = x_center - g.font_size / 2.0 + shift;
-                    decorate(page, g, cell_x, by, g.font_size, g.advance, true);
-                    links.note(page, g, cell_x, by, g.font_size, g.advance);
+                    decorate(page, g, cell_x, by, g.font_size, along, true);
+                    links.note(page, g, cell_x, by, g.font_size, along);
                     emit_emphasis_vertical(page, g, x_center + shift, by, outside.clear(g));
                     ink.push(
                         page,
@@ -15907,18 +16067,16 @@ fn place_column(
                             g.rotated_in_vertical(),
                         ),
                     );
-                    by += g.advance;
                 }
-                let count = ruby_count(rt);
-                let step = ruby_step(span, rt_total, count);
-                let start_y = y + (span - step * count.max(1) as f32) / 2.0;
+                let (start_y, rt_gap) =
+                    ruby_reading_start(rt, y + pad_before, span, rt_total, align[1]);
                 let rt_x = lift
                     + if *left {
                         x_center - base_size / 2.0 - decoration_gap(base_size) - rt_size
                     } else {
                         x_center + base_size / 2.0 + decoration_gap(base_size)
                     };
-                for (g, gy) in rt.iter().zip(ruby_positions(rt, start_y, step)) {
+                for (g, gy) in rt.iter().zip(ruby_positions(rt, start_y, rt_gap)) {
                     // 小さい字は、親の字の側に寄せる。
                     let rt_x = if *left {
                         rt_x + (rt_size - g.font_size)
@@ -15933,7 +16091,7 @@ fn place_column(
                         placement(g, rt_x, gy, g.font_size, g.advance, g.rotated_in_vertical()),
                     );
                 }
-                y += span + pad_after;
+                y += pad_before + span + pad_after;
             }
             Item::Tcy { glyphs, cell } => {
                 let total: f32 = glyphs.iter().map(|g| g.advance).sum();
@@ -16405,36 +16563,41 @@ fn place_row(
                 rt,
                 left,
                 hang,
+                align,
                 ..
             } => {
                 let span: f32 = base.iter().map(|g| g.advance).sum();
                 let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
                 let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
-                x += pad_before;
                 let gy = y_top + pitch - base_size - under;
                 let lift = ruby_lift(base, *left);
                 let outside = ReadingSide::new(rt, *left, base_size, lift);
                 let rt_size = outside.size;
-                let mut bx = x;
-                for g in base.iter().filter(|g| !g.marks.not_drawn()) {
+                let (start, gap) = ruby_base_start(base, x, (pad_before, pad_after), align[0]);
+                let mut drawn = base
+                    .iter()
+                    .zip(ruby_positions(base, start, gap))
+                    .filter(|(g, _)| !g.marks.not_drawn())
+                    .peekable();
+                while let Some((g, bx)) = drawn.next() {
+                    // 字の間を空けたら、線とリンクの欄は次の字まで続ける。
+                    let along = drawn.peek().map_or(g.advance, |next| next.1 - bx);
                     let own =
                         y_top + pitch - g.font_size - under - g.baseline_shift() * g.font_size;
-                    decorate(page, g, bx, own, g.advance, g.font_size, false);
-                    links.note(page, g, bx, own, g.advance, g.font_size);
+                    decorate(page, g, bx, own, along, g.font_size, false);
+                    links.note(page, g, bx, own, along, g.font_size);
                     emit_emphasis_horizontal(page, g, bx, own, outside.clear(g));
                     ink.push(page, placement(g, bx, own, g.advance, g.font_size, false));
-                    bx += g.advance;
                 }
-                let count = ruby_count(rt);
-                let step = ruby_step(span, rt_total, count);
-                let start_x = x + (span - step * count.max(1) as f32) / 2.0;
+                let (start_x, rt_gap) =
+                    ruby_reading_start(rt, x + pad_before, span, rt_total, align[1]);
                 let ry = if *left {
                     gy + base_size + decoration_gap(base_size)
                 } else {
                     gy - rt_size - decoration_gap(base_size)
                 } - lift;
-                for (g, gx) in rt.iter().zip(ruby_positions(rt, start_x, step)) {
+                for (g, gx) in rt.iter().zip(ruby_positions(rt, start_x, rt_gap)) {
                     // 小さい字は、親の字の側に寄せる。
                     let ry = if *left {
                         ry
@@ -16446,7 +16609,7 @@ fn place_row(
                     }
                     ink.push(page, placement(g, gx, ry, g.advance, g.font_size, false));
                 }
-                x += span + pad_after;
+                x += pad_before + span + pad_after;
             }
             Item::Tcy { glyphs, .. } => {
                 for g in glyphs {
@@ -24841,6 +25004,7 @@ mod glyph_tests {
             rt: (0..lines).map(|_| glyph('よ', 5.0, false)).collect(),
             left: false,
             overhang: false,
+            align: [RubyAlign::SpaceAround; 2],
             hang: [0.0; 2],
         };
         let breaks: Vec<u32> = (0..lines).map(|i| i * 2 + 1).collect();
@@ -24897,10 +25061,19 @@ mod glyph_tests {
                 rt: pairs('じ'),
                 left: false,
                 overhang: true,
+                align: [RubyAlign::SpaceAround; 2],
+                pair_aligns: Vec::new(),
                 hang: [0.0; 2],
             };
             let mut items = vec![Item::Indent(1.0)];
-            push_separate_ruby(ruby, &[[true; 2]; 20], &[], false, room, &mut items);
+            let shapes: Vec<_> = (0..20)
+                .map(|pair| PairShape {
+                    has_base: true,
+                    has_reading: true,
+                    pair,
+                })
+                .collect();
+            push_separate_ruby(ruby, &shapes, &[], false, room, &mut items);
             assert_eq!(items.len() - 1, expected, "{room}");
             let (mut base_len, mut rt_len) = (0, 0);
             for item in &items {
@@ -25160,6 +25333,7 @@ mod glyph_tests {
                 rt: (0..count).map(|_| glyph('よ', 10.0, false)).collect(),
                 left: false,
                 overhang: true,
+                align: [RubyAlign::SpaceAround; 2],
                 hang: [0.0; 2],
             }];
             RUBY_SPLIT_WORK.with(|c| c.set(0));
