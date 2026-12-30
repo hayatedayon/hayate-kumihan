@@ -649,6 +649,16 @@ pub(super) enum Entry<'a> {
     Image(&'a ImagePlacement),
 }
 
+impl Entry<'_> {
+    pub(super) fn z_index(&self) -> i32 {
+        match self {
+            Entry::Glyph(glyph) => glyph.z_index,
+            Entry::Rect(rect) => rect.z_index,
+            Entry::Image(image) => image.z_index,
+        }
+    }
+}
+
 /// 項目の持ち方。どちらも項目の番号で読む。
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
@@ -722,6 +732,16 @@ impl<'a> Source<'a> {
         match self {
             Source::Open(items) => items.iter().all(|item| test(item.z_index())),
             Source::Packed(packed) => packed.z_indices().all(test),
+        }
+    }
+
+    /// 項目の `z_index` から出した `key` が、項目の順に下がらないか。
+    pub(super) fn is_sorted_by_z<K: PartialOrd>(self, key: impl Fn(i32) -> K) -> bool {
+        match self {
+            Source::Open(items) => items
+                .windows(2)
+                .all(|w| key(w[0].z_index()) <= key(w[1].z_index())),
+            Source::Packed(_) => self.entries().map(|item| key(item.z_index())).is_sorted(),
         }
     }
 

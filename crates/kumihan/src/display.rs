@@ -1073,14 +1073,12 @@ impl Page {
     /// For the length of the call the page holds every glyph on its own, which
     /// takes several times the memory of the page.
     pub fn for_each_item_mut(&mut self, mut change: impl FnMut(ItemMut<'_>)) {
-        self.edit(|page| {
-            for item in page.items.open() {
-                change(match item {
-                    DisplayItem::Glyph(glyph) => ItemMut::Glyph(GlyphMut { glyph }),
-                    DisplayItem::Rect(rect) => ItemMut::Rect(rect),
-                    DisplayItem::Image(image) => ItemMut::Image(image),
-                });
-            }
+        self.items.change_each(self.vertical, |item| {
+            change(match item {
+                DisplayItem::Glyph(glyph) => ItemMut::Glyph(GlyphMut { glyph }),
+                DisplayItem::Rect(rect) => ItemMut::Rect(rect),
+                DisplayItem::Image(image) => ItemMut::Image(image),
+            });
         });
     }
 
@@ -1093,15 +1091,16 @@ impl Page {
     /// For the length of the call the page holds every glyph on its own, which
     /// takes several times the memory of the page.
     pub fn retain_items(&mut self, mut keep: impl FnMut(Item<'_>) -> bool) {
-        self.edit(|page| {
-            page.retain_stored(|item| {
-                let only = std::slice::from_ref(item);
-                view::Source::Open(only)
-                    .flat(0..1, None)
-                    .next()
-                    .is_some_and(&mut keep)
-            });
-        });
+        // 先に全部を聞き、消す物が無ければ、詰めた形を開かない。
+        let source = self.items.source();
+        let kept: Vec<bool> = (0..source.len())
+            .map(|at| source.flat(at..at + 1, None).next().is_some_and(&mut keep))
+            .collect();
+        if kept.iter().all(|&keeps| keeps) {
+            return;
+        }
+        let mut kept = kept.into_iter();
+        self.edit(|page| page.retain_stored(|_| kept.next().unwrap_or(true)));
     }
 
     // 項目を開いて書き換え、詰めてあったページは詰め直す。
@@ -2777,15 +2776,12 @@ impl Page {
     pub(crate) fn sort_by_paint_order(&mut self) {
         // 組版がまとまりを出すようになったら、まとまりを 1 つの物として並べる。
         debug_assert!(self.groups.is_none(), "sorting would tear layers apart");
-        if !self
-            .items
-            .opened()
-            .windows(2)
-            .all(|w| paint_layer(w[0].z_index()) <= paint_layer(w[1].z_index()))
-        {
-            self.items
-                .open()
-                .sort_by_key(|item| paint_layer(item.z_index()));
+        if !self.items.source().is_sorted_by_z(paint_layer) {
+            self.edit(|page| {
+                page.items
+                    .open()
+                    .sort_by_key(|item| paint_layer(item.z_index()));
+            });
         }
         // 押した所のリンクは後ろから探すので、リンクも描く順に並べる。
         self.links.sort_by_key(|link| paint_layer(link.z_index));

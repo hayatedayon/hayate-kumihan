@@ -2,7 +2,7 @@
 
 use super::packed::Packed;
 use super::view::Source;
-use super::{DisplayItem, ImagePlacement, RectMark, RectPlacement};
+use super::{DisplayEffects, DisplayItem, ImagePlacement, Rect, RectMark, RectPlacement};
 use std::sync::Arc;
 
 impl Closed {
@@ -29,6 +29,50 @@ pub(crate) struct Closed {
     // 試験が列として読むための写し。試験の外では列を作らない。
     #[cfg(test)]
     listed: Box<std::sync::OnceLock<Vec<DisplayItem>>>,
+}
+
+/// [`ItemMut`](super::ItemMut) で変えられる欄の値。直す前と後で違えば、直した項目。
+/// 飾りは番地で比べる（詰めた形と分け合っている飾りは、書き換える時に写るので番地が変わる）。
+#[derive(PartialEq)]
+enum Mark {
+    // 字は飾りだけを変えられる。
+    Glyph(usize),
+    Rect([u32; 8], crate::Color, i32, (u8, [u32; 3]), usize),
+    Image(String),
+}
+
+impl Mark {
+    fn of(item: &DisplayItem) -> Self {
+        let address = |effects: &Option<Arc<DisplayEffects>>| {
+            effects.as_ref().map_or(0, |e| Arc::as_ptr(e) as usize)
+        };
+        match item {
+            DisplayItem::Glyph(glyph) => Self::Glyph(address(&glyph.effects)),
+            DisplayItem::Rect(r) => {
+                let [a, b, c, d] = r.corner_radii.map(f32::to_bits);
+                let Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } = r.rect;
+                let [x, y, width, height] = [x, y, width, height].map(f32::to_bits);
+                Self::Rect(
+                    [x, y, width, height, a, b, c, d],
+                    r.color,
+                    r.z_index,
+                    match r.mark {
+                        RectMark::Plain => (0, [0; 3]),
+                        RectMark::Glyph(at) => (1, at.map(f32::to_bits)),
+                        RectMark::Added => (2, [0; 3]),
+                    },
+                    address(&r.effects),
+                )
+            }
+            // 画像は少ないので、文字列にして全部の欄を比べる。
+            DisplayItem::Image(image) => Self::Image(format!("{image:?}")),
+        }
+    }
 }
 
 // ページは別のスレッドへ渡せる。
@@ -89,6 +133,30 @@ impl PageItems {
         match self {
             Self::Open(items) => items,
             Self::Packed(_) => unreachable!("opened just above"),
+        }
+    }
+
+    /// 項目を 1 つずつ `change` に直させる。詰めてあれば、直した項目があった時だけ
+    /// 詰め直す（向きは `vertical`）。
+    pub(super) fn change_each(&mut self, vertical: bool, mut change: impl FnMut(&mut DisplayItem)) {
+        let Self::Packed(closed) = self else {
+            self.open().iter_mut().for_each(change);
+            return;
+        };
+        let mut changed = false;
+        let items: Vec<DisplayItem> = closed
+            .packed
+            .items()
+            .map(|mut item| {
+                let before = (!changed).then(|| Mark::of(&item));
+                change(&mut item);
+                changed |= before.is_some_and(|before| before != Mark::of(&item));
+                item
+            })
+            .collect();
+        if changed {
+            *self = Self::Open(items);
+            self.pack(vertical);
         }
     }
 
@@ -223,9 +291,10 @@ impl<'a> IntoIterator for &'a mut PageItems {
 
 #[cfg(test)]
 mod tests {
-    use super::OPENED;
-    use crate::display::GroupEffects;
+    use super::{PageItems, OPENED};
+    use crate::display::{GroupEffects, ItemMut};
     use crate::{Book, Color, Engine, Highlight, LayoutSettings, Page, Rect, RectPlacement};
+    use std::sync::Arc;
 
     fn opened() -> usize {
         OPENED.with(std::cell::Cell::get)
@@ -329,6 +398,50 @@ mod tests {
         assert_eq!(read(&packed), read(&open));
         assert!(packed.items.is_packed());
         assert!(!open.items.is_packed());
+    }
+
+    #[test]
+    fn a_change_that_changes_nothing_keeps_the_packed_form() {
+        let mut page = page();
+        page.push_rect(box_at(1.0));
+        let shared = page.clone();
+        let same_form = |page: &Page| match (&page.items, &shared.items) {
+            (PageItems::Packed(a), PageItems::Packed(b)) => Arc::ptr_eq(&a.packed, &b.packed),
+            _ => false,
+        };
+        let before = opened();
+        page.retain_items(|_| true);
+        assert_eq!(opened(), before);
+        page.for_each_item_mut(|item| {
+            if let ItemMut::Glyph(glyph) = item {
+                let _ = glyph.glyph();
+            }
+        });
+        assert!(same_form(&page), "not packed again");
+        page.for_each_item_mut(|item| {
+            if let ItemMut::Rect(rect) = item {
+                *rect = rect.clone().with_color(Color::rgb(1, 2, 3));
+            }
+        });
+        assert!(page.items.is_packed());
+        assert!(!same_form(&page));
+    }
+
+    #[test]
+    fn a_packed_page_out_of_painting_order_is_sorted_like_an_open_one() {
+        let mut packed = page();
+        let mut behind = box_at(1.0);
+        behind.z_index = -1;
+        packed.push_rect(behind);
+        let mut open = packed.clone();
+        open.items.open();
+        packed.sort_by_paint_order();
+        open.sort_by_paint_order();
+        assert_eq!(read(&packed), read(&open));
+        assert!(packed.items.is_packed());
+        let sorted = opened();
+        packed.sort_by_paint_order();
+        assert_eq!(opened(), sorted);
     }
 
     #[test]
