@@ -205,7 +205,7 @@ pub(crate) struct GroupFace {
     /// 面を引く内部の名前。
     pub(crate) actual: String,
     /// 始まりの順で、重ならない範囲。空はすべての字。
-    ranges: Box<[(u32, u32)]>,
+    pub(crate) ranges: Box<[(u32, u32)]>,
 }
 
 impl GroupFace {

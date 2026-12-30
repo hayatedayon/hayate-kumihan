@@ -1791,7 +1791,10 @@ impl Shaper<'_> {
                 });
             }
         }
+        let (by_id, owners) = GroupFaces::index(&members);
         GroupFaces {
+            by_id,
+            owners,
             list: Arc::clone(list),
             weight: style.weight,
             italic: style.italic,

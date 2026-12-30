@@ -187,6 +187,9 @@ fn push_logical(glyphs: &[Sg], rtl: bool, size: f32, out: &mut Vec<RawGlyph>) {
     }
 }
 
+/// 字を受け持つ並びの面と、その面に頼む太さ。
+type Picked<'a> = Option<(&'a Member, Weight)>;
+
 /// `font-family` の名前の順に引く面の並び。字ごとに、先にある面から引き、並びに無い字は
 /// `tail` の家族の代わりの字体の道で引く。
 pub(super) struct GroupFaces {
@@ -201,6 +204,10 @@ pub(super) struct GroupFaces {
     pub(super) tail: super::FamilyChoice,
     /// 太字の無い本の面を後に回したとき、その面を引く太さ。
     pub(super) deferred: Option<u16>,
+    /// `members` の字体の番号と並びの番号の組。字体の番号の順。
+    pub(super) by_id: Box<[(ID, u32)]>,
+    /// 面が多い並びだけが持つ、字から面を引く表。
+    pub(super) owners: Option<Owners>,
 }
 
 /// 並びの面 1 つ。
@@ -234,7 +241,105 @@ impl Member {
 
 impl GroupFaces {
     fn member(&self, id: ID) -> Option<&Member> {
-        self.members.iter().find(|member| member.id == id)
+        let at = self.by_id.partition_point(|&(found, _)| found < id);
+        let &(found, member) = self.by_id.get(at)?;
+        (found == id).then(|| &self.members[member as usize])
+    }
+
+    /// 面の並びから、引くための表を作る。
+    pub(super) fn index(members: &[Member]) -> (Box<[(ID, u32)]>, Option<Owners>) {
+        let mut by_id: Vec<(ID, u32)> = members.iter().map(|m| m.id).zip(0..).collect();
+        by_id.sort_unstable();
+        by_id.dedup_by_key(|&mut (id, _)| id);
+        let owners = (members.len() > SCANNED_MEMBERS).then(|| Owners::new(members));
+        (by_id.into(), owners)
+    }
+}
+
+/// この数までの並びは、語ごとに先頭から全部の面を見る。
+const SCANNED_MEMBERS: usize = 16;
+
+/// 字から、受け持つ面の番号を引く表。面の数に比例する手間を語ごとに掛けないために持つ。
+pub(super) struct Owners {
+    /// 範囲と面の番号。範囲の始まりの順。
+    ranges: Box<[(u32, u32, u32)]>,
+    /// `ranges` の終わりの最大を、2 分木の形で持つ。根は 1 番。
+    ends: Box<[u32]>,
+    /// 範囲を持たない面の番号（どの字で引くかは面に聞く）。
+    others: Box<[u32]>,
+}
+
+impl Owners {
+    fn new(members: &[Member]) -> Self {
+        let (mut ranges, mut others) = (Vec::new(), Vec::new());
+        for (member, at) in members.iter().zip(0u32..) {
+            match &member.cover {
+                Cover::Range(group, face) => {
+                    let declared = &group.faces[*face].ranges;
+                    if declared.is_empty() {
+                        others.push(at);
+                    }
+                    ranges.extend(declared.iter().map(|&(lo, hi)| (lo, hi, at)));
+                }
+                Cover::All | Cover::Latin { .. } => others.push(at),
+            }
+        }
+        Self::from_ranges(ranges, others)
+    }
+
+    fn from_ranges(mut ranges: Vec<(u32, u32, u32)>, others: Vec<u32>) -> Self {
+        ranges.sort_unstable();
+        let leaves = ranges.len().next_power_of_two();
+        let mut ends = vec![0; leaves * 2];
+        for (at, &(_, hi, _)) in ranges.iter().enumerate() {
+            ends[leaves + at] = hi;
+        }
+        for node in (1..leaves).rev() {
+            ends[node] = ends[node * 2].max(ends[node * 2 + 1]);
+        }
+        Self {
+            ranges: ranges.into(),
+            ends: ends.into(),
+            others: others.into(),
+        }
+    }
+
+    /// `run` の字を受け持ちうる面の番号を、並びの順で重ねずに `found` に入れる。
+    fn find(&self, run: &str, found: &mut Vec<u32>) {
+        found.clear();
+        found.extend_from_slice(&self.others);
+        for c in run.chars() {
+            let c = u32::from(c);
+            let starting = self.ranges.partition_point(|&(lo, ..)| lo <= c);
+            self.ending_after(1, 0, self.ends.len() / 2, starting, c, found);
+        }
+        found.sort_unstable();
+        found.dedup();
+    }
+
+    /// `node` の下（`from` から `len` 個）の、始まりの順で `limit` より前の範囲のうち、終わりが
+    /// `c` 以上のものの面を足す。
+    fn ending_after(
+        &self,
+        node: usize,
+        from: usize,
+        len: usize,
+        limit: usize,
+        c: u32,
+        found: &mut Vec<u32>,
+    ) {
+        if from >= limit || self.ends[node] < c {
+            return;
+        }
+        if len == 1 {
+            if let Some(&(_, _, member)) = self.ranges.get(from) {
+                found.push(member);
+            }
+            return;
+        }
+        let half = len / 2;
+        self.ending_after(node * 2, from, half, limit, c, found);
+        self.ending_after(node * 2 + 1, from + half, half, limit, c, found);
     }
 }
 
@@ -307,10 +412,11 @@ fn next_member<'m>(
 ) -> (Option<&'m Member>, Option<Arc<Face>>, Weight, bool) {
     let mut lost = false;
     for member in listed {
+        if spec.stop.is_some_and(super::RunShared::cancelled) {
+            break;
+        }
         // 受け持つ字が無い面は、引かない（後でほどく面はほどかない）。
-        if !run.chars().any(|c| member.covers(c))
-            || spec.stop.is_some_and(super::RunShared::cancelled)
-        {
+        if !run.chars().any(|c| member.covers(c)) {
             continue;
         }
         // 太さを読むのも面をほどくので、引く面だけ。
@@ -368,6 +474,8 @@ pub(super) struct NativeShaper {
     /// 語の整形で使い回す入れ物（中身は語ごとに作り直す）。
     scripts: Vec<Script>,
     tried: Vec<ID>,
+    /// 面の多い並びで、語の字を受け持ちうる面の番号を入れる入れ物。
+    owned: Vec<u32>,
     features: Vec<harfrust::Feature>,
 }
 
@@ -526,6 +634,7 @@ impl NativeShaper {
             spare: Vec::new(),
             scripts: Vec::new(),
             tried: Vec::new(),
+            owned: Vec::new(),
             features: Vec::new(),
         }
     }
@@ -1265,7 +1374,21 @@ impl NativeShaper {
         // 並びの面を先に引き、そのあとに候補の並び。並びの面は候補の側では引かない（範囲の外の字を
         // 持っていても、並びの範囲に従う）。
         let members = spec.group.map(|group| &**group);
-        let mut listed = members.into_iter().flat_map(|group| group.members.iter());
+        let mut owned = std::mem::take(&mut self.owned);
+        let narrowed = members
+            .and_then(|group| group.owners.as_ref())
+            .map(|owners| owners.find(&line[range.clone()], &mut owned))
+            .is_some();
+        let mut at = 0;
+        let mut listed = std::iter::from_fn(|| {
+            let next = if narrowed {
+                *owned.get(at)? as usize
+            } else {
+                at
+            };
+            at += 1;
+            members?.members.get(next)
+        });
         let mut groups = candidates.groups();
         let run = &line[range.clone()];
         // 引いた面が並びの面なら、その面と太さ。候補の面の道には値を増やさないので、ここで渡す。
@@ -1321,7 +1444,7 @@ impl NativeShaper {
         let mut unusable: Option<(Vec<Sg>, Vec<usize>)> = None;
         let mut first: Option<(Vec<Sg>, Vec<usize>)> = None;
         // 整形を飛ばした最初の面。その字形が結果に残るときだけ、あとで整形する。
-        let mut skipped: Option<(Arc<Face>, Spec<'_>)> = None;
+        let mut skipped: Option<(Arc<Face>, Picked<'_>)> = None;
         // `first` を整形した面。
         let mut first_face: Option<Arc<Face>> = None;
         // 面が受け持たないまとまりは、字が無いものと同じに扱う。
@@ -1344,7 +1467,7 @@ impl NativeShaper {
             };
             if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
                 first = Some(all_missing(&face, run, range.start, rtl, spec));
-                skipped = Some((face, *spec));
+                skipped = Some((face, picked.get()));
                 break;
             }
             let (glyphs, missing, outcome) =
@@ -1539,8 +1662,15 @@ impl NativeShaper {
         #[cfg(test)]
         let skipped_id = skipped.as_ref().map(|(face, _)| face.id);
         // 飛ばした面の「字が無い」字形が残るときは、その面で整形した字形（送り幅を持つ）に差し替える。
-        if let Some((face, spec)) = skipped {
-            let spec = &spec;
+        if let Some((face, picked)) = skipped {
+            let own;
+            let spec = match picked {
+                Some((member, weight)) => {
+                    own = member_weighted(spec, member, weight);
+                    &own
+                }
+                None => spec,
+            };
             let left = |sg: &Sg| sg.glyph.font_id == face.id && sg.glyph.glyph_id == 0;
             if out.iter().any(left) {
                 let (real, _, _) =
@@ -1562,6 +1692,7 @@ impl NativeShaper {
             assert_ranges_kept(&out, members, line, head.or(skipped_id));
         }
         self.broken_face |= broken.get();
+        self.owned = owned;
         self.tried = tried;
         self.features = features;
         if let Some(c) = single.filter(|_| simple && missing.is_empty()) {
@@ -4036,5 +4167,45 @@ mod tests {
         assert!(cache.text.len() <= super::CACHE_MAX_TEXT);
         assert!(cache.units.len() <= super::CACHE_MAX_GLYPHS);
         assert!(cache.entries.len() > 1_000, "{}", cache.entries.len());
+    }
+}
+
+#[cfg(test)]
+mod owners_tests {
+    use super::Owners;
+
+    #[test]
+    fn the_table_finds_the_same_faces_as_a_scan() {
+        let mut seed = 0x2545_f491u32;
+        let mut next = |limit: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % limit
+        };
+        for round in 0..200 {
+            let faces = 1 + next(40);
+            let ranges: Vec<(u32, u32, u32)> = (0..next(120))
+                .map(|_| {
+                    let lo = 0x41 + next(64);
+                    (lo, lo + next(8), next(faces))
+                })
+                .collect();
+            let others: Vec<u32> = (0..faces).filter(|at| at % 11 == round % 11).collect();
+            let table = Owners::from_ranges(ranges.clone(), others.clone());
+            let run: String = (0..next(4) + 1)
+                .filter_map(|_| char::from_u32(0x41 + next(80)))
+                .collect();
+            let mut want = others;
+            for c in run.chars().map(u32::from) {
+                let held = ranges.iter().filter(|(lo, hi, _)| (*lo..=*hi).contains(&c));
+                want.extend(held.map(|&(.., at)| at));
+            }
+            want.sort_unstable();
+            want.dedup();
+            let mut found = Vec::new();
+            table.find(&run, &mut found);
+            assert_eq!(found, want, "{run:?} {ranges:?}");
+        }
     }
 }
