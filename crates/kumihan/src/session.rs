@@ -1969,6 +1969,11 @@ impl BookSession {
                 )
                 .chain(
                     outcome
+                        .background_layers_left_out
+                        .then(|| background_layers_warning(chapter_index)),
+                )
+                .chain(
+                    outcome
                         .table_over_slots
                         .then(|| table_slots_warning(chapter_index)),
                 )
@@ -2658,6 +2663,18 @@ fn base_left_out_warning(chapter_index: usize) -> LayoutWarning {
         message: format!(
             "chapter {chapter_index} has a <base> past a limit: its references are \
              resolved from the chapter itself"
+        ),
+    }
+}
+
+fn background_layers_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(Limit::BackgroundLayers),
+        chapter_index: Some(chapter_index),
+        message: format!(
+            "chapter {chapter_index}: a box has more than {} background layers: \
+             the ones past the limit are not drawn",
+            crate::css::MAX_BACKGROUND_LAYERS
         ),
     }
 }

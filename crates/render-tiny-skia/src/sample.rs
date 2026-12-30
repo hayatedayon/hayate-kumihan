@@ -49,63 +49,68 @@ struct Tap3 {
 
 /// 箱の長さ `boxed` のうち `from..to` の画素の [`Taps`]。`size` は元の画素の数。
 fn taps(span: Span, size: u32, boxed: f64, from: u32, to: u32, pixelated: bool) -> Vec<Taps> {
+    (from..to)
+        .map(taps_at(span, size, boxed, pixelated))
+        .collect()
+}
+
+/// [`taps`] の 1 画素分。
+fn taps_at(span: Span, size: u32, boxed: f64, pixelated: bool) -> impl Fn(u32) -> Taps {
     let (start, length) = (f64::from(span.start), f64::from(span.length));
     // 切り抜きに掛かる画素だけを読む。
     let last = ((start + length - 1e-3).ceil() - 1.0).clamp(0.0, f64::from(size - 1)) as u32;
     let first = (start + 1e-3).floor().clamp(0.0, f64::from(last)) as u32;
-    let inside = |p: f64| p.clamp(f64::from(first), f64::from(last)) as u32;
+    let inside = move |p: f64| p.clamp(f64::from(first), f64::from(last)) as u32;
     let step = length / boxed;
-    (from..to)
-        .map(|i| {
-            let mut taps = Taps {
-                count: 0,
-                at: [0; MAX_TAPS],
-                weight: [0; MAX_TAPS],
-            };
-            let mut add = |at: u32, weight: u32| {
-                if weight > 0 {
-                    taps.at[taps.count] = at;
-                    taps.weight[taps.count] = weight as u16;
-                    taps.count += 1;
-                }
-            };
-            if step > 1.0 + 1e-6 {
-                let a = start + f64::from(i) * step;
-                let b = a + step;
-                let covered = (b.ceil() - a.floor()) as usize;
-                if covered <= MAX_TAPS {
-                    // 端の画素は重なりの分だけ。丸めの余りは最後の画素が取る。
-                    let mut left = ONE;
-                    let mut p = a.floor();
-                    for n in 0..covered {
-                        let overlap = (b.min(p + 1.0) - a.max(p)).max(0.0);
-                        let weight = if n + 1 == covered {
-                            left
-                        } else {
-                            ((overlap / step * f64::from(ONE)).round() as u32).min(left)
-                        };
-                        left -= weight;
-                        add(inside(p), weight);
-                        p += 1.0;
-                    }
-                } else {
-                    for n in 0..MAX_TAPS {
-                        let at = a + (n as f64 + 0.5) * step / MAX_TAPS as f64;
-                        add(inside(at.floor()), ONE / MAX_TAPS as u32);
-                    }
-                }
-            } else if pixelated {
-                add(inside((start + (f64::from(i) + 0.5) * step).floor()), ONE);
-            } else {
-                let at = start + (f64::from(i) + 0.5) * step - 0.5;
-                let low = at.floor();
-                let high = (((at - low) * f64::from(ONE)).round() as u32).min(ONE);
-                add(inside(low), ONE - high);
-                add(inside(low + 1.0), high);
+    move |i| {
+        let mut taps = Taps {
+            count: 0,
+            at: [0; MAX_TAPS],
+            weight: [0; MAX_TAPS],
+        };
+        let mut add = |at: u32, weight: u32| {
+            if weight > 0 {
+                taps.at[taps.count] = at;
+                taps.weight[taps.count] = weight as u16;
+                taps.count += 1;
             }
-            taps
-        })
-        .collect()
+        };
+        if step > 1.0 + 1e-6 {
+            let a = start + f64::from(i) * step;
+            let b = a + step;
+            let covered = (b.ceil() - a.floor()) as usize;
+            if covered <= MAX_TAPS {
+                // 端の画素は重なりの分だけ。丸めの余りは最後の画素が取る。
+                let mut left = ONE;
+                let mut p = a.floor();
+                for n in 0..covered {
+                    let overlap = (b.min(p + 1.0) - a.max(p)).max(0.0);
+                    let weight = if n + 1 == covered {
+                        left
+                    } else {
+                        ((overlap / step * f64::from(ONE)).round() as u32).min(left)
+                    };
+                    left -= weight;
+                    add(inside(p), weight);
+                    p += 1.0;
+                }
+            } else {
+                for n in 0..MAX_TAPS {
+                    let at = a + (n as f64 + 0.5) * step / MAX_TAPS as f64;
+                    add(inside(at.floor()), ONE / MAX_TAPS as u32);
+                }
+            }
+        } else if pixelated {
+            add(inside((start + (f64::from(i) + 0.5) * step).floor()), ONE);
+        } else {
+            let at = start + (f64::from(i) + 0.5) * step - 0.5;
+            let low = at.floor();
+            let high = (((at - low) * f64::from(ONE)).round() as u32).min(ONE);
+            add(inside(low), ONE - high);
+            add(inside(low + 1.0), high);
+        }
+        taps
+    }
 }
 
 /// 描く元の画素。
@@ -470,6 +475,229 @@ fn across<const C: usize>(row: &[u8], columns: &[Taps], out: &mut [u16]) {
         for (out, sum) in out.iter_mut().zip(sum) {
             *out = (sum >> 6) as u16;
         }
+    }
+}
+
+/// Where the tiles of a repeating picture lie, in the pixels of the pixmap.
+#[derive(Clone, Copy)]
+pub(crate) struct Tile {
+    /// The corner of one tile.
+    pub(crate) start: (f32, f32),
+    pub(crate) size: (f32, f32),
+    /// The distance to the next tile; `None`: one tile.
+    pub(crate) step: (Option<f32>, Option<f32>),
+}
+
+/// The pixels of `from..to` along one axis that a tile covers, each with how
+/// far into its tile it is and how many pixels that tile takes. The edges of
+/// every tile are rounded to whole pixels, as the edges of a single picture
+/// are, so the work goes with the pixels and not with the number of tiles.
+fn covered(
+    (from, to): (i64, i64),
+    start: f32,
+    size: f32,
+    step: Option<f32>,
+) -> Vec<(i64, u32, u32)> {
+    let (start, size) = (f64::from(start), f64::from(size));
+    let step = step.map(f64::from).filter(|step| *step > 0.0);
+    let edges = |nth: f64| {
+        let at = start + nth * step.unwrap_or(0.0);
+        let low = (at + 0.5).floor() as i64;
+        // すき間なく並ぶときは、次の 1 枚の始まりと同じ式で終わりを出す。
+        let end = match step {
+            Some(step) if step == size => start + (nth + 1.0) * step,
+            _ => at + size,
+        };
+        (low, ((end + 0.5).floor() as i64).max(low + 1))
+    };
+    (from..to)
+        .filter_map(|pixel| {
+            let nth = step.map_or(0.0, |step| ((pixel as f64 + 0.5 - start) / step).floor());
+            let (mut low, mut high) = edges(nth);
+            if pixel < low && step.is_some() {
+                (low, high) = edges(nth - 1.0);
+            }
+            (low <= pixel && pixel < high)
+                .then(|| (pixel, (pixel - low) as u32, (high - low) as u32))
+        })
+        .collect()
+}
+
+/// [`draw`] for a picture laid in tiles over `area`: only the pixels of the
+/// area are written, each from the tile it falls on.
+pub(crate) fn draw_tiled(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    source: Source<'_>,
+    (left, top, width, height): (f32, f32, f32, f32),
+    tile: Tile,
+    (crop_x, crop_y): (Span, Span),
+    pixelated: bool,
+    cancel: Option<&CancelToken>,
+) {
+    let numbers = [
+        left,
+        top,
+        width,
+        height,
+        tile.start.0,
+        tile.start.1,
+        tile.size.0,
+        tile.size.1,
+    ];
+    if !numbers.iter().all(|v| v.is_finite()) || source.width() == 0 || source.height() == 0 {
+        return;
+    }
+    let within = |start: f32, length: f32, limit: u32| {
+        let clamp = |v: f32| (v as i64).clamp(0, i64::from(limit));
+        (clamp(start), clamp(start + length))
+    };
+    let across = covered(
+        within(left, width, pixmap.width()),
+        tile.start.0,
+        tile.size.0,
+        tile.step.0,
+    );
+    let down = covered(
+        within(top, height, pixmap.height()),
+        tile.start.1,
+        tile.size.1,
+        tile.step.1,
+    );
+    let (Some(&(first, ..)), Some(&(last, ..))) = (across.first(), across.last()) else {
+        return;
+    };
+    let span = (last - first + 1) as usize;
+    // 小さい 1 枚が画素の整数倍の間隔で並べば、1 枚分だけ混ぜて写す。
+    let kept = match (kept_period(tile.step.0), kept_period(tile.step.1)) {
+        (Some(x), Some(y)) => Some((Period::of(&across, x), Period::of(&down, y))),
+        _ => None,
+    };
+    let tapped = |crop: Span, size: u32, pixels: &[(i64, u32, u32)]| {
+        pixels
+            .iter()
+            .map(|&(_, into, length)| taps_at(crop, size, f64::from(length), pixelated)(into))
+            .collect::<Vec<_>>()
+    };
+    let (mixed_across, mixed_down) = match &kept {
+        Some((x, y)) => (&across[..x.count], &down[..y.count]),
+        None => (&across[..], &down[..]),
+    };
+    let columns = tapped(crop_x, source.width(), mixed_across);
+    let rows = tapped(crop_y, source.height(), mixed_down);
+    if rows.is_empty() {
+        return;
+    }
+    let count = columns.len();
+    let columns = ColTaps::from_taps(columns, source.width());
+    // 混ぜた帯を、すき間を透明にした帯に写して置く。行にすき間があれば、そこで帯を分ける。
+    let mut spread = Vec::new();
+    let mut cell = Vec::new();
+    let mut put = |band: &[u8], at: i64, channels: usize| {
+        if kept.is_some() {
+            cell.extend_from_slice(band);
+            return;
+        }
+        let lines = &down[at as usize..][..band.len() / (count * channels)];
+        let mut from = 0;
+        for run in lines.chunk_by(|a, b| a.0 + 1 == b.0) {
+            spread.clear();
+            spread.resize(run.len() * span * 4, 0);
+            for row in spread.chunks_exact_mut(span * 4) {
+                for &(x, ..) in &across {
+                    let to = &mut row[(x - first) as usize * 4..][..4];
+                    put_pixel(to, &band[from..from + channels]);
+                    from += channels;
+                }
+            }
+            put_rgba(pixmap, &spread, span, (first, run[0].0));
+        }
+    };
+    let channels = match source {
+        Source::Rgba(pixels) => {
+            mix::<4>(
+                pixels.data(),
+                source.width(),
+                &columns,
+                &rows,
+                cancel,
+                |band, at| put(band, at, 4),
+            );
+            4
+        }
+        Source::Gray { data, .. } => {
+            mix::<1>(data, source.width(), &columns, &rows, cancel, |band, at| {
+                put(band, at, 1)
+            });
+            1
+        }
+    };
+    let Some((x, y)) = kept else {
+        return;
+    };
+    // 取りやめて帯がそろわないときは写さない。
+    if cell.len() != x.count * y.count * channels {
+        return;
+    }
+    for &(line, ..) in &down {
+        let from = y.at(line) * x.count * channels;
+        spread.clear();
+        spread.resize(span * 4, 0);
+        for &(column, ..) in &across {
+            let to = &mut spread[(column - first) as usize * 4..][..4];
+            put_pixel(to, &cell[from + x.at(column) * channels..][..channels]);
+        }
+        put_rgba(pixmap, &spread, span, (first, line));
+    }
+}
+
+/// 灰か RGBA の 1 画素を RGBA で置く。
+#[inline]
+fn put_pixel(to: &mut [u8], pixel: &[u8]) {
+    match *pixel {
+        [gray] => to.copy_from_slice(&[gray, gray, gray, 255]),
+        _ => to.copy_from_slice(pixel),
+    }
+}
+
+/// 混ぜた物を覚えて写す、1 枚の間隔の上限（画素）。
+const KEPT_STEP: f32 = 64.0;
+
+fn kept_period(step: Option<f32>) -> Option<i64> {
+    step.filter(|step| *step >= 1.0 && step.fract() == 0.0 && *step <= KEPT_STEP)
+        .map(|step| step as i64)
+}
+
+/// 1 つの向きで繰り返す、覆う画素の並びの 1 周分。
+struct Period {
+    first: i64,
+    length: i64,
+    /// 1 周の中の覆う画素の数。
+    count: usize,
+    /// 1 周の中の場所ごとの、覆う画素の番号。
+    places: Vec<usize>,
+}
+
+impl Period {
+    /// `pixels` は [`covered`] の出力で、空でない。
+    fn of(pixels: &[(i64, u32, u32)], length: i64) -> Self {
+        let first = pixels.first().map_or(0, |p| p.0);
+        let mut places = vec![0; length as usize];
+        let mut count = 0;
+        for &(pixel, ..) in pixels.iter().take_while(|p| p.0 < first + length) {
+            places[(pixel - first) as usize] = count;
+            count += 1;
+        }
+        Self {
+            first,
+            length,
+            count,
+            places,
+        }
+    }
+
+    /// `pixel` に写す、1 周の中の画素の番号。
+    fn at(&self, pixel: i64) -> usize {
+        self.places[((pixel - self.first) % self.length) as usize]
     }
 }
 

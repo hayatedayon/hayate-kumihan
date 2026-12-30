@@ -1,6 +1,7 @@
 //! Each layer of a background is drawn, the first one written on top.
 
-use hayate_kumihan::{BookBuilder, Engine, LayoutSettings};
+use hayate_kumihan::display::Item;
+use hayate_kumihan::{BookBuilder, Color, Engine, LayoutSettings, Page, Rect, RectPlacement};
 use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 /// A red square of 10px and a blue one of 20px.
@@ -123,6 +124,42 @@ fn a_border_picture_takes_its_own_width_and_outset() {
     assert_eq!(out, (left - 8.0, top - 2.0, 4.0, 4.0));
     let short = items(&format!("border-image:url({RED}) 30% / 6px / 1px"));
     assert_eq!(short, (left - 1.0, top - 1.0, 6.0, 6.0));
+    // Numbers of the outset count the border, and there is none here.
+    let none = items("border-width:0;border-image-width:6px");
+    let counted = items("border-width:0;border-image-width:6px;border-image-outset:2");
+    assert_eq!(none, counted);
+    assert_eq!((none.2, none.3), (6.0, 6.0));
+}
+
+#[test]
+fn a_slice_without_a_unit_counts_picture_pixels() {
+    let pieces = |slice: &str| {
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let mut settings = LayoutSettings::default();
+        settings.font_family = engine
+            .load_user_font_bytes(include_bytes!(
+                "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+            ))
+            .expect("test font")
+            .families
+            .remove(0);
+        let css = format!("border:8px solid;border-image:url({BLUE}) {slice}");
+        let book = BookBuilder::new()
+            .chapter_html(
+                "chap1.xhtml",
+                format!("<html><body><div style=\"{css}\"><p>\u{672c}</p></div></body></html>"),
+            )
+            .build()
+            .unwrap();
+        let mut session = engine.session(book).unwrap();
+        let page = session.layout(&settings).unwrap().pages.remove(0);
+        page.images()
+            .map(|image| (image.rect(), image.crop()))
+            .collect::<Vec<_>>()
+    };
+    assert!(!pieces("5").is_empty());
+    assert_eq!(pieces("5"), pieces("25%"));
+    assert_ne!(pieces("5"), pieces("50%"));
 }
 
 #[test]
@@ -151,4 +188,406 @@ fn a_shorthand_leaves_the_blend_mode_of_an_earlier_declaration() {
     );
     assert_eq!(plain, [[255, 0, 0]]);
     assert_eq!(mixed, [[0, 0, 0]]);
+}
+
+#[test]
+fn a_gradient_frames_the_border_in_nine_pieces() {
+    let background = "#00ff00;border:6px solid;\
+                      border-image:linear-gradient(90deg, red 50%, blue 50%) 1";
+    let got = colors(background, &[(2, 2), (-3, 2), (2, 20), (-3, 20), (30, 20)]);
+    assert_eq!(
+        got,
+        [
+            [255, 0, 0],
+            [0, 0, 255],
+            [255, 0, 0],
+            [0, 0, 255],
+            [0, 255, 0]
+        ]
+    );
+    // Its own width is what is painted, not that of the border.
+    let got = colors(
+        "#00ff00;border:6px solid;\
+         border-image:linear-gradient(red, red) 1 / 2px",
+        &[(1, 20), (4, 20)],
+    );
+    assert_eq!(got, [[255, 0, 0], [0, 255, 0]]);
+}
+
+/// The page and drawing at `scale` of a box 300px wide with `declarations`,
+/// and the box in the drawing (left, top, right, bottom).
+fn tiled(declarations: &str, scale: f32) -> (Vec<[u8; 3]>, usize, usize) {
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    let css = format!("color:transparent;background-color:#010101;{declarations}");
+    let book = BookBuilder::new()
+        .chapter_html(
+            "chap1.xhtml",
+            format!("<html><body><div style=\"{css}\"><p>\u{672c}</p><p>\u{672c}</p><p>\u{672c}</p><p>\u{672c}</p></div></body></html>"),
+        )
+        .build()
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    let page = session.layout(&settings).unwrap().pages.remove(0);
+    let bounds = page.items().next().expect("the box").bounds();
+    let drawn = Renderer::new()
+        .render(&page, &RenderOptions::new(scale))
+        .expect("drawn");
+    let edge = |v: f32| (v * scale).round() as u32;
+    let (left, right) = (edge(bounds.x) + 1, edge(bounds.x + bounds.width) - 1);
+    let (top, bottom) = (edge(bounds.y) + 1, edge(bounds.y + bounds.height) - 1);
+    let mut pixels = Vec::new();
+    for y in top..bottom {
+        for x in left..right {
+            let p = drawn.pixmap().pixel(x, y).expect("inside the page");
+            pixels.push([p.red(), p.green(), p.blue()]);
+        }
+    }
+    (pixels, (right - left) as usize, (bottom - top) as usize)
+}
+
+#[test]
+fn tiles_of_a_broken_size_leave_no_line_and_no_drift() {
+    for scale in [1.0, 1.5] {
+        for background in [
+            format!("background-image:url({RED});background-size:7.3px 5.7px"),
+            "background-image:linear-gradient(red, red);background-size:7.3px 5.7px".to_owned(),
+        ] {
+            let (pixels, ..) = tiled(&background, scale);
+            assert!(
+                pixels.iter().all(|&p| p == [255, 0, 0]),
+                "{background} at {scale}"
+            );
+        }
+        // One pixel of each tile is blue: the far side of the box holds as
+        // many of them as the near side.
+        let (pixels, width, height) = tiled(
+            "background-image:linear-gradient(90deg, blue 40%, red 40%);\
+             background-size:2.5px 100%",
+            scale,
+        );
+        let row = &pixels[width * (height / 2)..][..width];
+        let blue = |part: &[[u8; 3]]| part.iter().filter(|p| **p == [0, 0, 255]).count() as i32;
+        let (near, far) = (blue(&row[..width / 3]), blue(&row[width - width / 3..]));
+        assert!((near - far).abs() <= 2, "{near} {far} at {scale}");
+    }
+}
+
+#[test]
+fn spaced_and_rounded_tiles_fill_the_box_from_edge_to_edge() {
+    for scale in [1.0, 1.5] {
+        for repeat in ["space", "round"] {
+            let (pixels, width, height) = tiled(
+                &format!("background-image:url({RED});background-repeat:{repeat}"),
+                scale,
+            );
+            let row = &pixels[..width];
+            assert_eq!(row[0], [255, 0, 0], "{repeat} at {scale}");
+            assert_eq!(row[width - 1], [255, 0, 0], "{repeat} at {scale}");
+            let gap = [1, 1, 1];
+            let gaps = pixels.iter().filter(|p| **p == gap).count();
+            assert_eq!(gaps > 0, repeat == "space", "{repeat} at {scale}");
+            assert!(height > 10);
+        }
+    }
+}
+
+#[test]
+fn a_tile_smaller_than_the_pixels_is_one_item() {
+    let (pixels, ..) = tiled(
+        "background-image:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAEklEQVR42mP4z8CABzGMSmNDALfKY53W1e90AAAAAElFTkSuQmCC);background-size:0.01px 0.01px",
+        1.0,
+    );
+    assert!(pixels.iter().all(|&p| p == [255, 0, 0]));
+}
+
+#[test]
+fn a_background_is_placed_and_cut_by_its_boxes() {
+    // A 10px border and 10px of padding around the text, drawn clear.
+    let styled =
+        |boxes: &str| format!("#00ff00;border:10px solid transparent;padding:10px;{boxes}");
+    let points = [(5, 20), (15, 20), (25, 20)];
+    let green = [0, 255, 0];
+    let white = [255, 255, 255];
+    let got = colors(&styled("background-clip:border-box"), &points);
+    assert_eq!(got, [green, green, green]);
+    let got = colors(&styled("background-clip:padding-box"), &points);
+    assert_eq!(got, [white, green, green]);
+    let got = colors(&styled("background-clip:content-box"), &points);
+    assert_eq!(got, [white, white, green]);
+    // A picture that does not repeat stands at the corner of its box.
+    for (origin, at) in [("border-box", 5), ("padding-box", 15), ("content-box", 25)] {
+        let got = colors(
+            &styled(&format!(
+                "background:url({RED}) no-repeat left top #00ff00;background-origin:{origin}"
+            )),
+            &[(at, at)],
+        );
+        assert_eq!(got, [[255, 0, 0]], "{origin}");
+    }
+}
+
+#[test]
+fn a_declaration_that_is_not_read_leaves_the_one_before() {
+    for wrong in [
+        "background: bogus",
+        "background: #ff0000 url(x.png), #0000ff",
+        "background: url(x.png) url(y.png)",
+        "background: element(#mark) #ff0000",
+        "background: url(x.png) 5 5 #ff0000",
+        "background: url(x.png) repeat-x repeat #ff0000",
+        "background-image: red",
+        "background-image: -webkit-gradient(linear, left top, left bottom, from(red), to(red))",
+        "background-size: -2px",
+        "background-size: nan%",
+    ] {
+        let got = colors(&format!("#00ff00;{wrong}"), &[(50, 20)]);
+        assert_eq!(got, [[0, 255, 0]], "{wrong}");
+    }
+}
+
+#[test]
+fn each_direction_of_a_two_word_repeat_is_read() {
+    let points = [(5, 5), (25, 5), (5, 25), (25, 25)];
+    let (red, white) = ([255, 0, 0], [255, 255, 255]);
+    for (repeat, want) in [
+        ("repeat no-repeat", [red, red, white, white]),
+        ("no-repeat repeat", [red, white, red, white]),
+        ("repeat repeat", [red, red, red, red]),
+    ] {
+        let got = colors(&format!("#ffffff url({RED}) {repeat}"), &points);
+        assert_eq!(got, want, "{repeat}");
+    }
+}
+
+/// A red pixel beside a blue one.
+const TWO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP4zwAE/wEHAAH/PX2MSQAAAABJRU5ErkJggg==";
+
+#[test]
+fn a_pixelated_background_keeps_hard_edges() {
+    let got = colors(
+        &format!("url({TWO}) 0 0 / 20px 10px; image-rendering: pixelated"),
+        &[(9, 5), (10, 5), (29, 5), (30, 5)],
+    );
+    let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+    assert_eq!(got, [red, blue, red, blue]);
+}
+
+#[test]
+fn a_clip_path_is_laid_over_the_border_box_of_a_cut_background() {
+    let got = colors(
+        "linear-gradient(red, red) content-box; padding: 20px; clip-path: inset(0 0 0 30px)",
+        &[(5, 30), (15, 30)],
+    );
+    let (red, white) = ([255, 0, 0], [255, 255, 255]);
+    assert_eq!(got, [white, red]);
+}
+
+#[test]
+fn a_picture_cut_by_the_padding_keeps_the_round_of_each_corner() {
+    let got = colors(
+        &format!("url({RED}); border-radius: 30px 0 0 0"),
+        &[(2, 2), (-3, -3), (-3, 2)],
+    );
+    let (red, white) = ([255, 0, 0], [255, 255, 255]);
+    assert_eq!(got, [white, red, red]);
+}
+
+#[test]
+fn a_turned_box_turns_its_tiles() {
+    let pattern = "background-image:linear-gradient(90deg,#ff0000 50%,#0000ff 50%);\
+                   background-size:13px 100%;background-position:3px 0";
+    let (upright, width, height) = tiled(pattern, 1.0);
+    let (turned, ..) = tiled(&format!("{pattern};transform:rotate(180deg)"), 1.0);
+    let mut differing = 0;
+    for y in 0..height {
+        for x in 0..width {
+            if turned[y * width + x] != upright[(height - 1 - y) * width + (width - 1 - x)] {
+                differing += 1;
+            }
+        }
+    }
+    // The edges of the stripes may be rounded to the other side.
+    assert!(differing <= height * (width / 13 + 1) * 2, "{differing}");
+}
+
+#[test]
+fn small_tiles_copied_from_one_repeat_exactly() {
+    for pattern in [
+        "background-image:conic-gradient(#ff0000,#00ff00,#0000ff);background-size:16px 12px"
+            .to_owned(),
+        format!("background-image:url({TWO});background-size:16px 12px"),
+    ] {
+        let (pixels, width, height) = tiled(&pattern, 1.0);
+        for y in 0..height {
+            for x in 0..width {
+                let first = pixels[(y % 12) * width + x % 16];
+                assert_eq!(pixels[y * width + x], first, "{pattern} at {x},{y}");
+            }
+        }
+        assert!(pixels.iter().any(|p| *p != pixels[0]), "{pattern}");
+    }
+}
+
+/// The `y` of the tile of each page of a tall box of stripes, and the height
+/// of the box on the first page.
+fn phases(extra: &str) -> (Vec<f32>, f32) {
+    let css = format!(
+        "div {{ color: transparent; background-image: linear-gradient(red, blue); \
+         background-size: 100% 70px; {extra} }}"
+    );
+    let body = format!("<div>{}</div>", "<br/>\u{672c}".repeat(80));
+    let pages = pages_of(&css, &body);
+    let boxes: Vec<_> = pages
+        .iter()
+        .map(|page| {
+            page.items()
+                .find_map(|item| match item {
+                    hayate_kumihan::Item::Rect(r) => {
+                        Some((r.rect().height, r.effects().tile.map_or(0.0, |t| t.rect.y)))
+                    }
+                    _ => None,
+                })
+                .expect("the box")
+        })
+        .collect();
+    (boxes.iter().map(|b| b.1).collect(), boxes[0].0)
+}
+
+#[test]
+fn a_box_cut_by_pages_goes_on_with_its_pattern() {
+    let (phase, first) = phases("");
+    assert!(phase.len() >= 2, "one page");
+    assert_eq!(phase[0], 0.0);
+    assert!((phase[1] + first).abs() < 0.01, "{phase:?} {first}");
+    let (phase, _) = phases("box-decoration-break: clone");
+    assert!(phase.iter().all(|y| *y == 0.0), "{phase:?}");
+}
+
+#[test]
+fn layers_past_the_pages_they_may_cover_are_left_out() {
+    // A rectangle over the whole page filled with a gradient of one colour.
+    let layer = |colour: &str| {
+        let body = format!(
+            "<div style=\"width:600px;height:800px;background-image:\
+             linear-gradient({colour},{colour});color:transparent\">x</div>"
+        );
+        pages_of("body{margin:0}", &body)[0]
+            .items()
+            .find_map(|item| match item {
+                Item::Rect(rect) => rect.effects().gradient.clone().map(Some),
+                _ => None,
+            })
+            .expect("the gradient")
+    };
+    let mut page = Page::new(600.0, 800.0);
+    let mut fill = |gradient| {
+        let mut rect = RectPlacement::new(Rect::new(0.0, 0.0, 600.0, 800.0), Color::BLACK);
+        rect.effects_mut().gradient = gradient;
+        page.push_rect(rect);
+    };
+    let red = layer("#ff0000");
+    for _ in 0..90 {
+        fill(red.clone());
+    }
+    fill(layer("#0000ff"));
+    let drawn = Renderer::new()
+        .render(&page, &RenderOptions::new(1.0))
+        .expect("drawn");
+    let pixel = drawn.pixmap().pixel(300, 400).expect("inside the page");
+    assert_eq!([pixel.red(), pixel.blue()], [255, 0]);
+    assert_eq!(drawn.report().effects_dropped(), 1);
+}
+
+/// The pages of `body` with `css`, 600 by 800.
+fn pages_of(css: &str, body: &str) -> Vec<hayate_kumihan::Page> {
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = engine
+        .load_user_font_bytes(include_bytes!(
+            "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .expect("test font")
+        .families
+        .remove(0);
+    settings.page_width = 600.0;
+    settings.page_height = 800.0;
+    let html = format!("<html><head><style>{css}</style></head><body>{body}</body></html>");
+    let book = BookBuilder::new()
+        .chapter_html("chap1.xhtml", html)
+        .build()
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    session.layout(&settings).unwrap().pages.clone()
+}
+
+/// The rectangles of the pictures of the first page.
+fn pictures(css: &str, body: &str) -> Vec<(f32, f32, f32, f32)> {
+    pages_of(css, body)[0]
+        .images()
+        .map(|image| {
+            let r = image.rect();
+            (r.x, r.y, r.width, r.height)
+        })
+        .collect()
+}
+
+#[test]
+fn border_picture_widths_follow_percentages_slices_and_the_box() {
+    let body = "<div><p>\u{672c}</p></div>";
+    let of = |rules: &str| {
+        pictures(
+            &format!("div{{border:4px solid;border-image-source:url({BLUE});{rules}}}"),
+            body,
+        )
+    };
+    // Widths that cross each other are shrunk to meet.
+    let crossed = of("border-image-width:1000px;border-image-slice:25%");
+    let plain = of("");
+    let span = plain.iter().map(|r| r.0 + r.2).fold(f32::MIN, f32::max)
+        - plain.iter().map(|r| r.0).fold(f32::MAX, f32::min);
+    let corner = crossed[0];
+    assert!(
+        corner.2 > 4.0 && corner.2 * 2.0 <= span + 0.01,
+        "{crossed:?}"
+    );
+    // `auto` is the size of the slice, a percentage a share of the area.
+    let auto = of("border-image-width:auto;border-image-slice:5");
+    assert_eq!((auto[0].2, auto[0].3), (5.0, 5.0));
+    let share = of("border-image-width:10%;border-image-slice:25%");
+    assert!((share[0].2 - span * 0.1).abs() < 0.01, "{share:?} {span}");
+    // A border that is not drawn counts as none.
+    assert_eq!(of("border-style:none"), of("border-width:0"));
+}
+
+#[test]
+fn layers_are_drawn_in_vertical_writing_across_pages_and_on_the_paper() {
+    let layers =
+        format!("linear-gradient(red, red) left top / 10px 10px no-repeat, url({BLUE}) #00ff00");
+    let filled = |pages: &[hayate_kumihan::Page]| {
+        pages
+            .iter()
+            .all(|page| page.images().next().is_some() && page.items().count() > 1)
+    };
+    let tall = "<p>\u{672c}</p>".repeat(60);
+    let pages = pages_of(
+        &format!("div{{background:{layers}}}"),
+        &format!("<div>{tall}</div>"),
+    );
+    assert!(pages.len() > 1 && filled(&pages));
+    let pages = pages_of(
+        &format!("html{{writing-mode:vertical-rl}}div{{background:{layers}}}"),
+        &format!("<div>{tall}</div>"),
+    );
+    assert!(filled(&pages));
+    // The ground of the paper takes the layers too.
+    let pages = pages_of(&format!("body{{background:{layers}}}"), &tall);
+    assert!(pages[0].images().next().is_some());
 }

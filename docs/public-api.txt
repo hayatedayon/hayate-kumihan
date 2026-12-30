@@ -523,7 +523,7 @@ DictionaryContext | struct [non_exhaustive] | { selection: ChapterRange, context
 DictionaryLookup | struct [non_exhaustive] | { range: ChapterRange, word: String, lemma_candidates: Vec<String>, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, mask_luminance: bool, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
+DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, mask_luminance: bool, gradient: Option<Gradient>, tile: Option<PaintTile>, reference_box: Option<Rect>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
@@ -933,7 +933,7 @@ LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed
 LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, MathGlyphs, GlyphBounds, SelectorMatching, StyleRules, Svg, TableSlots, TableColumns, SvgText, AccessibleNames, CssBytes, BaseReferences, FontBytes, DataFonts, FontFaces, TocEntries, MetadataEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames, InfoBytes }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, PositionedBoxes, MathGlyphs, GlyphBounds, SelectorMatching, StyleRules, Svg, BackgroundLayers, TableSlots, TableColumns, SvgText, AccessibleNames, CssBytes, BaseReferences, FontBytes, DataFonts, FontFaces, TocEntries, MetadataEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters, TextPositions, GeneratedText, CounterNames, InfoBytes }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
 LineBox | struct | {  ..private }
@@ -1122,6 +1122,11 @@ Pagination | struct | {  ..private }
 PaintColor | enum [non_exhaustive] | { Foreground{alpha: f32}, Color(Color) }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+PaintTile | struct [non_exhaustive] | { rect: Rect, step_x: Option<f32>, step_y: Option<f32> }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .new:fn(rect: Rect) -> Self
+    .with_steps:fn(self: Self, step_x: Option<f32>, step_y: Option<f32>) -> Self
 PathCommand | enum [non_exhaustive] | { MoveTo(Point), LineTo(Point), QuadTo(Point, Point), CurveTo(Point, Point, Point), Close }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1806,7 +1811,7 @@ display::DecodedImage | struct | {  ..private }
     .as_rgba:fn(self: &Self) -> Option<&[u8]>
     .as_gray:fn(self: &Self) -> Option<&[u8]>
     .to_rgba:fn(self: &Self) -> Cow<'_, [u8]>
-display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, mask_luminance: bool, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
+display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, mask_luminance: bool, gradient: Option<Gradient>, tile: Option<PaintTile>, reference_box: Option<Rect>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn>, stroke: Option<TextStroke> ..private }
     traits: Clone, Debug, Default
     auto: Send, Sync, Unpin
     .is_empty:fn(self: &Self) -> bool
@@ -2026,6 +2031,11 @@ display::PageFlow | struct | {  ..private }
     .SIDEWAYS_LR: const Self
     .lines:fn(self: &Self) -> FlowDirection
     .inline:fn(self: &Self) -> FlowDirection
+display::PaintTile | struct [non_exhaustive] | { rect: Rect, step_x: Option<f32>, step_y: Option<f32> }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .new:fn(rect: Rect) -> Self
+    .with_steps:fn(self: Self, step_x: Option<f32>, step_y: Option<f32>) -> Self
 display::PixelFormat | enum [non_exhaustive] | { Rgba8Premultiplied, Gray8 }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

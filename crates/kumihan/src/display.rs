@@ -1912,6 +1912,12 @@ impl Page {
                 if let Some(stroke) = &mut effects.stroke {
                     stroke.width *= scale;
                 }
+                if let Some(tile) = &mut effects.tile {
+                    tile.scale(scale);
+                }
+                if let Some(r) = &mut effects.reference_box {
+                    *r = Rect::new(r.x * scale, r.y * scale, r.width * scale, r.height * scale);
+                }
                 for shadow in &mut effects.shadow {
                     shadow.dx *= scale;
                     shadow.dy *= scale;
@@ -3489,6 +3495,8 @@ static NO_EFFECTS: DisplayEffects = DisplayEffects {
     mask_image: None,
     mask_luminance: false,
     gradient: None,
+    tile: None,
+    reference_box: None,
     blend_mode: None,
     backdrop_filter: Vec::new(),
     stroke: None,
@@ -3582,6 +3590,53 @@ impl BlendMode {
     }
 }
 
+/// One tile of a fill that repeats, or that does not cover its item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct PaintTile {
+    /// One copy of the tile, from the top-left corner of the item. It may
+    /// start left of or above the item, or lie outside it. A width or height
+    /// that is not above zero paints nothing.
+    pub rect: Rect,
+    /// The distance from the start of a copy to the start of the next one
+    /// across; the copies then go on in both directions from
+    /// [`rect`](Self::rect). `None`, or a distance that is not above zero:
+    /// one copy across. A distance larger than the tile leaves a gap. Copies
+    /// that overlap (a distance smaller than the tile) are painted once: a
+    /// point takes its colour from the last copy that starts at or before it.
+    pub step_x: Option<f32>,
+    /// The same, downwards.
+    pub step_y: Option<f32>,
+}
+
+impl PaintTile {
+    /// One copy at `rect`, from the top-left corner of the item.
+    #[must_use]
+    pub fn new(rect: Rect) -> Self {
+        Self {
+            rect,
+            step_x: None,
+            step_y: None,
+        }
+    }
+
+    /// The same tile repeated every `step_x` across and `step_y` downwards
+    /// (see [`step_x`](Self::step_x)).
+    #[must_use]
+    pub fn with_steps(mut self, step_x: Option<f32>, step_y: Option<f32>) -> Self {
+        self.step_x = step_x;
+        self.step_y = step_y;
+        self
+    }
+
+    pub(crate) fn scale(&mut self, scale: f32) {
+        let r = &mut self.rect;
+        *r = Rect::new(r.x * scale, r.y * scale, r.width * scale, r.height * scale);
+        self.step_x = self.step_x.map(|step| step * scale);
+        self.step_y = self.step_y.map(|step| step * scale);
+    }
+}
+
 /// Decorations that only a minority of display items carry:
 /// shadows, transforms, clipping, filters, masks, gradient fills
 /// and blending. Keeping them behind one shared allocation keeps
@@ -3598,7 +3653,8 @@ pub struct DisplayEffects {
     /// top-left corner (a glyph's cell), so it holds the move to that origin and
     /// back.
     pub transform: Option<Transform>,
-    /// `clip-path`, resolved against the item box.
+    /// `clip-path`, resolved against the item box, or against
+    /// [`reference_box`](Self::reference_box) when that is set.
     pub clip: Option<ClipPath>,
     /// `filter` functions, applied in order.
     pub filter: Vec<FilterFn>,
@@ -3614,6 +3670,21 @@ pub struct DisplayEffects {
     pub mask_luminance: bool,
     /// Gradient fill (rectangles); replaces the flat colour.
     pub gradient: Option<Gradient>,
+    /// The rectangle is filled with copies of one tile: the gradient or the
+    /// picture is laid over [`PaintTile::rect`] instead of over the whole
+    /// item, and only what lies in the item is painted. For a picture the
+    /// item's rectangle is then the area that is painted, not the place of the
+    /// picture; [`ImagePlacement::crop`] cuts the picture before it is laid
+    /// in the tile. A renderer that does not read this would draw one copy
+    /// stretched over the whole rectangle, which is usually worse than leaving
+    /// the item out.
+    pub tile: Option<PaintTile>,
+    /// The box that [`clip`](Self::clip), [`mask`](Self::mask) and
+    /// [`mask_image`](Self::mask_image) are resolved against, from the
+    /// top-left corner of the item, when it is not the item's own rectangle:
+    /// a background painted inside the padding of a box that has a
+    /// `clip-path` or a mask. Only the item's rectangle is painted.
+    pub reference_box: Option<Rect>,
     /// `mix-blend-mode`, when not `normal`.
     pub blend_mode: Option<BlendMode>,
     /// `backdrop-filter` functions (rectangles/images).
@@ -3701,6 +3772,8 @@ impl DisplayEffects {
             && self.mask.is_none()
             && self.mask_image.is_none()
             && self.gradient.is_none()
+            && self.tile.is_none()
+            && self.reference_box.is_none()
             && self.blend_mode.is_none()
             && self.backdrop_filter.is_empty()
             && self.stroke.is_none()

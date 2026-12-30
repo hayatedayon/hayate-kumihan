@@ -845,15 +845,50 @@ macro_rules! css_keywords {
     };
 }
 
-css_keywords! {
-    /// `background-repeat`。
-    BackgroundRepeat {
-        Repeat => "repeat",
-        NoRepeat => "no-repeat",
-        RepeatX => "repeat-x",
-        RepeatY => "repeat-y",
-        Space => "space",
-        Round => "round",
+/// `background-repeat` の 1 つの向き。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepeatStyle {
+    Repeat,
+    NoRepeat,
+    Space,
+    Round,
+}
+
+/// `background-repeat`。横と縦の向き。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BackgroundRepeat {
+    pub(crate) x: RepeatStyle,
+    pub(crate) y: RepeatStyle,
+}
+
+impl BackgroundRepeat {
+    pub(crate) const BOTH: Self = Self {
+        x: RepeatStyle::Repeat,
+        y: RepeatStyle::Repeat,
+    };
+
+    /// 小文字の 1 語か 2 語を読む。`repeat-x` と `repeat-y` は 1 語だけで書く。
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let axis = |word: &str| match word {
+            "repeat" => Some(RepeatStyle::Repeat),
+            "no-repeat" => Some(RepeatStyle::NoRepeat),
+            "space" => Some(RepeatStyle::Space),
+            "round" => Some(RepeatStyle::Round),
+            _ => None,
+        };
+        let mut words = text.split_ascii_whitespace();
+        let first = words.next()?;
+        let second = words.next();
+        if words.next().is_some() {
+            return None;
+        }
+        let (x, y) = match (first, second) {
+            ("repeat-x", None) => (RepeatStyle::Repeat, RepeatStyle::NoRepeat),
+            ("repeat-y", None) => (RepeatStyle::NoRepeat, RepeatStyle::Repeat),
+            (one, None) => (axis(one)?, axis(one)?),
+            (x, Some(y)) => (axis(x)?, axis(y)?),
+        };
+        Some(Self { x, y })
     }
 }
 
@@ -1319,7 +1354,30 @@ pub(crate) struct Backgrounds {
     pub(crate) sizes: Vec<Option<BackgroundSize>>,
     pub(crate) positions: Vec<BoxPosition>,
     pub(crate) repeats: Vec<BackgroundRepeat>,
+    pub(crate) clips: Vec<BackgroundBox>,
+    pub(crate) origins: Vec<BackgroundBox>,
     pub(crate) blends: Vec<Option<BlendKeyword>>,
+    /// 絵の並びが [`MAX_BACKGROUND_LAYERS`] より長く、後ろの層を捨てた。
+    pub(crate) over: bool,
+}
+
+/// 背景を置く箱と切る箱（`background-origin`・`background-clip`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundBox {
+    Border,
+    Padding,
+    Content,
+}
+
+impl BackgroundBox {
+    /// 小文字の語を読む。`text` は字の形に切らないので、`border-box` と同じ。
+    fn parse(word: &str) -> Self {
+        match word {
+            "padding-box" => Self::Padding,
+            "content-box" => Self::Content,
+            _ => Self::Border,
+        }
+    }
 }
 
 /// 重ねた背景の 1 層。
@@ -1329,6 +1387,8 @@ pub(crate) struct BackgroundLayer<'a> {
     pub(crate) size: Option<BackgroundSize>,
     pub(crate) position: BoxPosition,
     pub(crate) repeat: BackgroundRepeat,
+    pub(crate) clip: BackgroundBox,
+    pub(crate) origin: BackgroundBox,
     pub(crate) blend: Option<BlendKeyword>,
 }
 
@@ -1342,9 +1402,20 @@ impl Backgrounds {
             picture: self.pictures.get(at)?,
             size: nth(&self.sizes, at).flatten(),
             position: nth(&self.positions, at).unwrap_or(BoxPosition::TOP_LEFT),
-            repeat: nth(&self.repeats, at).unwrap_or(BackgroundRepeat::Repeat),
+            repeat: nth(&self.repeats, at).unwrap_or(BackgroundRepeat::BOTH),
+            clip: nth(&self.clips, at).unwrap_or(BackgroundBox::Border),
+            origin: nth(&self.origins, at).unwrap_or(BackgroundBox::Padding),
             blend: nth(&self.blends, at).flatten(),
         })
+    }
+
+    /// 下に塗る色を切る箱（一番下の層の `background-clip`）。
+    pub(crate) fn color_clip(&self) -> BackgroundBox {
+        let lowest = self.pictures.len().max(1) - 1;
+        self.clips
+            .get(lowest % self.clips.len().max(1))
+            .copied()
+            .unwrap_or(BackgroundBox::Border)
     }
 
     /// `background` の 1 層を足す。
@@ -1355,11 +1426,14 @@ impl Backgrounds {
         } else {
             extract_url(layer).map_or(BackgroundPicture::None, BackgroundPicture::Url)
         };
-        let mut repeat = BackgroundRepeat::Repeat;
+        let mut repeats = Vec::new();
+        // 箱の語が 1 つなら置く箱と切る箱の両方、2 つなら順に置く箱と切る箱。
+        let mut boxes = Vec::new();
         // `/` の前は位置、後ろは大きさ。
         let mut position = Vec::new();
         let mut size = Vec::new();
         let mut after_slash = false;
+        let mut text = false;
         for token in split_value_tokens(&spaced_slashes(layer)) {
             let t = token.to_ascii_lowercase();
             if t == "/" {
@@ -1368,7 +1442,12 @@ impl Backgrounds {
                 &*t,
                 "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
             ) {
-                repeat = BackgroundRepeat::parse(&t);
+                repeats.push(t);
+            } else if t == "text" {
+                // `text` は切る範囲だけの値で、置く箱には使わない。
+                text = true;
+            } else if matches!(&*t, "border-box" | "padding-box" | "content-box") {
+                boxes.push(BackgroundBox::parse(&t));
             } else if matches!(&*t, "cover" | "contain" | "auto") {
                 size.push(t);
             } else if matches!(&*t, "left" | "right" | "top" | "bottom" | "center")
@@ -1388,15 +1467,27 @@ impl Backgrounds {
         );
         self.sizes
             .push((!size.is_empty()).then(|| BackgroundSize::parse(&size.join(" "))));
-        self.repeats.push(repeat);
+        self.repeats
+            .push(BackgroundRepeat::parse(&repeats.join(" ")).unwrap_or(BackgroundRepeat::BOTH));
+        let origin = boxes.first().copied();
+        self.origins.push(origin.unwrap_or(BackgroundBox::Padding));
+        let clip = boxes.get(1).copied();
+        self.clips.push(if text {
+            BackgroundBox::parse("text")
+        } else {
+            clip.or(origin).unwrap_or(BackgroundBox::Border)
+        });
     }
 
-    /// 何か書いてあれば、持っておく形にする。
+    /// 何か書いてあれば、持っておく形にする。全部が初期値なら持たない。描く層の数は絵の並びの長さで
+    /// 決まる。
     fn kept(self) -> Option<Arc<Self>> {
         let plain = self.pictures.iter().all(|p| *p == BackgroundPicture::None)
             && self.sizes.iter().all(Option::is_none)
             && self.positions.iter().all(|p| *p == BoxPosition::TOP_LEFT)
-            && self.repeats.iter().all(|r| *r == BackgroundRepeat::Repeat)
+            && self.repeats.iter().all(|r| *r == BackgroundRepeat::BOTH)
+            && self.clips.iter().all(|c| *c == BackgroundBox::Border)
+            && self.origins.iter().all(|o| *o == BackgroundBox::Padding)
             && self.blends.iter().all(Option::is_none);
         (!plain).then(|| Arc::new(self))
     }
@@ -2011,8 +2102,8 @@ pub struct ComputedStyle {
     pub outline_offset: f32,
     pub border_image_gradient: Option<Box<Gradient>>,
     pub border_image_source: Option<String>,
-    /// `border-image-slice` as fractions (top/right/bottom/left).
-    pub border_image_slice: [f32; 4],
+    /// `border-image-slice` (top/right/bottom/left).
+    pub(crate) border_image_slice: [BorderImageSlice; 4],
     /// `border-image-repeat` keyword.
     pub border_image_repeat: BorderImageRepeat,
     /// `border-image-width`・`border-image-outset`。どちらも書かない要素は `None`。
@@ -2021,6 +2112,8 @@ pub struct ComputedStyle {
     pub backdrop_filter: Vec<FilterFn>,
     pub mix_blend_mode: Option<BlendKeyword>,
     pub isolation: bool,
+    /// `box-decoration-break: clone`。切れた箱の背景を、片ごとに置く。
+    pub(crate) decoration_clone: bool,
     pub clip_path: Option<ClipPath>,
     pub mask_image: Option<String>,
     pub mask_gradient: Option<Box<Gradient>>,
@@ -2271,6 +2364,7 @@ impl Default for ComputedStyle {
             backdrop_filter: Vec::new(),
             mix_blend_mode: None,
             isolation: false,
+            decoration_clone: false,
             clip_path: None,
             mask_image: None,
             mask_gradient: None,
@@ -4661,9 +4755,11 @@ fn drop_clear_text_of_a_text_clip(
             .find(|decl| names.contains(&decl.5.as_ref()))
     };
     let clips_text = last(["background-clip", "background"]).is_some_and(|decl| {
-        split_value_tokens(&decl.6)
-            .iter()
-            .any(|token| token.eq_ignore_ascii_case("text"))
+        split_top_level(&decl.6, ',').iter().any(|layer| {
+            split_value_tokens(layer)
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("text"))
+        })
     });
     if !clips_text {
         return;
@@ -5982,6 +6078,7 @@ fn apply_paint_declaration(
                 matches!(&*value, "none" | "currentcolor") || parse_color(&value).is_some()
             };
             if !color_only {
+                backgrounds.over = layers.len() > MAX_BACKGROUND_LAYERS;
                 for layer in layers.iter().take(MAX_BACKGROUND_LAYERS) {
                     backgrounds.push_shorthand(layer, em, ctx);
                 }
@@ -6080,7 +6177,11 @@ fn apply_paint_declaration(
                     extract_url(part).map_or(BackgroundPicture::None, BackgroundPicture::Url)
                 }
             });
-            style.change_backgrounds(|b| b.pictures = pictures);
+            let over = split_top_level(v, ',').len() > MAX_BACKGROUND_LAYERS;
+            style.change_backgrounds(|b| {
+                b.pictures = pictures;
+                b.over = over;
+            });
         }
         "background-size" => {
             let sizes = background_values(v, |part| {
@@ -6101,6 +6202,7 @@ fn apply_paint_declaration(
         "background-repeat" => {
             let repeats = background_values(v, |part| {
                 BackgroundRepeat::parse(&part.to_ascii_lowercase())
+                    .unwrap_or(BackgroundRepeat::BOTH)
             });
             style.change_backgrounds(|b| b.repeats = repeats);
         }
@@ -6117,6 +6219,18 @@ fn apply_paint_declaration(
                 Some(BlendKeyword::parse(&v.to_ascii_lowercase()))
             };
         }
+        "background-clip" => {
+            let clips =
+                background_values(v, |part| BackgroundBox::parse(&part.to_ascii_lowercase()));
+            style.change_backgrounds(|b| b.clips = clips);
+        }
+        "background-origin" => {
+            let origins =
+                background_values(v, |part| BackgroundBox::parse(&part.to_ascii_lowercase()));
+            style.change_backgrounds(|b| b.origins = origins);
+        }
+        // ページには動く背景が無いので、どの値も `scroll` と同じ。
+        "background-attachment" => {}
         "background-blend-mode" => {
             let blends = background_values(v, |part| {
                 (!part.eq_ignore_ascii_case("normal"))
@@ -6125,6 +6239,9 @@ fn apply_paint_declaration(
             style.change_backgrounds(|b| b.blends = blends);
         }
         "isolation" => style.isolation = v.eq_ignore_ascii_case("isolate"),
+        "box-decoration-break" | "-webkit-box-decoration-break" => {
+            style.decoration_clone = v.eq_ignore_ascii_case("clone");
+        }
         "clip-path" => {
             let mut center_px = (0.0, 0.0);
             let clip = parse_clip_path(v, em, ctx, &mut center_px);
@@ -7107,15 +7224,19 @@ fn apply_border_decor_declaration(
                 style.border_image_repeat = BorderImageRepeat::Stretch;
                 style.border_image_box = None;
             }
-            if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.border_image_gradient = Some(Box::new(gradient));
+            // 出どころは 1 つ。後の宣言が、前のもう一方を消す。
+            let gradient = parse_gradient(v, em, ctx).map(Box::new);
+            style.border_image_source = if gradient.is_some() {
+                None
             } else {
-                style.border_image_source = extract_url(v);
-            }
+                extract_url(v)
+            };
+            style.border_image_gradient = gradient;
             // Shorthand may carry slice / width / outset / repeat after
-            // the source: `url(x) 30% / 10px / 2px round`.
+            // the source: `url(x) 30 / 10px / 2px round`.
             // 0 は切り幅、1 は幅、2 は外への出。
             let mut part = 0usize;
+            let mut slices = Vec::new();
             let mut lengths: [Vec<String>; 2] = Default::default();
             for token in split_value_tokens(&spaced_slashes(v)) {
                 let t = ascii_lower(&token);
@@ -7127,11 +7248,12 @@ fn apply_border_decor_declaration(
                     if let Some(values) = lengths.get_mut(written) {
                         values.push(t.into_owned());
                     }
-                } else if let Some(pct) = t.strip_suffix('%') {
-                    if let Ok(n) = pct.parse::<f32>() {
-                        style.border_image_slice = [n / 100.0; 4];
-                    }
+                } else if let Some(slice) = BorderImageSlice::parse(&t) {
+                    slices.push(slice);
                 }
+            }
+            if let Some(slices) = four_sides(&slices) {
+                style.border_image_slice = slices;
             }
             let [widths, outsets] = lengths;
             if let Some(widths) = parse_border_image_sides(&widths, em, ctx, true) {
@@ -7142,23 +7264,14 @@ fn apply_border_decor_declaration(
             }
         }
         "border-image-slice" => {
-            let vals: Vec<f32> = v
+            let values: Vec<_> = v
                 .split_whitespace()
-                .filter(|t| *t != "fill")
-                .filter_map(|t| {
-                    t.strip_suffix('%')
-                        .and_then(|n| n.parse::<f32>().ok())
-                        .map(|n| n / 100.0)
-                        .or_else(|| t.parse::<f32>().ok().map(|n| (n / 100.0).min(1.0)))
-                })
+                .filter(|t| !t.eq_ignore_ascii_case("fill"))
+                .map(BorderImageSlice::parse)
                 .collect();
-            if !vals.is_empty() {
-                style.border_image_slice = match vals.len() {
-                    1 => [vals[0]; 4],
-                    2 => [vals[0], vals[1], vals[0], vals[1]],
-                    3 => [vals[0], vals[1], vals[2], vals[1]],
-                    _ => [vals[0], vals[1], vals[2], vals[3]],
-                };
+            let values: Option<Vec<_>> = values.into_iter().collect();
+            if let Some(slices) = values.as_deref().and_then(four_sides) {
+                style.border_image_slice = slices;
             }
         }
         "border-image-width" | "border-image-outset" => {
@@ -9474,11 +9587,16 @@ pub fn parse_color(v: &str) -> Option<[u8; 4]> {
         return None;
     }
     if let Some(hex) = v.strip_prefix('#') {
-        let digits: Vec<u8> = hex
-            .chars()
-            .map(|c| c.to_digit(16).map(|d| d as u8))
-            .collect::<Option<Vec<_>>>()?;
-        return match digits.len() {
+        // 宣言の検査と当てる側の 2 回読むので、割り当てない。
+        let (mut digits, mut count) = ([0u8; 8], 0);
+        for c in hex.chars() {
+            let digit = c.to_digit(16)? as u8;
+            if let Some(slot) = digits.get_mut(count) {
+                *slot = digit;
+            }
+            count += 1;
+        }
+        return match count {
             3 => Some([digits[0] * 17, digits[1] * 17, digits[2] * 17, 255]),
             4 => Some([
                 digits[0] * 17,
@@ -10569,7 +10687,12 @@ fn parse_border_image_sides(
         }
     };
     let sides = tokens.iter().map(side).collect::<Option<Vec<_>>>()?;
-    Some(match sides[..] {
+    four_sides(&sides)
+}
+
+/// 1〜4 個の値を、上・右・下・左に配る。
+fn four_sides<T: Copy>(values: &[T]) -> Option<[T; 4]> {
+    Some(match *values {
         [a] => [a; 4],
         [a, b] => [a, b, a, b],
         [a, b, c] => [a, b, c, b],
@@ -10578,7 +10701,34 @@ fn parse_border_image_sides(
     })
 }
 
-const INITIAL_BORDER_IMAGE_SLICE: [f32; 4] = [0.333, 0.333, 0.333, 0.333];
+/// `border-image-slice` の 1 辺の切り幅。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BorderImageSlice {
+    /// 画像の幅か高さに対する割合（`30%` なら 0.3）。
+    Fraction(f32),
+    /// 画像の画素（単位の無い数）。
+    Pixels(f32),
+}
+
+impl BorderImageSlice {
+    fn parse(token: &str) -> Option<Self> {
+        let number = |n: &str| n.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        match token.strip_suffix('%') {
+            Some(pct) => number(pct).map(|n| Self::Fraction((n / 100.0).min(1.0))),
+            None => number(token).map(Self::Pixels),
+        }
+    }
+
+    /// 長さが `side` 画素の辺に対する割合。
+    pub(crate) fn fraction(self, side: f32) -> f32 {
+        match self {
+            Self::Fraction(f) => f,
+            Self::Pixels(px) => (px / side.max(1.0)).min(1.0),
+        }
+    }
+}
+
+const INITIAL_BORDER_IMAGE_SLICE: [BorderImageSlice; 4] = [BorderImageSlice::Fraction(0.333); 4];
 
 /// `font-stretch` の名前の値（%）。
 fn font_stretch_keyword(v: &str) -> Option<f32> {
@@ -10973,6 +11123,9 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "background-size",
     "background-position",
     "background-repeat",
+    "background-clip",
+    "background-origin",
+    "background-attachment",
     "outline",
     "outline-width",
     "outline-color",
@@ -10986,6 +11139,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "mix-blend-mode",
     "background-blend-mode",
     "isolation",
+    "box-decoration-break",
     "clip-path",
     "mask",
     "mask-image",
@@ -11475,6 +11629,7 @@ fn parse_percent_or_number(v: &str) -> Option<f32> {
     } else {
         v.parse::<f32>().ok()
     }
+    .filter(|n| n.is_finite())
 }
 
 /// Format a counter value under a `@counter-style` (or a
@@ -13193,7 +13348,9 @@ mod tests {
                 picture: &BackgroundPicture::None,
                 size: None,
                 position: BoxPosition::TOP_LEFT,
-                repeat: BackgroundRepeat::Repeat,
+                repeat: BackgroundRepeat::BOTH,
+                clip: BackgroundBox::Border,
+                origin: BackgroundBox::Padding,
                 blend: None,
             })
     }
@@ -13271,8 +13428,8 @@ mod tests {
         assert!(layers.iter().all(|l| l.size == Some(BackgroundSize::Cover)));
         let fx: Vec<_> = layers.iter().map(|l| l.position.fx).collect();
         assert_eq!(fx, [1.0, 0.0, 1.0, 0.0]);
-        assert_eq!(layers[2].repeat, BackgroundRepeat::NoRepeat);
-        assert_eq!(layers[3].repeat, BackgroundRepeat::RepeatX);
+        assert_eq!(Some(layers[2].repeat), BackgroundRepeat::parse("no-repeat"));
+        assert_eq!(Some(layers[3].repeat), BackgroundRepeat::parse("repeat-x"));
     }
 
     #[test]
@@ -13295,7 +13452,7 @@ mod tests {
         let style = css.resolve_path(&path, &ctx());
         assert_eq!(top_url(&style), Some("a.png"));
         assert_eq!(top_background(&style).size, Some(BackgroundSize::Cover));
-        assert_eq!(top_background(&style).repeat, BackgroundRepeat::Repeat);
+        assert_eq!(top_background(&style).repeat, BackgroundRepeat::BOTH);
         let dropped = style_with("background: url(a.png); background-image: initial");
         assert!(!dropped.has_background_picture());
     }
@@ -13469,7 +13626,7 @@ mod tests {
         assert_eq!(top_url(&style), Some("a.png"));
         assert_eq!(top_background(&style).position, BoxPosition::TOP_LEFT);
         assert_eq!(
-            top_background(&style).repeat,
+            Some(top_background(&style).repeat),
             BackgroundRepeat::parse("no-repeat")
         );
         assert_eq!(style.background_color, Some([255, 0, 0, 255]));
@@ -13482,7 +13639,7 @@ mod tests {
         };
         assert_eq!(top_background(&style).position, bottom_right);
         assert_eq!(
-            top_background(&style).repeat,
+            Some(top_background(&style).repeat),
             BackgroundRepeat::parse("no-repeat")
         );
         assert_eq!(

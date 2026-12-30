@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use hayate_kumihan::display::{
     ClipPath, DisplayEffects, FilterFn, GlyphOrientation, Gradient, GradientKind, ImagePlacement,
-    ImageRendering, RectView, Shadow, StrokeOrder,
+    ImageRendering, PaintTile, RectView, Shadow, StrokeOrder,
 };
 use hayate_kumihan::{
     CancelToken, Color, FontId, Fonts, Glyph, GlyphError, GlyphImageKind, ImageHandle, Item, Page,
@@ -139,20 +139,24 @@ impl Document<'_> {
             }
             group(&mut self.body, attributes);
         }
+        // 切り抜きとマスクは、基準の箱があればそれで解く。
+        let based = effects.reference_box.map_or(bounds, |r| {
+            Rect::new(bounds.x + r.x, bounds.y + r.y, r.width, r.height)
+        });
         if let Some(gradient) = &effects.mask {
-            let id = self.mask(bounds, effects.mask_luminance, |document| {
-                document.gradient(&rect_path(bounds, [0.0; 4]), bounds, gradient)
+            let id = self.mask(based, effects.mask_luminance, |document| {
+                document.gradient(&rect_path(based, [0.0; 4]), based, gradient)
             })?;
             group(&mut self.body, format!(r#"mask="url(#i{id})""#));
         }
         if let Some(image) = &effects.mask_image {
-            let id = self.mask(bounds, effects.mask_luminance, |document| {
-                document.image_in(bounds, image, None, ImageRendering::Auto)
+            let id = self.mask(based, effects.mask_luminance, |document| {
+                document.image_in(based, image, None, ImageRendering::Auto)
             })?;
             group(&mut self.body, format!(r#"mask="url(#i{id})""#));
         }
         if let Some(clip) = &effects.clip {
-            let id = self.clip(bounds, clip)?;
+            let id = self.clip(based, clip)?;
             group(&mut self.body, format!(r#"clip-path="url(#i{id})""#));
         }
         for shadow in effects.shadow.iter().rev().filter(|s| !s.inset) {
@@ -297,12 +301,49 @@ impl Document<'_> {
         let area = rect.rect();
         let path = rect_path(area, rect.corner_radii());
         match &rect.effects().gradient {
-            Some(gradient) => self.gradient(&path, area, gradient),
+            Some(gradient) => match rect.effects().tile {
+                Some(tile) => self.tiled(&path, area, tile, |document, one| {
+                    document.gradient(&rect_path(one, [0.0; 4]), one, gradient)
+                }),
+                None => self.gradient(&path, area, gradient),
+            },
             None => {
                 writeln!(self.body, r#"<path d="{path}" {}/>"#, fill(rect.color()))?;
                 Ok(())
             }
         }
+    }
+
+    /// `shape` を、`paint` が 1 枚の大きさに描いた物を並べた模様で塗る。`area` は項目の矩形。
+    fn tiled(
+        &mut self,
+        shape: &str,
+        area: Rect,
+        tile: PaintTile,
+        paint: impl FnOnce(&mut Self, Rect) -> Result<()>,
+    ) -> Result<()> {
+        let one = tile.rect;
+        if !(one.width > 0.0 && one.height > 0.0) {
+            return Ok(());
+        }
+        // 1 枚だけの向きは、次の 1 枚が項目に届かない間隔にする。
+        let far = |start: f32, length: f32, size: f32| 2.0 * (start.abs() + length + size);
+        let step = |step: Option<f32>, far: f32| step.filter(|&s| s > 0.0).unwrap_or(far);
+        let width = step(tile.step_x, far(one.x, area.width, one.width));
+        let height = step(tile.step_y, far(one.y, area.height, one.height));
+        let body = std::mem::take(&mut self.body);
+        paint(self, Rect::new(0.0, 0.0, one.width, one.height))?;
+        let painted = std::mem::replace(&mut self.body, body);
+        let id = self.id();
+        writeln!(
+            self.defs,
+            r#"<pattern id="i{id}" patternUnits="userSpaceOnUse" x="{}" y="{}" width="{width}" height="{height}">
+{painted}</pattern>"#,
+            area.x + one.x,
+            area.y + one.y
+        )?;
+        writeln!(self.body, r#"<path d="{shape}" fill="url(#i{id})"/>"#)?;
+        Ok(())
     }
 
     /// `shape`（`area` の中の形）をグラデーションで塗る。位置は、箱の幅と高さを 1 とした割合で決まる。
@@ -443,7 +484,13 @@ impl Document<'_> {
             )?;
             writeln!(self.body, r#"<g clip-path="url(#i{id})">"#)?;
         }
-        self.image_in(area, image.image(), image.crop(), image.image_rendering())?;
+        let (picture, crop, rendering) = (image.image(), image.crop(), image.image_rendering());
+        match image.effects().tile {
+            Some(tile) => self.tiled(&rect_path(area, [0.0; 4]), area, tile, |document, one| {
+                document.image_in(one, picture, crop, rendering)
+            })?,
+            None => self.image_in(area, picture, crop, rendering)?,
+        }
         if rounded {
             self.body.push_str("</g>\n");
         }

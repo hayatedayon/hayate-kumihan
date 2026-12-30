@@ -154,6 +154,13 @@ fn turned_boxes_are_drawn_as_the_picture_turned() {
         "background-image: linear-gradient(30deg, #f00, #ff0 40%, #00f)",
         "background-image: radial-gradient(circle at 20% 70%, #f00, #00f)",
         "background-image: conic-gradient(from 40deg at 30% 60%, #f00, #0f0, #00f)",
+        "background-image: linear-gradient(90deg, #f00 50%, #00f 50%); \
+         background-size: 13px 29px; background-position: 3px 5px; \
+         background-repeat: repeat space",
+        "border: 9px solid; border-image: linear-gradient(30deg, #f00, #00f) 30%",
+        "background-color: transparent; padding: 9px 14px 3px 5px; \
+         background-image: linear-gradient(30deg, #f00, #00f); \
+         background-clip: content-box; clip-path: inset(2px 10px 8px 30px)",
         "clip-path: inset(2px 10px 8px 30px)",
         "clip-path: circle(30px at 25% 70%)",
         "clip-path: ellipse(40px 12px at 30px 25%)",

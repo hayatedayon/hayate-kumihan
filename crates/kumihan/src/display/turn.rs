@@ -228,8 +228,22 @@ impl PageTurn {
         if let Some(matrix) = &mut effects.transform {
             *matrix = self.matrix(*matrix, size.0, size.1);
         }
+        // 切り抜きは、基準の箱があればその大きさで回す。
+        let clip_size = effects
+            .reference_box
+            .map_or(clip_size, |r| (r.width, r.height));
         if let Some(clip) = &mut effects.clip {
             self.clip(clip, clip_size, page);
+        }
+        if let Some(r) = &mut effects.reference_box {
+            *r = self.rect(*r, size.0, size.1);
+        }
+        // 敷き詰めは両方の向きに並ぶので、1 枚を回せば残りもそろう。
+        if let Some(tile) = &mut effects.tile {
+            tile.rect = self.rect(tile.rect, size.0, size.1);
+            if self != PageTurn::Mirror {
+                std::mem::swap(&mut tile.step_x, &mut tile.step_y);
+            }
         }
         for gradient in [&mut effects.mask, &mut effects.gradient]
             .into_iter()
@@ -257,6 +271,8 @@ impl PageTurn {
 fn depends_on_size(effects: &DisplayEffects) -> bool {
     let length = |c: &ClipCoord| !c.percent;
     effects.transform.is_some()
+        || effects.tile.is_some()
+        || effects.reference_box.is_some()
         || match &effects.clip {
             None | Some(ClipPath::Inset { .. } | ClipPath::PageRect { .. }) => false,
             Some(ClipPath::Circle { cx, cy, .. } | ClipPath::Ellipse { cx, cy, .. }) => {

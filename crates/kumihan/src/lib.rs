@@ -713,8 +713,8 @@ pub use display::PageTurn;
 pub use display::{
     BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, FlowDirection,
     GlyphMut, GlyphOrientation, GlyphRole, Gradient, GradientKind, ImageId, ImageRendering,
-    ItemMut, LeftOutImage, LinkTarget, PageFlow, PixelFormat, Point, Shadow, Size, StrokeOrder,
-    TextStroke, Transform,
+    ItemMut, LeftOutImage, LinkTarget, PageFlow, PaintTile, PixelFormat, Point, Shadow, Size,
+    StrokeOrder, TextStroke, Transform,
 };
 #[doc(no_inline)]
 pub use fixed_layout::{FixedPageLayout, FixedSpread, FixedSpreadOptions};
@@ -1671,6 +1671,10 @@ pub enum Limit {
     /// lines. An SVG over a limit is not drawn. The chapter is laid out in
     /// full.
     Svg,
+    /// The cap of 16 on the layers of one background. The layers past it,
+    /// the lower ones, are not drawn; no text is left out. The warning is
+    /// given once for a chapter.
+    BackgroundLayers,
     /// The cap on the grid of one table: rows times columns, 262,144. A table
     /// over it has no lines of its own where cells meet: the borders are drawn
     /// cell by cell as with `border-collapse: separate`, and cells that span

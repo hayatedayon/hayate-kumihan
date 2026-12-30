@@ -215,13 +215,31 @@ table! {
     ["page"] false => |d, s| { cp!(d, s; page_name); }
     // 背景・枠・効果
     ["background-color"] false => |d, s| { cp!(d, s; background_color); }
-    ["background-image"] false => |d, s| { copy_backgrounds!(d, s; pictures); }
+    ["background-image"] false => |d, s| { copy_backgrounds!(d, s; pictures, over); }
     ["background-size"] false => |d, s| { copy_backgrounds!(d, s; sizes); }
     ["background-position"] false => |d, s| { copy_backgrounds!(d, s; positions); }
     ["background-repeat"] false => |d, s| { copy_backgrounds!(d, s; repeats); }
+    ["background-clip"] false => |d, s| { copy_backgrounds!(d, s; clips); }
+    ["background-origin"] false => |d, s| { copy_backgrounds!(d, s; origins); }
     ["background"] false => |d, s| {
         cp!(d, s; background_color);
-        copy_backgrounds!(d, s; pictures, sizes, positions, repeats);
+        copy_backgrounds!(d, s; pictures, sizes, positions, repeats, clips, origins, over);
+    }
+    ["border-image"] false => |d, s| { cp!(d, s; border_image_gradient, border_image_source, border_image_slice, border_image_repeat, border_image_box); }
+    ["border-image-source"] false => |d, s| { cp!(d, s; border_image_gradient, border_image_source); }
+    ["border-image-slice"] false => |d, s| { cp!(d, s; border_image_slice); }
+    ["border-image-repeat"] false => |d, s| { cp!(d, s; border_image_repeat); }
+    ["border-image-width"] false => |d, s| {
+        let width = s.border_image_box.as_ref().and_then(|b| b.width);
+        if width.is_some() || d.border_image_box.is_some() {
+            d.border_image_box.get_or_insert_default().width = width;
+        }
+    }
+    ["border-image-outset"] false => |d, s| {
+        let outset = s.border_image_box.as_ref().and_then(|b| b.outset);
+        if outset.is_some() || d.border_image_box.is_some() {
+            d.border_image_box.get_or_insert_default().outset = outset;
+        }
     }
     ["border"] false => |d, s| { cp!(d, s; border_width, border_widths, border_colors, border_styles); cp_given(d, s, BORDERS_GIVEN); }
     ["border-width"] false => |d, s| { cp!(d, s; border_width, border_widths); cp_given(d, s, BORDERS_GIVEN); }
@@ -263,6 +281,9 @@ table! {
     ["mix-blend-mode"] false => |d, s| { cp!(d, s; mix_blend_mode); }
     ["background-blend-mode"] false => |d, s| { copy_backgrounds!(d, s; blends); }
     ["isolation"] false => |d, s| { cp!(d, s; isolation); }
+    ["box-decoration-break", "-webkit-box-decoration-break"] false => |d, s| {
+        cp!(d, s; decoration_clone);
+    }
     ["clip-path"] false => |d, s| { cp!(d, s; clip_path, clip_center_px); }
     ["mask"] false => |d, s| { cp!(d, s; mask_image, mask_gradient, mask_luminance); }
     ["mask-image", "-webkit-mask-image"] false => |d, s| { cp!(d, s; mask_image, mask_gradient); }

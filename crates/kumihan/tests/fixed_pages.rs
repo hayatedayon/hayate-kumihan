@@ -1115,7 +1115,14 @@ fn background_positions_read_lengths_and_edge_offsets() {
         let layout = positioned_box(&format!(
             "background-image:url(p.png);background-size:80px 40px;background-repeat:no-repeat;background-position:{position}"
         ));
-        let found = images(&layout);
+        // 項目の矩形は箱で切る。絵の置き場は、箱からはみ出すときは `tile` が持つ。
+        let found: Vec<Rect> = flat(&layout.page)
+            .into_iter()
+            .filter_map(|item| match item {
+                Flat::Image(i) => Some(i.effects().tile.map_or(i.rect(), |tile| tile.rect)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(found.len(), 1, "{position}: {found:?}");
         (found[0].x, found[0].y)
     };

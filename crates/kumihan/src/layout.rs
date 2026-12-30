@@ -18,22 +18,22 @@ use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::chapter_fonts::FontTable;
 use crate::color::Color;
 use crate::css::{
-    unpack_indent, AlignItems, BackgroundLayer, BackgroundPicture, BackgroundRepeat,
-    BackgroundSize, BlendKeyword, BorderImageRepeat, BorderImageSide, BoxAlign, BoxPosition,
-    BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EdgeRules,
-    ElementWritingMode, EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition,
-    Hyphens, ItemAlignment, JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow,
-    PageContext, PageParity, Position, ResolveContext, RubyMerge, RubyOverhang, SizeAdjust,
-    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
-    TextSpacingTrim, TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
+    unpack_indent, AlignItems, BackgroundBox, BackgroundLayer, BackgroundPicture, BackgroundSize,
+    BlendKeyword, BorderImageRepeat, BorderImageSide, BoxAlign, BoxPosition, BoxSizing,
+    CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EdgeRules, ElementWritingMode,
+    EmptyCells, FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment,
+    JustifyContent, LineBreak, LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity,
+    Position, RepeatStyle, ResolveContext, RubyMerge, RubyOverhang, SizeAdjust, StyleSheet,
+    TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow, TextSpacingTrim,
+    TextWrap, TrackSize, TransformFn, AUTO_UNDERLINE_OFFSET, NO_HYPHEN_LIMIT,
 };
 use crate::display::BASELINE_RATIO;
 use crate::display::{
     mark_positioned, restack, transformed_bounds, transformed_part, union_rect, ClipCoord,
     ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphKind, GlyphPlacement, Gradient,
     GradientKind, ImageHandle, ImageMeta, ImagePlacement, LineInk, LinkArea, LinkTarget, Page,
-    PaintMarks, PlacedFrom, Rect, RectMark, RectPlacement, Shadow, StrokeOrder, TextStroke,
-    Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
+    PaintMarks, PaintTile, PlacedFrom, Rect, RectMark, RectPlacement, Shadow, StrokeOrder,
+    TextStroke, Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
@@ -2493,24 +2493,29 @@ fn settle_centers(pages: &mut [Page]) {
         let Some(effects) = effects.as_mut().map(Arc::make_mut) else {
             continue;
         };
-        for gradient in [&mut effects.gradient, &mut effects.mask]
-            .into_iter()
-            .flatten()
+        let own = (rect.width, rect.height);
+        let based = effects.reference_box.map_or(own, |r| (r.width, r.height));
+        let tiled = effects.tile.map_or(own, |t| (t.rect.width, t.rect.height));
+        for (gradient, (width, height)) in
+            [(&mut effects.gradient, tiled), (&mut effects.mask, based)]
         {
+            let Some(gradient) = gradient else {
+                continue;
+            };
             let (px, py) = std::mem::take(&mut gradient.center_px);
             if let GradientKind::Radial { cx, cy, .. } | GradientKind::Conic { cx, cy, .. } =
                 &mut gradient.kind
             {
-                *cx += px / rect.width;
-                *cy += py / rect.height;
+                *cx += px / width;
+                *cy += py / height;
             }
         }
         let (px, py) = std::mem::take(&mut effects.clip_center_px);
         if let Some(ClipPath::Circle { cx, cy, .. } | ClipPath::Ellipse { cx, cy, .. }) =
             &mut effects.clip
         {
-            cx.value += px / rect.width * 100.0;
-            cy.value += py / rect.height * 100.0;
+            cx.value += px / based.0 * 100.0;
+            cy.value += py / based.1 * 100.0;
         }
     }
 }
@@ -5358,17 +5363,34 @@ fn style_has_box(style: &ComputedStyle) -> bool {
         || style.height.is_some()
 }
 
-/// 枠の画像を置く矩形と、その中の枠の幅（上・右・下・左）。`image` は画像の大きさ。
+/// 枠の画像の出どころ。
+#[derive(Clone, Copy)]
+enum BorderFrame<'a> {
+    Picture(&'a ImageHandle),
+    Gradient(&'a Gradient),
+}
+
+/// 枠の画像を置く矩形、その中の枠の幅（上・右・下・左）と、切り分ける画像の大きさ。`picture` は
+/// 画像の大きさで、大きさを持たないグラデーションは `None`（置く矩形の大きさになる）。
 fn border_image_area(
     style: &ComputedStyle,
     (x, y, w, h): (f32, f32, f32, f32),
-    image: (f32, f32),
-) -> (Rect, [f32; 4]) {
+    picture: Option<(f32, f32)>,
+) -> (Rect, [f32; 4], (f32, f32)) {
     let written = style.border_image_box.as_deref();
     // 枠の倍数は、引いた枠の幅を掛ける。
+    // 枠の幅の倍数の基になる幅。枠の無い辺は、箱の 3 分の 1（32px まで）の枠があるとみなす。
+    let border: [f32; 4] = std::array::from_fn(|at| {
+        let side = if at % 2 == 0 { h } else { w };
+        if style.border_widths[at] > 0.0 {
+            style.border_widths[at]
+        } else {
+            (side / 3.0).min(32.0)
+        }
+    });
     let length = |side: BorderImageSide, at: usize, base: f32, natural: f32| {
         match side {
-            BorderImageSide::Widths(n) => n * style.border_widths[at],
+            BorderImageSide::Widths(n) => n * border[at],
             BorderImageSide::Px(px) => px,
             BorderImageSide::Percent(pct) => base * pct / 100.0,
             BorderImageSide::Auto => natural,
@@ -5377,7 +5399,10 @@ fn border_image_area(
         .clamp(0.0, w.max(h))
     };
     let outset: [f32; 4] = written.and_then(|b| b.outset).map_or([0.0; 4], |sides| {
-        std::array::from_fn(|at| length(sides[at], at, 0.0, 0.0))
+        std::array::from_fn(|at| match sides[at] {
+            BorderImageSide::Widths(n) => (n * style.border_widths[at]).clamp(0.0, w.max(h)),
+            side => length(side, at, 0.0, 0.0),
+        })
     });
     let area = Rect {
         x: x - outset[3],
@@ -5385,25 +5410,23 @@ fn border_image_area(
         width: w + outset[1] + outset[3],
         height: h + outset[0] + outset[2],
     };
-    let mut widths: [f32; 4] = match written.and_then(|b| b.width) {
-        Some(sides) => std::array::from_fn(|at| {
-            let (base, image) = if at % 2 == 0 {
-                (area.height, image.1)
-            } else {
-                (area.width, image.0)
-            };
-            length(sides[at], at, base, style.border_image_slice[at] * image)
-        }),
-        // 幅を書かなければ枠の幅。枠も無い辺は、箱の 3 分の 1（32px まで）。
-        None => std::array::from_fn(|at| {
-            let side = if at % 2 == 0 { h } else { w };
-            if style.border_widths[at] > 0.0 {
-                style.border_widths[at]
-            } else {
-                (side / 3.0).min(32.0)
-            }
-        }),
-    };
+    let image = picture.unwrap_or((area.width, area.height));
+    // 幅を書かなければ、枠の幅の 1 倍。
+    let written_width = written.and_then(|b| b.width);
+    let mut widths: [f32; 4] = std::array::from_fn(|at| {
+        let side = written_width.map_or(BorderImageSide::Widths(1.0), |sides| sides[at]);
+        let (base, image) = if at % 2 == 0 {
+            (area.height, image.1)
+        } else {
+            (area.width, image.0)
+        };
+        length(
+            side,
+            at,
+            base,
+            style.border_image_slice[at].fraction(image) * image,
+        )
+    });
     if written.is_some_and(|b| b.width.is_some()) {
         // 向かい合う辺が重なるときは、4 辺を同じ割合で縮める。
         let fit = |room: f32, two: f32| if two > room { room / two } else { 1.0 };
@@ -5411,26 +5434,28 @@ fn border_image_area(
             fit(area.width, widths[1] + widths[3]).min(fit(area.height, widths[0] + widths[2]));
         widths = widths.map(|v| v * scale);
     }
-    (area, widths)
+    (area, widths, image)
 }
 
-/// 背景の層を 1 つの箱に敷き詰める枚数の上限（層を合わせて）。
-const MAX_BACKGROUND_TILES: usize = 4096;
+/// 背景の 1 枚の辺の上限（px）。
+const MAX_TILE: f32 = 1_000_000.0;
 
 /// 背景の 1 層の敷き詰め方。大きさ、位置、繰り返しの順に決める。
 struct BackgroundTiling {
     size: (f32, f32),
     start: (f32, f32),
-    repeat: (bool, bool),
+    /// 次の 1 枚までの距離。`None` はその向きに 1 枚だけ。
+    step: (Option<f32>, Option<f32>),
 }
 
 impl BackgroundTiling {
     /// `natural` は絵の大きさ。大きさを持たないグラデーションは `None` で、書かない辺は箱の辺。
+    /// 大きさや位置が数にならないか、大きさが 0 の層は `None`（描かない）。
     fn new(
         layer: &BackgroundLayer<'_>,
         natural: Option<(f32, f32)>,
         (x, y, w, h): (f32, f32, f32, f32),
-    ) -> Self {
+    ) -> Option<Self> {
         let (iw, ih) = natural.unwrap_or((w, h));
         let (tw, th) = match layer.size {
             Some(BackgroundSize::Cover) => {
@@ -5451,28 +5476,42 @@ impl BackgroundTiling {
             }
             None => (iw, ih),
         };
-        let size = (
-            tw.clamp(1.0, w.max(1.0) * 4.0),
-            th.clamp(1.0, h.max(1.0) * 4.0),
-        );
-        let position = layer.position;
-        let repeats = |one: BackgroundRepeat| {
-            matches!(
-                layer.repeat,
-                BackgroundRepeat::Repeat | BackgroundRepeat::Space | BackgroundRepeat::Round
-            ) || layer.repeat == one
-        };
-        Self {
-            size,
-            start: (
-                x + (w - size.0) * position.fx + position.px,
-                y + (h - size.1) * position.fy + position.py,
-            ),
-            repeat: (
-                repeats(BackgroundRepeat::RepeatX),
-                repeats(BackgroundRepeat::RepeatY),
-            ),
+        if !(tw.is_finite() && th.is_finite() && tw > 0.0 && th > 0.0) {
+            return None;
         }
+        let position = layer.position;
+        // 1 つの向きの（大きさ、始まり、間隔）。
+        let along = |size: f32, edge: f32, length: f32, share: f32, shift: f32, repeat| {
+            // 下は描く側の 1 画素に合わせる。上は、画素の位置の計算が崩れない大きさまで。
+            let size = size.clamp(1.0, MAX_TILE);
+            let placed = |size: f32| edge + (length - size) * share + shift;
+            match repeat {
+                // 箱に入る枚数を両端にそろえて、間を空ける。1 枚しか入らなければ位置に置く。
+                RepeatStyle::Space => {
+                    let count = (length / size + 1e-3).floor();
+                    if count >= 2.0 {
+                        let step = (length - size) / (count - 1.0);
+                        (size, edge, Some(step))
+                    } else {
+                        (size, placed(size), None)
+                    }
+                }
+                // 整数の枚数がちょうど入る大きさに直す。
+                RepeatStyle::Round => {
+                    let size = length / (length / size).round().max(1.0);
+                    (size, placed(size), Some(size))
+                }
+                RepeatStyle::Repeat => (size, placed(size), Some(size)),
+                RepeatStyle::NoRepeat => (size, placed(size), None),
+            }
+        };
+        let (tw, sx, step_x) = along(tw, x, w, position.fx, position.px, layer.repeat.x);
+        let (th, sy, step_y) = along(th, y, h, position.fy, position.py, layer.repeat.y);
+        (sx.is_finite() && sy.is_finite()).then_some(Self {
+            size: (tw, th),
+            start: (sx, sy),
+            step: (step_x, step_y),
+        })
     }
 
     /// 1 枚が箱にちょうど重なるか。
@@ -5480,37 +5519,14 @@ impl BackgroundTiling {
         self.size == (w, h) && self.start == (x, y)
     }
 
-    /// 箱にかかる敷き詰めの左上。`room` 枚まで。
-    fn origins(&self, (x, y, w, h): (f32, f32, f32, f32), room: usize) -> Vec<(f32, f32)> {
-        let (tw, th) = self.size;
-        // 繰り返す向きは、箱の始まりより前から並べる。
-        let first = |start: f32, edge: f32, step: f32, repeat: bool| {
-            if repeat && start > edge {
-                start - ((start - edge) / step).ceil() * step
-            } else {
-                start
-            }
-        };
-        let (first_x, mut ty) = (
-            first(self.start.0, x, tw, self.repeat.0),
-            first(self.start.1, y, th, self.repeat.1),
-        );
-        let mut origins = Vec::new();
-        while ty < y + h && origins.len() < room {
-            let mut tx = first_x;
-            while tx < x + w && origins.len() < room {
-                origins.push((tx, ty));
-                if !self.repeat.0 {
-                    break;
-                }
-                tx += tw;
-            }
-            if !self.repeat.1 {
-                break;
-            }
-            ty += th;
-        }
-        origins
+    /// 繰り返さない 1 枚が、箱の内に収まるか。
+    fn single_inside(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let ((sx, sy), (tw, th)) = (self.start, self.size);
+        self.step == (None, None)
+            && sx >= x
+            && sy >= y
+            && sx + tw <= x + w + 0.01
+            && sy + th <= y + h + 0.01
     }
 }
 
@@ -5551,6 +5567,92 @@ fn radii_of(style: &ComputedStyle) -> [f32; 4] {
     }
 }
 
+/// 背景の置き場か切り抜きにする箱と、その角の半径。
+fn background_area(
+    style: &ComputedStyle,
+    kind: BackgroundBox,
+    (x, y, w, h): (f32, f32, f32, f32),
+    radii: [f32; 4],
+) -> ((f32, f32, f32, f32), [f32; 4]) {
+    if kind == BackgroundBox::Border {
+        return ((x, y, w, h), radii);
+    }
+    // 上・右・下・左の順。
+    let insets: [f32; 4] = std::array::from_fn(|side| {
+        let border = match style.border_styles[side] {
+            Some(LineStyle::None | LineStyle::Hidden) => 0.0,
+            _ => style.border_widths[side],
+        };
+        let padding = if kind == BackgroundBox::Content {
+            style.padding_sides[side]
+        } else {
+            0.0
+        };
+        (border + padding).max(0.0)
+    });
+    let [top, right, bottom, left] = insets;
+    let area = (
+        x + left,
+        y + top,
+        (w - left - right).max(0.0),
+        (h - top - bottom).max(0.0),
+    );
+    // 内側の角の半径は、隣り合う 2 辺の太い方だけ小さくする。
+    let corners = [(top, left), (top, right), (bottom, right), (bottom, left)];
+    let radii = std::array::from_fn(|at| (radii[at] - corners[at].0.max(corners[at].1)).max(0.0));
+    (area, radii)
+}
+
+/// 角ごとの半径の違う角丸の形を、矩形に対する割合の多角形にする。辺より長い半径は、CSS と
+/// 同じく全部を同じ比で縮める。
+fn rounded_clip((width, height): (f32, f32), radii: [f32; 4]) -> ClipPath {
+    let [tl, tr, br, bl] = radii.map(|r| r.max(0.0));
+    let fit = |length: f32, sum: f32| if sum > length { length / sum } else { 1.0 };
+    let scale = fit(width, tl + tr)
+        .min(fit(width, bl + br))
+        .min(fit(height, tl + bl))
+        .min(fit(height, tr + br));
+    let share = |x: f32, y: f32| {
+        let coord = |value: f32| ClipCoord {
+            value,
+            percent: true,
+        };
+        (coord(x / width * 100.0), coord(y / height * 100.0))
+    };
+    let mut points = Vec::new();
+    // 角の中心の向きと、弧の始まりの角度。左上から時計回り。
+    for (radius, (right, bottom), from) in [
+        (tl, (false, false), 180.0_f64),
+        (tr, (true, false), 270.0),
+        (br, (true, true), 0.0),
+        (bl, (false, true), 90.0),
+    ] {
+        let r = radius * scale;
+        let cx = if right { width - r } else { r };
+        let cy = if bottom { height - r } else { r };
+        let steps = if r > 0.0 {
+            ((r / 2.0).ceil() as usize).clamp(4, 24)
+        } else {
+            0
+        };
+        for step in 0..=steps {
+            let angle = from + 90.0 * step as f64 / steps.max(1) as f64;
+            // f32 の三角関数は OS ごとに末尾の桁が違うので、f64 で求めてから丸める。
+            let (sin, cos) = angle.to_radians().sin_cos();
+            points.push(share(cx + r * cos as f32, cy + r * sin as f32));
+        }
+    }
+    ClipPath::Polygon(points)
+}
+
+/// 2 つの矩形（左、上、幅、高さ）の重なる所。
+fn overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let (x, y) = (a.0.max(b.0), a.1.max(b.1));
+    let right = (a.0 + a.2).min(b.0 + b.2);
+    let bottom = (a.1 + a.3).min(b.1 + b.3);
+    (x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
     style: &ComputedStyle,
@@ -5558,6 +5660,51 @@ fn paint_box(
     y: f32,
     w: f32,
     h: f32,
+    bg_images: &[Option<ImageHandle>],
+    border_image: Option<&ImageHandle>,
+    mask_image: Option<&ImageHandle>,
+) -> Vec<DisplayItem> {
+    let whole = (x, y, w, h);
+    paint_fragment(
+        style,
+        x,
+        y,
+        w,
+        h,
+        whole,
+        bg_images,
+        border_image,
+        mask_image,
+    )
+}
+
+/// ページや段で切れた箱の片を、切れる前の箱の中に置いたときの矩形。`around` はこの片の前と
+/// 後ろに続く長さで、縦書きでは前が右側。`box-decoration-break: clone` は片ごとに置く。
+fn unbroken(
+    style: &ComputedStyle,
+    (x, y, w, h): (f32, f32, f32, f32),
+    vertical: bool,
+    (before, after): (f32, f32),
+) -> (f32, f32, f32, f32) {
+    if style.decoration_clone {
+        (x, y, w, h)
+    } else if vertical {
+        (x - after, y, after + w + before, h)
+    } else {
+        (x, y - before, w, before + h + after)
+    }
+}
+
+/// [`paint_box`] の、切れた箱の 1 片。`whole` は切れる前の箱を、この片の位置に合わせて置いた
+/// 矩形で、背景はそれを基準に置く。
+#[allow(clippy::too_many_arguments)]
+fn paint_fragment(
+    style: &ComputedStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    whole: (f32, f32, f32, f32),
     bg_images: &[Option<ImageHandle>],
     border_image: Option<&ImageHandle>,
     mask_image: Option<&ImageHandle>,
@@ -5582,6 +5729,22 @@ fn paint_box(
     let radii = radii_of(style);
     let backgrounds = style.backgrounds.as_deref();
     let count = backgrounds.map_or(0, |b| b.pictures.len());
+    let color_clip = backgrounds.map_or(BackgroundBox::Border, |b| b.color_clip());
+    // 内側の箱で塗る項目は、`clip-path` とマスクを枠の箱を基準にして掛ける。
+    let based = style.clip_path.is_some() || style.mask_gradient.is_some() || mask_image.is_some();
+    let reference = |rect: Rect| {
+        (based && rect != Rect::new(x, y, w, h)).then(|| Rect::new(x - rect.x, y - rect.y, w, h))
+    };
+    // 切れた箱では、置く箱と切る箱を切れる前の箱で決めて、切る方はこの片に収める。
+    let area = |kind: BackgroundBox| {
+        let (inner, radii) = background_area(style, kind, whole, radii);
+        let inner = if whole == (x, y, w, h) {
+            inner
+        } else {
+            overlap(inner, (x, y, w, h))
+        };
+        (inner, radii)
+    };
     // 一番下の層が箱の全面を塗るグラデーションで、下に塗る色が無ければ、色の矩形と 1 つにする。
     let opaque_color = style.background_color.is_some_and(|c| c[3] != 0);
     let merged = count
@@ -5591,7 +5754,13 @@ fn paint_box(
             BackgroundPicture::Gradient(gradient)
                 if !opaque_color
                     && layer.blend.is_none()
-                    && BackgroundTiling::new(&layer, None, (x, y, w, h)).fills(x, y, w, h) =>
+                    && layer.clip == BackgroundBox::Border
+                    && BackgroundTiling::new(
+                        &layer,
+                        None,
+                        background_area(style, layer.origin, whole, radii).0,
+                    )
+                    .is_some_and(|tiling| tiling.fills(x, y, w, h)) =>
             {
                 Some(gradient)
             }
@@ -5606,6 +5775,11 @@ fn paint_box(
     if has_bg {
         let mut color = style.background_color.unwrap_or([0, 0, 0, 0]);
         color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+        // 色を内側の箱で切るときは、影などを持つ箱の矩形を色なしで置き、色は別に塗る。
+        let inner = (color_clip != BackgroundBox::Border).then(|| (color, area(color_clip)));
+        if inner.is_some() {
+            color[3] = 0;
+        }
         items.push(DisplayItem::Rect(RectPlacement {
             rect: Rect {
                 x,
@@ -5633,11 +5807,33 @@ fn paint_box(
             z_index: style.z_index,
             mark: RectMark::Plain,
         }));
+        if let Some((color, ((cx, cy, cw, ch), radii))) = inner {
+            if color[3] != 0 && cw > 0.0 && ch > 0.0 {
+                items.push(DisplayItem::Rect(RectPlacement {
+                    rect: Rect::new(cx, cy, cw, ch),
+                    color: color.into(),
+                    corner_radii: radii,
+                    effects: DisplayEffects {
+                        transform: segment_transform(cx, cy),
+                        clip: style.clip_path.clone(),
+                        clip_center_px: style.clip_center_px,
+                        reference_box: reference(Rect::new(cx, cy, cw, ch)),
+                        filter: style.filter.clone(),
+                        blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
+                        mask: style.mask_gradient.as_deref().cloned(),
+                        mask_image: mask_image.cloned(),
+                        mask_luminance: style.mask_luminance,
+                        ..DisplayEffects::default()
+                    }
+                    .into_arc(),
+                    z_index: style.z_index,
+                    mark: RectMark::Plain,
+                }));
+            }
+        }
     }
-    // 敷き詰めは、1 つの箱で合わせて数える。上の層から数えて、下の層から重ねる。
-    let mut room = MAX_BACKGROUND_TILES;
-    let mut layers: Vec<Vec<DisplayItem>> = Vec::new();
-    for at in 0..count {
+    // 層は 1 つの表示項目にする。下の層から重ねる。
+    for at in (0..count).rev() {
         let Some(layer) = backgrounds.and_then(|b| b.layer(at)) else {
             continue;
         };
@@ -5653,124 +5849,119 @@ fn paint_box(
             },
             BackgroundPicture::None => continue,
         };
-        let tiling = BackgroundTiling::new(&layer, natural, (x, y, w, h));
+        let (origin, _) = background_area(style, layer.origin, whole, radii);
+        let ((cx, cy, cw, ch), radii) = area(layer.clip);
+        if cw <= 0.0 || ch <= 0.0 {
+            continue;
+        }
+        let Some(tiling) = BackgroundTiling::new(&layer, natural, origin) else {
+            continue;
+        };
         let (tw, th) = tiling.size;
-        let origins = tiling.origins((x, y, w, h), room);
-        room -= origins.len();
-        let blend_mode = layer
-            .blend
-            .or(style.mix_blend_mode)
-            .and_then(BlendKeyword::mode);
-        // 箱の変形が無ければ、層の敷き詰めは同じ効果を分け合う。
-        let effects = |tx: f32, ty: f32| DisplayEffects {
-            transform: segment_transform(tx, ty),
+        let (tx, ty) = tiling.start;
+        // 箱の形（角丸と `clip-path`）で切らなくてよい 1 枚は、その場所の項目にする。
+        // ほかは箱の大きさの項目にして、1 枚の場所と間隔を持たせる。
+        let alone = tiling.single_inside(cx, cy, cw, ch)
+            && style.clip_path.is_none()
+            && radii.iter().all(|r| *r <= 0.0);
+        let (rect, tile) = if alone {
+            (
+                Rect {
+                    x: tx,
+                    y: ty,
+                    width: tw,
+                    height: th,
+                },
+                None,
+            )
+        } else {
+            let tile = (!tiling.fills(cx, cy, cw, ch)).then(|| {
+                PaintTile::new(Rect::new(tx - cx, ty - cy, tw, th))
+                    .with_steps(tiling.step.0, tiling.step.1)
+            });
+            (Rect::new(cx, cy, cw, ch), tile)
+        };
+        let effects = DisplayEffects {
+            transform: segment_transform(rect.x, rect.y),
+            clip: style.clip_path.clone(),
+            clip_center_px: style.clip_center_px,
             filter: style.filter.clone(),
-            blend_mode,
+            blend_mode: layer
+                .blend
+                .or(style.mix_blend_mode)
+                .and_then(BlendKeyword::mode),
             mask: style.mask_gradient.as_deref().cloned(),
             mask_image: mask_image.cloned(),
             mask_luminance: style.mask_luminance,
+            tile,
+            reference_box: reference(rect),
             ..DisplayEffects::default()
         };
-        let mut drawn = Vec::with_capacity(origins.len());
         match (layer.picture, image) {
             (BackgroundPicture::Gradient(gradient), _) => {
-                // `clip-path` は、箱の全面を塗る 1 枚にだけ掛ける（絵の敷き詰めと同じく、
-                // 並べた物には箱で切る方を使う）。
-                let full = tiling.fills(x, y, w, h);
-                let effects = |tx: f32, ty: f32, cut: bool| {
-                    DisplayEffects {
+                items.push(DisplayItem::Rect(RectPlacement {
+                    rect,
+                    color: [0, 0, 0, 0].into(),
+                    corner_radii: if alone { [0.0; 4] } else { radii },
+                    effects: DisplayEffects {
                         gradient: Some((**gradient).clone()),
-                        clip: if cut {
-                            Some(ClipPath::PageRect { x, y, w, h })
-                        } else if full {
-                            style.clip_path.clone()
-                        } else {
-                            None
-                        },
-                        clip_center_px: style.clip_center_px,
-                        ..effects(tx, ty)
+                        ..effects
                     }
-                    .into_arc()
-                };
-                let whole = transform.is_none().then(|| effects(x, y, false));
-                let cut = transform.is_none().then(|| effects(x, y, true));
-                for (tx, ty) in origins {
-                    // 箱の外へ出る敷き詰めだけを切る。
-                    let outside =
-                        tx < x || ty < y || tx + tw > x + w + 0.01 || ty + th > y + h + 0.01;
-                    let shared = if outside { &cut } else { &whole };
-                    // 箱の角に重なる敷き詰めは、その角を丸める。
-                    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
-                    let (left, top) = (near(tx, x), near(ty, y));
-                    let (right, bottom) = (near(tx + tw, x + w), near(ty + th, y + h));
-                    let corners = [left && top, right && top, right && bottom, left && bottom];
-                    drawn.push(DisplayItem::Rect(RectPlacement {
-                        rect: Rect {
-                            x: tx,
-                            y: ty,
-                            width: tw,
-                            height: th,
-                        },
-                        color: [0, 0, 0, 0].into(),
-                        corner_radii: std::array::from_fn(
-                            |c| {
-                                if corners[c] {
-                                    radii[c]
-                                } else {
-                                    0.0
-                                }
-                            },
-                        ),
-                        effects: shared.clone().unwrap_or_else(|| effects(tx, ty, outside)),
-                        z_index: style.z_index,
-                        mark: RectMark::Plain,
-                    }));
-                }
+                    .into_arc(),
+                    z_index: style.z_index,
+                    mark: RectMark::Plain,
+                }));
             }
             (_, Some(img)) => {
-                let effects = |tx: f32, ty: f32| {
+                // 画像の項目の角の半径は 1 つなので、角ごとに違う形は切り抜きにする。
+                let round = if alone { [0.0; 4] } else { radii };
+                let same = round.iter().all(|r| *r == round[0]);
+                let effects = if same || effects.clip.is_some() {
+                    effects
+                } else {
                     DisplayEffects {
-                        clip: Some(ClipPath::PageRect { x, y, w, h }),
-                        ..effects(tx, ty)
+                        clip: Some(rounded_clip((rect.width, rect.height), round)),
+                        ..effects
                     }
-                    .into_arc()
                 };
-                let shared = transform.is_none().then(|| effects(x, y));
-                for (tx, ty) in origins {
-                    drawn.push(DisplayItem::Image(
-                        ImagePlacement {
-                            rect: Rect {
-                                x: tx,
-                                y: ty,
-                                width: tw,
-                                height: th,
-                            },
-                            image: img.clone(),
-                            meta: None,
-                            intrinsic_width: img.width(),
-                            intrinsic_height: img.height(),
-                            corner_radius: style.border_radius,
-                            effects: shared.clone().unwrap_or_else(|| effects(tx, ty)),
-                            z_index: style.z_index,
-                        }
-                        .with_image_rendering(style.images.rendering()),
-                    ));
-                }
+                items.push(DisplayItem::Image(
+                    ImagePlacement {
+                        rect,
+                        image: img.clone(),
+                        meta: None,
+                        intrinsic_width: img.width(),
+                        intrinsic_height: img.height(),
+                        corner_radius: if same { round[0] } else { 0.0 },
+                        effects: effects.into_arc(),
+                        z_index: style.z_index,
+                    }
+                    .with_image_rendering(style.images.rendering()),
+                ));
             }
-            (_, None) => {}
+            _ => {}
         }
-        layers.push(drawn);
     }
-    items.extend(layers.into_iter().rev().flatten());
     // border-image: nine-slice from the source image. Slice
     // fractions cut corners/edges; edges stretch (repeat/round
     // tile the edge crop). The border area is the border
     // widths, or a third of the smaller box side when no
     // border width is declared.
-    if let Some(img) = border_image {
-        let (iw, ih) = (img.width() as f32, img.height() as f32);
-        let sl = style.border_image_slice;
-        let (area, bw) = border_image_area(style, (x, y, w, h), (iw, ih));
+    // グラデーションは、枠を置く矩形の大きさの画像として、同じように 9 つに切る。
+    let frame = border_image.map(BorderFrame::Picture).or_else(|| {
+        style
+            .border_image_gradient
+            .as_deref()
+            .map(BorderFrame::Gradient)
+    });
+    if let Some(frame) = frame {
+        let picture = match frame {
+            BorderFrame::Picture(img) => Some((img.width() as f32, img.height() as f32)),
+            BorderFrame::Gradient(_) => None,
+        };
+        let (area, bw, (iw, ih)) = border_image_area(style, (x, y, w, h), picture);
+        let written = style.border_image_slice;
+        let sl: [f32; 4] =
+            std::array::from_fn(|at| written[at].fraction(if at % 2 == 0 { ih } else { iw }));
         let src_x = [0.0, sl[3] * iw, iw - sl[1] * iw, iw];
         let src_y = [0.0, sl[0] * ih, ih - sl[2] * ih, ih];
         let dst_x = [
@@ -5829,41 +6020,64 @@ fn paint_box(
                     } else {
                         (dx, dy, dw, dh)
                     };
-                    items.push(DisplayItem::Image(
-                        ImagePlacement {
-                            rect: Rect {
-                                x: tx,
-                                y: ty,
-                                width: tw,
-                                height: th,
-                            },
-                            image: img.clone(),
-                            meta: Some(Box::new(ImageMeta {
-                                href: None,
-                                alt: String::new(),
-                                crop: Some(crop),
-                                link: None,
-                                rendering: Default::default(),
-                                chapter: None,
-                            })),
-                            intrinsic_width: img.width(),
-                            intrinsic_height: img.height(),
-                            corner_radius: 0.0,
+                    let effects = DisplayEffects {
+                        transform: segment_transform(tx, ty),
+                        clip: style.clip_path.clone(),
+                        clip_center_px: style.clip_center_px,
+                        filter: style.filter.clone(),
+                        blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
+                        mask: style.mask_gradient.as_deref().cloned(),
+                        mask_image: mask_image.cloned(),
+                        mask_luminance: style.mask_luminance,
+                        ..DisplayEffects::default()
+                    };
+                    let rect = Rect {
+                        x: tx,
+                        y: ty,
+                        width: tw,
+                        height: th,
+                    };
+                    items.push(match frame {
+                        BorderFrame::Picture(img) => DisplayItem::Image(
+                            ImagePlacement {
+                                rect,
+                                image: img.clone(),
+                                meta: Some(Box::new(ImageMeta {
+                                    href: None,
+                                    alt: String::new(),
+                                    crop: Some(crop),
+                                    link: None,
+                                    rendering: Default::default(),
+                                    chapter: None,
+                                })),
+                                intrinsic_width: img.width(),
+                                intrinsic_height: img.height(),
+                                corner_radius: 0.0,
+                                effects: effects.into_arc(),
+                                z_index: style.z_index,
+                            }
+                            .with_image_rendering(style.images.rendering()),
+                        ),
+                        BorderFrame::Gradient(gradient) => DisplayItem::Rect(RectPlacement {
+                            rect,
+                            color: [0, 0, 0, 0].into(),
+                            corner_radii: [0.0; 4],
                             effects: DisplayEffects {
-                                transform: segment_transform(tx, ty),
-                                clip: style.clip_path.clone(),
-                                clip_center_px: style.clip_center_px,
-                                filter: style.filter.clone(),
-                                mask: style.mask_gradient.as_deref().cloned(),
-                                mask_image: mask_image.cloned(),
-                                mask_luminance: style.mask_luminance,
-                                ..DisplayEffects::default()
+                                gradient: Some(gradient.clone()),
+                                // 1 枚は枠の画像の全体で、矩形はその一部を見せる。
+                                tile: Some(PaintTile::new(Rect::new(
+                                    -crop.x * tw / crop.width,
+                                    -crop.y * th / crop.height,
+                                    iw * tw / crop.width,
+                                    ih * th / crop.height,
+                                ))),
+                                ..effects
                             }
                             .into_arc(),
                             z_index: style.z_index,
-                        }
-                        .with_image_rendering(style.images.rendering()),
-                    ));
+                            mark: RectMark::Plain,
+                        }),
+                    });
                 }
             }
         }
@@ -5871,7 +6085,7 @@ fn paint_box(
     // Border sides (per-side width/colour/style; dashed/dotted
     // drawn as segments, double as two lines, groove/ridge/
     // inset/outset approximated solid).
-    if border_image.is_none() {
+    if frame.is_none() {
         let sides = std::array::from_fn(|side| {
             let line = style.border_styles[side].unwrap_or(LineStyle::Solid);
             if style.border_widths[side] <= 0.0
@@ -5922,7 +6136,6 @@ fn paint_box(
                 color: color.into(),
                 corner_radii: [round; 4],
                 effects: DisplayEffects {
-                    gradient: style.border_image_gradient.as_deref().cloned(),
                     transform: segment_transform(rx, ry),
                     clip,
                     filter: style.filter.clone(),
@@ -8198,6 +8411,9 @@ fn resolve_bg_images(
     let Some(backgrounds) = style.backgrounds.as_deref() else {
         return Vec::new();
     };
+    if backgrounds.over {
+        cache.reads.borrow_mut().background_layers_left_out = true;
+    }
     backgrounds
         .pictures
         .iter()
@@ -9322,6 +9538,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) base_left_out: bool,
     /// 節の数の上限で、章の後ろを読まなかった。
     pub(crate) chapter_cut_off: bool,
+    /// 重ねた背景の後ろの層を、上限で描かなかった。
+    pub(crate) background_layers_left_out: bool,
     /// 升の数の上限を超える表を、セルごとの枠で描いた。
     pub(crate) table_over_slots: bool,
     pub(crate) table_over_columns: bool,
@@ -18727,6 +18945,7 @@ fn layout_chapters(
         counter_names_left_out: state.counter_names_left_out.get(),
         base_left_out: state.base_left_out.get(),
         chapter_cut_off: state.chapter_cut_off.get(),
+        background_layers_left_out: reads.background_layers_left_out,
         table_over_slots: state.table_over_slots.get(),
         table_over_columns: state.table_over_columns.get(),
         math_glyphs_left_out: state.math_glyphs_left_out.get(),
@@ -19875,6 +20094,7 @@ fn flow_text(
         } else {
             Vec::new()
         };
+        let mut columns_done = 0.0;
         let mut idx = 0usize;
         while idx < lines.len() {
             let ends: Vec<usize> = if uneven {
@@ -20041,12 +20261,16 @@ fn flow_text(
                 let mut rects: Vec<DisplayItem> = Vec::new();
                 if let Some(st) = style_ref {
                     let images = box_images(st, book, bg_cache);
-                    rects = paint_box(
+                    let piece = (x0, y0, x1 - x0, y1 - y0);
+                    // 段組みは後のページの長さがまだ分からないので、前の分だけを足す。
+                    let whole = unbroken(st, piece, vertical, (columns_done, 0.0));
+                    rects = paint_fragment(
                         st,
                         x0,
                         y0,
                         x1 - x0,
                         y1 - y0,
+                        whole,
                         &images.background,
                         images.border.as_ref(),
                         images.mask.as_ref(),
@@ -20073,6 +20297,7 @@ fn flow_text(
                     stack_links(&mut paged.page.links[placed_from.links..], st.z_index);
                 }
             }
+            columns_done += (flow.cursor - start_cursor).max(0.0);
             if idx < lines.len() {
                 break_page!(paged, flow, cx);
             }
@@ -20406,10 +20631,17 @@ fn flow_text(
         // Insert each fragment's background/border behind
         // its glyphs. Fragments live on distinct pages, so
         // insertion indices do not disturb each other.
+        let extent = |f: &Frag| (f.end_cursor - f.start_cursor).max(0.0);
+        let mut after: f32 = frags.iter().map(extent).sum();
+        let mut before = 0.0;
         for f in frags {
             if f.end_cursor <= f.start_cursor {
                 continue;
             }
+            let own = extent(&f);
+            after = (after - own).max(0.0);
+            let around = (before, after);
+            before += own;
             let _ = f.max_len;
             let (x0, y0, x1, y1) = if vertical {
                 (
@@ -20429,12 +20661,15 @@ fn flow_text(
             let mut rects: Vec<DisplayItem> = Vec::new();
             if let Some(st) = style_ref {
                 let images = box_images(st, book, bg_cache);
-                rects = paint_box(
+                let piece = (x0, y0, x1 - x0, y1 - y0);
+                let whole = unbroken(st, piece, vertical, around);
+                rects = paint_fragment(
                     st,
                     x0,
                     y0,
                     x1 - x0,
                     y1 - y0,
+                    whole,
                     &images.background,
                     images.border.as_ref(),
                     images.mask.as_ref(),

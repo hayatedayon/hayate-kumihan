@@ -2388,6 +2388,8 @@ pub(crate) struct ReadNotes {
     pub(crate) retry: Option<Error>,
     /// 中身が原因で読めない物があった。無い物として組み、知らせる。
     pub(crate) broken: bool,
+    /// 重ねた背景の層が上限を超える箱を描いた。
+    pub(crate) background_layers_left_out: bool,
     /// 中身はあるのに画像にできなかったか、一部を描かないものの名前。
     pub(crate) unreadable_images: std::collections::BTreeSet<(ImageProblem, String)>,
 }

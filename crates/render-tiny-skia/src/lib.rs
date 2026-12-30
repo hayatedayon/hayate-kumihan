@@ -263,6 +263,10 @@ fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// effect whose reach covers its whole layer (a very large blur) is worked
 /// out in full for each window.
 ///
+/// Gradients and repeated backgrounds are worked out pixel by pixel: once
+/// those of one page cover 64 times the page, the rest
+/// of them are left out, and [`RenderReport::effects_dropped`] counts one.
+///
 /// A page of ordinary text, pictures and a few shadows never reaches these
 /// bounds.
 #[derive(Debug)]
@@ -271,6 +275,12 @@ pub struct Renderer {
     effect_pixels: u64,
     /// The most `effect_pixels` may reach: the drawing's effect budget.
     effect_limit: u64,
+    /// The pixels that gradients and tiles may still cover on the page being
+    /// drawn, and whether a layer was left out for want of them.
+    layer_pixels: u64,
+    layers_cut: bool,
+    /// The page being drawn, in device pixels.
+    page_size: (u32, u32),
     /// The largest `sheet` that is kept, in bytes.
     max_kept_bytes: u64,
     /// What the drawing in progress has left out.
@@ -367,6 +377,9 @@ impl Renderer {
         Self {
             effect_pixels: 0,
             effect_limit: RenderOptions::MAX_EFFECT_BUDGET,
+            layer_pixels: 0,
+            layers_cut: false,
+            page_size: (0, 0),
             max_kept_bytes: options.kept_buffer(),
             report: RenderReport::default(),
             sheet: None,
@@ -517,6 +530,11 @@ impl Renderer {
         self.reaches.clear();
         self.no_box = None;
         self.effect_limit = options.effect_budget();
+        self.page_size = (placing.page_width, placing.page_height);
+        self.layer_pixels = u64::from(placing.page_width)
+            .saturating_mul(u64::from(placing.page_height))
+            .saturating_mul(LAYER_COVER);
+        self.layers_cut = false;
         self.report = RenderReport::default();
         self.images.cancel = options.cancel_token().cloned();
         self.images.begin();
@@ -530,6 +548,7 @@ impl Renderer {
             return Err(cancelled());
         }
         self.report.effect_budget_used = self.effect_pixels;
+        self.report.effects_dropped += usize::from(self.layers_cut);
         self.take_image_notes();
         drawn
     }
@@ -914,10 +933,11 @@ fn svg_size(img: &ImagePlacement, scale: f32) -> Option<(u32, u32)> {
         return None;
     }
     let whole = |shown: f32, all: f32, cut: f32| (shown * all / cut).round().max(1.0) as u32;
-    // 置く位置の端数で大きさが変わらないように、丸める前の箱から決める。
+    // 置く位置の端数で大きさが変わらないように、丸める前の箱から決める。敷き詰めは 1 枚の大きさ。
+    let placed = img.effects().tile.map_or(img.rect(), |tile| tile.rect);
     Some((
-        whole(img.rect().width * scale, iw, cw),
-        whole(img.rect().height * scale, ih, ch),
+        whole(placed.width * scale, iw, cw),
+        whole(placed.height * scale, ih, ch),
     ))
 }
 
@@ -961,6 +981,11 @@ fn draw_image(
     let right = (img.rect().x + img.rect().width).round().max(left + 1.0);
     let bottom = (img.rect().y + img.rect().height).round().max(top + 1.0);
     let (width, height) = (right - left, bottom - top);
+    let tile = img.effects().tile.map(|tile| sample::Tile {
+        start: (img.rect().x + tile.rect.x, img.rect().y + tile.rect.y),
+        size: (tile.rect.width, tile.rect.height),
+        step: (tile.step_x, tile.step_y),
+    });
     let size = cache_size(img, 1.0);
     let src = images.get(img.image(), size)?;
     let asked = size.filter(|_| img.image().is_scalable());
@@ -981,14 +1006,28 @@ fn draw_image(
         start: start * factor,
         length: length * factor,
     };
-    sample::draw(
-        pixmap,
-        source,
-        (left, top, width, height),
-        (span(cx, cw, fx), span(cy, ch, fy)),
-        img.image_rendering() == ImageRendering::Pixelated,
-        images.cancel.as_ref(),
-    );
+    let crop = (span(cx, cw, fx), span(cy, ch, fy));
+    let pixelated = img.image_rendering() == ImageRendering::Pixelated;
+    let cancel = images.cancel.as_ref();
+    match tile {
+        Some(tile) => sample::draw_tiled(
+            pixmap,
+            source,
+            (left, top, width, height),
+            tile,
+            crop,
+            pixelated,
+            cancel,
+        ),
+        None => sample::draw(
+            pixmap,
+            source,
+            (left, top, width, height),
+            crop,
+            pixelated,
+            cancel,
+        ),
+    }
     Ok(())
 }
 
@@ -1029,7 +1068,7 @@ fn blit_color(
 // page. This keeps the base painters simple and gives every
 // effect the same semantics for glyphs, rects and images.
 
-use hayate_kumihan::display::{ClipPath, FilterFn, Transform};
+use hayate_kumihan::display::{ClipPath, FilterFn, Gradient, GradientKind, Transform};
 
 /// The box of a piece in device pixels. A glyph still has its place in page
 /// units (see [`scaled_piece`]), so its box is multiplied here.
@@ -1079,6 +1118,13 @@ fn scale_effects(effects: &DisplayEffects, scale: f32) -> DisplayEffects {
     let mut out = effects.clone();
     for shadow in &mut out.shadow {
         scale_shadow(shadow, scale);
+    }
+    let scaled = |r: Rect| Rect::new(r.x * scale, r.y * scale, r.width * scale, r.height * scale);
+    out.reference_box = out.reference_box.map(scaled);
+    if let Some(tile) = &mut out.tile {
+        tile.rect = scaled(tile.rect);
+        tile.step_x = tile.step_x.map(|step| step * scale);
+        tile.step_y = tile.step_y.map(|step| step * scale);
     }
     if let Some(transform) = &mut out.transform {
         transform.0[4] *= scale;
@@ -1131,6 +1177,12 @@ fn scale_effects(effects: &DisplayEffects, scale: f32) -> DisplayEffects {
     }
     out
 }
+
+/// How many times the page the gradients and tiles of one page may cover.
+const LAYER_COVER: u64 = 64;
+
+/// The most pixels of one tile of a gradient that are kept to be copied.
+const KEPT_TILE: usize = 64 * 64;
 
 /// What the renderer draws at a time: one glyph, a rectangle or an image.
 /// A copy of the decorations or of the item is made only when the scale or the
@@ -2647,7 +2699,9 @@ impl Renderer {
                 break;
             };
             let Some(stroke) = line_only(&first) else {
-                self.draw_item(fonts, pixmap, first, scale, origin, drawn);
+                if self.layer_fits(&first, scale) {
+                    self.draw_item(fonts, pixmap, first, scale, origin, drawn);
+                }
                 continue;
             };
             let parts = stroke_parts(stroke);
@@ -2655,6 +2709,40 @@ impl Renderer {
                 std::iter::from_fn(|| pieces.next_if(|piece| line_only(piece) == Some(stroke)));
             let run = std::iter::once(first).chain(rest);
             self.draw_lined_run(fonts, pixmap, run, parts, scale, origin, drawn);
+        }
+    }
+
+    /// Whether `piece` may still be drawn. An item whose colour is looked up
+    /// pixel by pixel (a gradient, or tiles) is charged the part of the page it
+    /// covers; once the sum is over [`LAYER_COVER`] pages, it and those after
+    /// it are left out. Items are counted whether or not a window shows them,
+    /// so that a window is a part of the whole drawing.
+    fn layer_fits(&mut self, piece: &Piece<'_>, scale: f32) -> bool {
+        let (effects, rect) = match piece {
+            Piece::Rect(r) => (r.effects(), r.rect()),
+            Piece::Image(img) => (img.effects(), img.rect()),
+            Piece::Glyph(..) => return true,
+        };
+        if effects.gradient.is_none() && effects.tile.is_none() {
+            return true;
+        }
+        let (width, height) = self.page_size;
+        // `as` saturates, and NaN is 0.
+        let side = |from: f32, length: f32, limit: u32| {
+            let limit = limit as f32;
+            let (low, high) = (from * scale, (from + length) * scale);
+            (high.clamp(0.0, limit) - low.clamp(0.0, limit)).ceil() as u64
+        };
+        let cost = side(rect.x, rect.width, width) * side(rect.y, rect.height, height);
+        match self.layer_pixels.checked_sub(cost) {
+            Some(left) if !self.layers_cut => {
+                self.layer_pixels = left;
+                true
+            }
+            _ => {
+                self.layers_cut = true;
+                false
+            }
         }
     }
 
@@ -2709,6 +2797,9 @@ impl Renderer {
                 Step::Piece(first) => first,
             };
             let Some(stroke) = line_only(&first) else {
+                if !self.layer_fits(&first, scale) {
+                    continue;
+                }
                 if around.restricts() {
                     self.draw_item_under(fonts, pixmap, first, scale, origin, drawn, *around);
                 } else {
@@ -3251,6 +3342,11 @@ impl Renderer {
         if stopped(self.images.cancel.as_ref()) {
             return;
         }
+        // 切り抜きとマスクは、基準の箱があればそれで解く。
+        let (bx, by, bw, bh) = match item.effects().reference_box {
+            Some(r) => (bx + r.x, by + r.y, r.width, r.height),
+            None => (bx, by, bw, bh),
+        };
         // Clip-path.
         if let Some(clip) = &clip {
             // 多角形と丸い角は縁をぼかす（画素の内か外かだけだと、弧がぎざぎざになる）。
@@ -3432,11 +3528,58 @@ fn draw_rect(
         let y0 = r.rect().y.floor() as i32;
         let x1 = (r.rect().x + r.rect().width).ceil() as i32;
         let y1 = (r.rect().y + r.rect().height).ceil() as i32;
+        // 敷き詰めは、列ごとの位置を 1 度だけ求める。
+        let tile = r.effects().tile;
+        let box_width = r.rect().width;
+        let box_height = r.rect().height;
+        // 1 枚の中の位置（割合）。敷き詰めが無ければ、箱の中の位置。
+        let across = |px: i32| {
+            let at = px as f32 + 0.5 - r.rect().x;
+            match tile {
+                Some(tile) => in_tile(at, tile.rect.x, tile.rect.width, tile.step_x),
+                None => Some(at / box_width),
+            }
+        };
+        let down = |py: i32| {
+            let at = py as f32 + 0.5 - r.rect().y;
+            match tile {
+                Some(tile) => in_tile(at, tile.rect.y, tile.rect.height, tile.step_y),
+                None => Some(at / box_height),
+            }
+        };
+        let (left, right) = (x0.max(0), x1.min(pw).max(x0.max(0)));
+        let columns: Vec<Option<f32>> = (left..right).map(across).collect();
+        // 軸に沿った線形グラデーションは、列か行ごとに 1 色。
+        let along = axis_of(gradient);
+        let by_column: Vec<Color> = match along {
+            Some(Axis::Across) => columns
+                .iter()
+                .map(|fx| fx.map_or(Color::TRANSPARENT, |fx| gradient.sample(fx, 0.5)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        // 小さい 1 枚が画素の整数倍の間隔で並べば、色は繰り返すので、1 度出した色を使う。
+        let period = tile
+            .filter(|_| along.is_none())
+            .and_then(|tile| Some((whole_step(tile.step_x)?, whole_step(tile.step_y)?)))
+            .filter(|&(w, h)| w.saturating_mul(h) <= KEPT_TILE);
+        let mut kept: Vec<Option<Color>> = period.map_or_else(Vec::new, |(w, h)| vec![None; w * h]);
         for py in y0.max(0)..y1.min(ph) {
             if stopped(cancel) {
                 return;
             }
-            for px in x0.max(0)..x1.min(pw) {
+            let Some(fy) = down(py) else {
+                continue;
+            };
+            let row = match along {
+                Some(Axis::Down) => gradient.sample(0.5, fy),
+                _ => Color::TRANSPARENT,
+            };
+            for px in left..right {
+                let column = (px - left) as usize;
+                let Some(fx) = columns[column] else {
+                    continue;
+                };
                 if !inside_rounded(
                     r.rect().x,
                     r.rect().y,
@@ -3448,9 +3591,15 @@ fn draw_rect(
                 ) {
                     continue;
                 }
-                let fx = (px as f32 + 0.5 - r.rect().x) / r.rect().width;
-                let fy = (py as f32 + 0.5 - r.rect().y) / r.rect().height;
-                let color = gradient.sample(fx, fy);
+                let color = match (along, period) {
+                    (Some(Axis::Across), _) => by_column[column],
+                    (Some(Axis::Down), _) => row,
+                    (None, Some((w, h))) => {
+                        let at = (py - y0.max(0)) as usize % h * w + column % w;
+                        *kept[at].get_or_insert_with(|| gradient.sample(fx, fy))
+                    }
+                    (None, None) => gradient.sample(fx, fy),
+                };
                 let a = u32::from(color.a);
                 if a == 0 {
                     continue;
@@ -3497,6 +3646,44 @@ fn draw_rect(
     {
         pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
     }
+}
+
+/// The direction a linear gradient changes in, when it is one of the axes.
+#[derive(Clone, Copy)]
+enum Axis {
+    Across,
+    Down,
+}
+
+fn axis_of(gradient: &Gradient) -> Option<Axis> {
+    let GradientKind::Linear { angle_deg } = gradient.kind else {
+        return None;
+    };
+    if angle_deg.rem_euclid(180.0) == 90.0 {
+        Some(Axis::Across)
+    } else if angle_deg.rem_euclid(180.0) == 0.0 {
+        Some(Axis::Down)
+    } else {
+        None
+    }
+}
+
+/// A step of whole pixels: the tiles then lie the same way on the pixels.
+fn whole_step(step: Option<f32>) -> Option<usize> {
+    step.filter(|step| *step >= 1.0 && step.fract() == 0.0 && *step <= KEPT_TILE as f32)
+        .map(|step| step as usize)
+}
+
+/// How far `at`, from the edge of an item, lies into the tile it falls on, as
+/// a share of the tile; `None` between the tiles and outside a single one.
+fn in_tile(at: f32, start: f32, size: f32, step: Option<f32>) -> Option<f32> {
+    let into = f64::from(at) - f64::from(start);
+    let into = match step {
+        Some(step) if step > 0.0 => into.rem_euclid(f64::from(step)),
+        _ => into,
+    };
+    let share = into / f64::from(size);
+    (0.0..1.0).contains(&share).then_some(share as f32)
 }
 
 fn inside_rounded(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], px: f32, py: f32) -> bool {
