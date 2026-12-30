@@ -15,6 +15,18 @@ use crate::location::{AnchorMatch, BookPosition, ChapterRange, CharOffset, TextR
 use crate::overlay_data::{OverlayData, OverlayIndex};
 use crate::{CancelToken, Error, ErrorKind, NonLinear, Result};
 
+impl MediaOverlay {
+    /// 章 `chapter` を読む区切りを持ちうるか。
+    fn reads(&self, chapter: usize) -> bool {
+        self.chapter_index == Some(chapter) || self.data.names_chapter(chapter)
+    }
+
+    /// 同じ中身で同じ章の overlay を、1 度だけ見るための鍵。
+    fn shared_key(&self) -> (*const OverlayData, Option<usize>) {
+        (Arc::as_ptr(&self.data), self.chapter_index)
+    }
+}
+
 /// 章の中で区切りが名指す `id` の、字の始めと終わり。
 pub(crate) type Spans = HashMap<String, (usize, usize)>;
 
@@ -78,10 +90,13 @@ impl Book {
         // 後ろから見て、同じ長さは先に見た（読む順で後の）物を残す。
         for &i in index.order.iter().rev() {
             let overlay = &self.media_overlays[i];
-            if overlay.chapter_index != Some(chapter) || !seen.insert(Arc::as_ptr(&overlay.data)) {
+            if !overlay.reads(chapter) || !seen.insert(overlay.shared_key()) {
                 continue;
             }
             for clip in (0..overlay.data.len()).rev() {
+                if overlay.data.chapter_of(clip, overlay.chapter_index) != Some(chapter) {
+                    continue;
+                }
                 let (range, anchor) = places.of(overlay.data.fragment(clip))?;
                 if anchor != AnchorMatch::Matched {
                     continue;
@@ -169,18 +184,19 @@ impl Book {
         let mut seen = HashSet::new();
         for &i in &index.order {
             let overlay = &self.media_overlays[i];
-            if overlay.chapter_index == Some(chapter) {
-                if !seen.insert(Arc::as_ptr(&overlay.data)) {
-                    continue;
-                }
+            if overlay.reads(chapter) && seen.insert(overlay.shared_key()) {
                 for clip in 0..overlay.data.len() {
+                    if overlay.data.chapter_of(clip, overlay.chapter_index) != Some(chapter) {
+                        continue;
+                    }
                     let (range, anchor) = places.of(overlay.data.fragment(clip))?;
                     let reaches = range.end().get() > offset || range.start().get() >= offset;
                     if anchor == AnchorMatch::Matched && reaches {
                         return self.located(i, clip).map(Some);
                     }
                 }
-            } else if overlay.chapter_index.is_some_and(|at| at > chapter)
+            }
+            if overlay.chapter_index.is_some_and(|at| at > chapter)
                 && self.is_read_in_order(i, non_linear)
             {
                 return self.located(i, 0).map(Some);
@@ -390,11 +406,15 @@ impl Book {
             let wanted: HashSet<&str> = self
                 .media_overlays
                 .iter()
-                .filter(|overlay| overlay.chapter_index == Some(chapter_index))
-                .filter(|overlay| seen.insert(Arc::as_ptr(&overlay.data)))
+                .filter(|overlay| overlay.reads(chapter_index))
+                .filter(|overlay| seen.insert(overlay.shared_key()))
                 .flat_map(|overlay| {
-                    let data: &OverlayData = &overlay.data;
-                    (0..data.len()).filter_map(|clip| data.fragment(clip))
+                    (0..overlay.data.len())
+                        .filter(move |&clip| {
+                            let chapter = overlay.data.chapter_of(clip, overlay.chapter_index);
+                            chapter == Some(chapter_index)
+                        })
+                        .filter_map(|clip| overlay.data.fragment(clip))
                 })
                 .collect();
             Ok(Arc::new(spans(&xhtml, chapter.href(), &wanted)))
@@ -519,7 +539,7 @@ mod tests {
     use super::*;
     use crate::book::{BookParts, ChapterPart, OverlayStructure};
     use crate::location::CharOffset;
-    use crate::overlay_data::{OverlayBudget, OverlayBuilder};
+    use crate::overlay_data::{OverlayBudget, OverlayBuilder, TextAt};
 
     fn chapter(href: &str, body: &str) -> ChapterPart {
         ChapterPart {
@@ -547,7 +567,13 @@ mod tests {
         let mut builder = OverlayBuilder::default();
         for (fragment, audio, begin, end) in clips {
             builder
-                .clip(fragment, audio, (*begin, *end), None, &mut budget)
+                .clip(
+                    (fragment, TextAt::Own),
+                    audio,
+                    (*begin, *end),
+                    None,
+                    &mut budget,
+                )
                 .unwrap();
         }
         Arc::new(builder.finish())

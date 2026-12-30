@@ -1637,7 +1637,9 @@ pub struct OverlayClip {
     /// the end of the audio: the book says no end, or one that is not after
     /// the start. The library does not read how long the audio is.
     pub clip_end_ms: Option<u64>,
-    /// Chapter of the overlay, [`MediaOverlay::chapter_index`].
+    /// Chapter of the text the clip reads: the one its `text` names, or else
+    /// that of the overlay, [`MediaOverlay::chapter_index`]. `None` when the
+    /// `text` names a file that is not a chapter.
     pub chapter_index: Option<usize>,
     /// Index of the overlay in [`Book::media_overlays`].
     pub overlay_index: usize,

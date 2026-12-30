@@ -9,6 +9,19 @@ use crate::book::{MediaOverlay, OverlayClip, OverlayStructure};
 
 /// 番号が指す物の無い印。
 const NONE: u32 = u32::MAX;
+/// 区切りの章が、overlay の章と同じ印。
+const OWN: u32 = u32::MAX - 1;
+
+/// 区切りの `text` が指す章。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum TextAt {
+    /// ファイルを書いていない。overlay の章。
+    #[default]
+    Own,
+    /// 章でないファイル。
+    Outside,
+    Chapter(usize),
+}
 
 /// 本全体の録音で覚えてよいバイト数（見積もり）。
 const MAX_OVERLAY_BYTES: usize = 128 << 20;
@@ -23,6 +36,8 @@ pub(crate) struct OverlayData {
     nodes: Vec<Node>,
     /// 区切りが名指す `id` を続けて入れる。
     fragments: String,
+    /// 区切りが名指した章。重ねては持たない。
+    named: Vec<u32>,
     names: Vec<Arc<str>>,
     kinds: Vec<Arc<str>>,
 }
@@ -37,6 +52,8 @@ struct StoredClip {
     node: u32,
     /// `fragments` の中の始めと長さ。長さ 0 は名指し無し。
     fragment: (u32, u32),
+    /// 章の番号。[`OWN`] は overlay の章、[`NONE`] は章でない。
+    chapter: u32,
 }
 
 /// `epub:type` を持つ要素 1 つ。
@@ -54,6 +71,20 @@ impl OverlayData {
     pub(crate) fn fragment(&self, clip: usize) -> Option<&str> {
         let (start, length) = self.clips[clip].fragment;
         (length > 0).then(|| &self.fragments[start as usize..][..length as usize])
+    }
+
+    /// 区切り `clip` の章。`own` は overlay の章。
+    pub(crate) fn chapter_of(&self, clip: usize, own: Option<usize>) -> Option<usize> {
+        match self.clips[clip].chapter {
+            OWN => own,
+            NONE => None,
+            chapter => Some(chapter as usize),
+        }
+    }
+
+    /// `text` で章 `chapter` を名指した区切りがあるか。
+    pub(crate) fn names_chapter(&self, chapter: usize) -> bool {
+        u32::try_from(chapter).is_ok_and(|chapter| self.named.contains(&chapter))
     }
 
     pub(crate) fn times(&self, clip: usize) -> (&str, u64, Option<u64>) {
@@ -92,7 +123,7 @@ impl MediaOverlay {
             audio_href: Arc::clone(&self.data.names[stored.audio as usize]),
             clip_begin_ms: stored.begin,
             clip_end_ms: (stored.end > 0).then_some(stored.end),
-            chapter_index: self.chapter_index,
+            chapter_index: self.data.chapter_of(index, self.chapter_index),
             overlay_index: self.index,
             clip_index: index,
             structures: self.data.structures(stored.node),
@@ -184,7 +215,7 @@ impl OverlayBuilder {
 
     pub(crate) fn clip(
         &mut self,
-        fragment: &str,
+        (fragment, text): (&str, TextAt),
         audio: &str,
         (begin, end): (u64, Option<u64>),
         node: Option<u32>,
@@ -197,12 +228,25 @@ impl OverlayBuilder {
         let start = u32::try_from(self.data.fragments.len()).ok()?;
         let length = u32::try_from(fragment.len()).ok()?;
         self.data.fragments.push_str(fragment);
+        let chapter = match text {
+            TextAt::Own => OWN,
+            TextAt::Outside => NONE,
+            TextAt::Chapter(chapter) => {
+                let chapter = u32::try_from(chapter).ok()?;
+                // 章の数には本を開く時の上限がある。
+                if !self.data.named.contains(&chapter) {
+                    self.data.named.push(chapter);
+                }
+                chapter
+            }
+        };
         self.data.clips.push(StoredClip {
             begin,
             end: end.filter(|&end| end > begin).unwrap_or(0),
             audio,
             node: node.unwrap_or(NONE),
             fragment: (start, length),
+            chapter,
         });
         Some(())
     }

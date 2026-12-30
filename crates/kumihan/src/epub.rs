@@ -21,7 +21,7 @@ use crate::book::*;
 use crate::html::*;
 use crate::image::image_dimensions;
 use crate::info::Protection;
-use crate::overlay_data::{OverlayBudget, OverlayBuilder, OverlayData};
+use crate::overlay_data::{OverlayBudget, OverlayBuilder, OverlayData, TextAt};
 use crate::package::*;
 
 /// The renditions that `META-INF/container.xml` of an EPUB declares, to choose
@@ -1303,7 +1303,12 @@ struct SmilClips {
 
 /// SMIL の `par` を区切りにする。`par` の中の `text` と `audio` は、どちらが先でもよい。
 /// `budget` が尽きれば、そこまでの区切りで終える。
-fn smil_clips(smil: &str, smil_href: &str, budget: &mut OverlayBudget) -> SmilClips {
+fn smil_clips(
+    smil: &str,
+    smil_href: &str,
+    chapters: &HashMap<&str, usize>,
+    budget: &mut OverlayBudget,
+) -> SmilClips {
     let mut found = SmilBuild::default();
     let mut reader = quick_xml::Reader::from_str(smil);
     // 開いている `body` と `seq` の、いちばん内側の `epub:type` を持つ要素とその深さ。
@@ -1313,7 +1318,10 @@ fn smil_clips(smil: &str, smil_href: &str, budget: &mut OverlayBudget) -> SmilCl
     let mut in_par = false;
     let mut par_type: Option<String> = None;
     let mut fragment = None;
+    let mut text = TextAt::Own;
     let mut audio = None;
+    // 区切りはたいてい同じファイルを続けて指すので、直前の名前の解決を使い回す。
+    let mut last_file: Option<(String, TextAt)> = None;
     loop {
         let event = reader.read_event();
         let (element, empty) = match &event {
@@ -1331,7 +1339,7 @@ fn smil_clips(smil: &str, smil_href: &str, budget: &mut OverlayBudget) -> SmilCl
                         if let Some(audio) = audio.take() {
                             found.push(
                                 audio,
-                                fragment.take(),
+                                (fragment.take(), std::mem::take(&mut text)),
                                 par_type.take(),
                                 structure.0,
                                 budget,
@@ -1372,11 +1380,27 @@ fn smil_clips(smil: &str, smil_href: &str, budget: &mut OverlayBudget) -> SmilCl
             "par" if !empty => {
                 in_par = true;
                 (par_type, fragment, audio) = (kind(), None, None);
+                text = TextAt::Own;
             }
             "text" => {
-                fragment = attr(e, "src")
-                    .map(|s| decode_entities(&s))
-                    .and_then(|s| s.split_once('#').map(|(_, f)| percent_decode(f)));
+                let src = attr(e, "src").map(|s| decode_entities(&s));
+                let src = src.as_deref().unwrap_or("");
+                let (file, id) = src.split_once('#').unwrap_or((src, ""));
+                fragment = Some(percent_decode(id));
+                text = if file.is_empty() {
+                    TextAt::Own
+                } else {
+                    match &last_file {
+                        Some((named, at)) if named == file => *at,
+                        _ => {
+                            let at = chapters
+                                .get(resolve(smil_href, file).as_str())
+                                .map_or(TextAt::Outside, |&chapter| TextAt::Chapter(chapter));
+                            last_file = Some((file.to_string(), at));
+                            at
+                        }
+                    }
+                };
             }
             "audio" => {
                 let clip = SmilAudio {
@@ -1390,7 +1414,7 @@ fn smil_clips(smil: &str, smil_href: &str, budget: &mut OverlayBudget) -> SmilCl
                     audio.get_or_insert(clip);
                 } else {
                     // `par` の外の `audio` は形が違うが、直前の `text` の区切りとして残す。
-                    found.push(clip, fragment.clone(), None, structure.0, budget);
+                    found.push(clip, (fragment.clone(), text), None, structure.0, budget);
                 }
             }
             _ => {}
@@ -1398,7 +1422,7 @@ fn smil_clips(smil: &str, smil_href: &str, budget: &mut OverlayBudget) -> SmilCl
     }
     // 閉じていない `par` は、読めた分を区切りにする。
     if let Some(audio) = audio {
-        found.push(audio, fragment, None, structure.0, budget);
+        found.push(audio, (fragment, text), None, structure.0, budget);
     }
     SmilClips {
         data: found.builder.finish(),
@@ -1426,7 +1450,7 @@ impl SmilBuild {
     fn push(
         &mut self,
         audio: SmilAudio,
-        fragment: Option<String>,
+        (fragment, text): (Option<String>, TextAt),
         own: Option<String>,
         around: Option<u32>,
         budget: &mut OverlayBudget,
@@ -1442,7 +1466,7 @@ impl SmilBuild {
         let times = (audio.begin.unwrap_or(0), audio.end);
         let fragment = fragment.as_deref().unwrap_or("");
         self.builder
-            .clip(fragment, &audio.href, times, node, budget);
+            .clip((fragment, text), &audio.href, times, node, budget);
     }
 }
 
@@ -1461,6 +1485,10 @@ fn load_media_overlays<R: Read + Seek>(
     let mut overlays = Vec::new();
     let mut cut = false;
     let mut budget = OverlayBudget::new();
+    let mut chapter_of: HashMap<&str, usize> = HashMap::new();
+    for (index, chapter) in chapters.iter().enumerate() {
+        chapter_of.entry(chapter.href.as_str()).or_insert(index);
+    }
     // 読んだ SMIL。同じ物を指す項目は、区切りを分け合う。
     let mut read: HashMap<String, Arc<OverlayData>> = HashMap::new();
     // 決まった順: 本文の href の順。同じ href の項目は manifest に書かれた順
@@ -1497,7 +1525,7 @@ fn load_media_overlays<R: Read + Seek>(
                     continue;
                 };
                 budget.charge(size_of::<OverlayData>() + smil_href.len());
-                let found = smil_clips(&smil, &smil_href, &mut budget);
+                let found = smil_clips(&smil, &smil_href, &chapter_of, &mut budget);
                 if found.truncated || budget.is_spent() {
                     warnings.push(past_limit, Some(&smil_href));
                     cut = true;
@@ -1511,7 +1539,7 @@ fn load_media_overlays<R: Read + Seek>(
             }
         };
         let content_href = resolve(opf_path, &effective_item(manifest, item).href);
-        let chapter_index = chapters.iter().position(|c| c.href == content_href);
+        let chapter_index = chapter_of.get(content_href.as_str()).copied();
         overlays.push(MediaOverlay {
             chapter_index,
             smil_href,
@@ -4215,7 +4243,7 @@ mod smil_tests {
             chapter_index: Some(2),
             smil_href: "o/a.smil".to_string(),
             duration_ms: None,
-            data: Arc::new(smil_clips(&smil, "o/a.smil", budget).data),
+            data: Arc::new(smil_clips(&smil, "o/a.smil", &[("o/c.xhtml", 2)].into(), budget).data),
             index: 5,
         };
         overlay.clips().collect()
@@ -4248,6 +4276,55 @@ mod smil_tests {
             (last.chapter_index, last.overlay_index, last.clip_index),
             (Some(2), 5, 2)
         );
+    }
+
+    /// `text` の `src` がほかの章を指す区切りは、その章の区切りになる。章でないファイルを指せば、
+    /// 本文の場所を持たない。
+    #[test]
+    fn a_clip_is_in_the_chapter_its_text_names() {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let par = |src: &str, at: u64| {
+            format!("<par><text src=\"{src}\"/><audio src=\"a.mp3\" clipBegin=\"{at}s\" clipEnd=\"{}s\"/></par>", at + 1)
+        };
+        let smil = [
+            par("../c0.xhtml#a", 0),
+            par("../c1.xhtml#a", 1),
+            par("#a", 2),
+            par("../gone.xhtml#a", 3),
+            par("../c1.xhtml", 4),
+        ]
+        .concat();
+        let page = "<html><body><p id=\"a\">x</p></body></html>";
+        for (name, content) in [
+            ("META-INF/container.xml", "<container><rootfiles><rootfile full-path=\"p.opf\"/></rootfiles></container>".to_string()),
+            ("p.opf", "<package version=\"3.0\"><metadata/><manifest><item id=\"c0\" href=\"c0.xhtml\" media-type=\"application/xhtml+xml\" media-overlay=\"o\"/><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"o\" href=\"s/o.smil\" media-type=\"application/smil+xml\"/></manifest><spine><itemref idref=\"c0\"/><itemref idref=\"c1\"/></spine></package>".to_string()),
+            ("c0.xhtml", page.to_string()),
+            ("c1.xhtml", page.to_string()),
+            ("s/o.smil", format!("<smil><body>{smil}</body></smil>")),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let book = crate::open_bytes(&bytes, crate::Format::Epub).unwrap();
+        let chapters: Vec<_> = book.media_overlays()[0]
+            .clips()
+            .map(|clip| clip.chapter_index)
+            .collect();
+        assert_eq!(chapters, [Some(0), Some(1), Some(0), None, Some(1)]);
+        let at = |chapter| {
+            let position = crate::BookPosition::new(chapter, crate::CharOffset::new(0));
+            let found = book.overlay_clip_at_position(position).unwrap();
+            found.map(|clip| clip.clip_index)
+        };
+        assert_eq!((at(0), at(1)), (Some(2), Some(4)));
+        let clip = book
+            .overlay_clip_at_time("s/a.mp3", 1_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clip.range.unwrap().chapter_index(), 1);
     }
 
     /// 章ごとに `media-overlay` を持つ本。`smils[n]` は章 n が指す SMIL の番号。
